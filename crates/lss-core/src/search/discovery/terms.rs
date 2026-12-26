@@ -1,6 +1,6 @@
 //! Public terminology. A candidate from text search is not a confirmed identity.
 use super::{SearchHit, Url, Value, clean, hit, json};
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 const CELLS: &str = "builtin:cells";
 const TAXA: &str = "builtin:taxa";
@@ -45,9 +45,14 @@ impl Lookup {
         } else if q.len() > 160
             || !q.chars().any(char::is_alphabetic)
             || q.split_whitespace().count() > 16
-            || !q
-                .chars()
-                .all(|c| c.is_alphanumeric() || " '-.(),’".contains(c))
+            || !q.char_indices().all(|(i, c)| {
+                c.is_alphanumeric()
+                    || " '-.(),’".contains(c)
+                    || (c == '+'
+                        && source == CELLS
+                        && q[..i].ends_with(char::is_alphanumeric)
+                        && (i + 1 == q.len() || q[i + 1..].starts_with([' ', ',', ')'])))
+            })
             || ["cl", "ncbitaxon"].iter().any(|key| {
                 q.to_ascii_lowercase()
                     .strip_prefix(key)
@@ -94,6 +99,7 @@ pub(super) fn parse(source: &str, q: &str, data: &Value) -> Option<Vec<SearchHit
         return None;
     }
     let mut candidates = Vec::new();
+    let mut labels = HashMap::new();
     for row in docs {
         let id = row["obo_id"].as_str()?;
         let (prefix, n) = id.split_once(':')?;
@@ -107,15 +113,26 @@ pub(super) fn parse(source: &str, q: &str, data: &Value) -> Option<Vec<SearchHit
         {
             return None;
         }
-        if lookup.id.as_ref().is_some_and(|wanted| wanted != id)
-            || row.get("is_obsolete").is_some_and(|flag| flag != false)
-            || row.get("obsolete").is_some_and(|flag| flag != false)
+        let mut obsolete = false;
+        for flag in ["is_obsolete", "obsolete"]
+            .iter()
+            .filter_map(|k| row.get(k))
         {
+            obsolete |= flag.as_bool()?;
+        }
+        if obsolete {
             continue;
         }
         let label = row["label"].as_str()?.trim();
-        if label.is_empty() || label.len() > 384 || label.contains(char::is_control) {
+        if label.is_empty()
+            || label.len() > 384
+            || label.contains(char::is_control)
+            || labels.insert(id, label).is_some_and(|prev| prev != label)
+        {
             return None;
+        }
+        if lookup.id.as_ref().is_some_and(|wanted| wanted != id) {
+            continue;
         }
         let matches = |field: &str| {
             row[field].as_array().is_some_and(|a| {
@@ -147,15 +164,13 @@ pub(super) fn parse(source: &str, q: &str, data: &Value) -> Option<Vec<SearchHit
         h.meta.insert("obo_id".into(), json!(id));
         h.meta.insert("match_kind".into(), json!(reason));
         h.meta.insert("ontology".into(), json!(lookup.ontology));
-        candidates.push((rank, h));
+        candidates.push((rank, id, h));
     }
-    candidates.sort_by_key(|(rank, _)| *rank);
-    let mut seen = HashSet::new();
+    candidates.sort_by_key(|(rank, ..)| *rank);
     Some(
         candidates
             .into_iter()
-            .map(|(_, h)| h)
-            .filter(|h| seen.insert(h.url.clone()))
+            .filter_map(|(_, id, h)| labels.remove(id).map(|_| h))
             .collect(),
     )
 }
@@ -209,6 +224,13 @@ mod tests {
             assert!(url.contains("&queryFields=obo_id&"));
             assert!(url.contains("&exact=true"));
         }
+        for name in ["CD4+ T cell", "CD8+ T cell"] {
+            assert!(super::super::plan(&[CELLS.into()], name).unwrap());
+            assert!(request(CELLS, name).unwrap().contains("%2B+T+cell&"));
+        }
+        for q in ["+CD4", "CD4++", "CD4 +T cell", "CD4+site:example.org"] {
+            assert!(request(CELLS, q).is_none());
+        }
         let name = request(TAXA, "baker's yeast").unwrap();
         assert!(name.contains("&queryFields=label%2Csynonym"));
         assert!(!name.contains("&exact=true"));
@@ -222,16 +244,55 @@ mod tests {
             bad[key] = json!("other");
             assert!(parse(CELLS, "red blood cell", &docs(vec![bad])).is_none());
         }
-        let mut old = row.clone();
-        old["is_obsolete"] = json!(true);
-        assert!(parse(CELLS, "RBC", &docs(vec![old])).unwrap().is_empty());
+        for key in ["is_obsolete", "obsolete"] {
+            for value in [json!(true), json!(false), json!(null), json!("false")] {
+                let mut marked = row.clone();
+                marked[key] = value.clone();
+                assert_eq!(
+                    parse(CELLS, "RBC", &docs(vec![marked])).map(|hits| hits.len()),
+                    value.as_bool().map(|old| usize::from(!old))
+                );
+            }
+        }
+        let other = cell("0000232", "conflict");
+        let mut pair = vec![row.clone(), other];
+        for _ in 0..2 {
+            assert!(parse(CELLS, "RBC", &docs(pair.clone())).is_none());
+            pair.reverse();
+        }
         assert!(parse(CELLS, "RBC", &docs(vec![])).unwrap().is_empty());
         assert!(parse(CELLS, "RBC", &docs(vec![row; 33])).is_none());
         assert!(parse(CELLS, "RBC", &json!({})).is_none());
     }
 
     #[tokio::test]
-    async fn validate_before_dispatch_and_never_follow_a_different_origin() {
+    async fn invalid_lookups_never_contact_the_transport() {
+        use crate::{
+            config::Config,
+            error::LssError,
+            search::{SearchOptions, meta_search},
+        };
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let mut cfg = Config::default();
+        cfg.proxy.tor_socks_url = format!("socks5h://{}", proxy.local_addr().unwrap());
+        let opts = SearchOptions {
+            sources: vec![CELLS.into()],
+            use_tor: true,
+            source_timeout_ms: 400,
+            ..Default::default()
+        };
+        let reject = async |q: &str, o: &SearchOptions| {
+            let reply = meta_search(q, &cfg, None, o).await;
+            assert!(
+                matches!(reply, Err(LssError::InvalidArgument { .. })),
+                "{q}"
+            );
+            assert_eq!(
+                proxy.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        };
         for q in [
             "CL:234",
             "cl_0000232 extra",
@@ -241,9 +302,27 @@ mod tests {
             "https://example.org",
             "user@example.org",
             &"a".repeat(161),
+            "CD4+ T cell site:example.org",
         ] {
-            assert!(super::super::plan(&[CELLS.into()], q).is_err());
+            reject(q, &opts).await;
         }
+        let mut bad = opts.clone();
+        bad.with_highlights = true;
+        reject("RBC", &bad).await;
+        bad.with_highlights = false;
+        bad.rerank_with_liquid = true;
+        reject("RBC", &bad).await;
+        bad.rerank_with_liquid = false;
+        bad.sources.push("ddg".into());
+        reject("RBC", &bad).await;
+        // The first connection probes the local proxy. The second carries the request.
+        let _ = meta_search("CD4+ T cell", &cfg, None, &opts).await;
+        drop(proxy.accept().unwrap());
+        drop(proxy.accept().unwrap());
+    }
+
+    #[tokio::test]
+    async fn validate_before_dispatch_and_never_follow_a_different_origin() {
         assert!(super::super::plan(&[CELLS.into(), TAXA.into()], "yeast").is_err());
         for q in ["CL:0000232", "NCBITaxon:04932", "NCBITaxon:4932#"] {
             assert!(request(TAXA, q).is_none());
@@ -256,21 +335,32 @@ mod tests {
         let row = json!({"obo_id":"NCBITaxon:4932","ontology_name":"ncbitaxon","type":"class",
             "short_form":"NCBITaxon_4932","iri":"http://purl.obolibrary.org/obo/NCBITaxon_4932",
             "exact_synonyms":["baker's yeast"],"label":"Saccharomyces cerevisiae"});
-        let hit = &parse(TAXA, "baker's yeast", &docs(vec![row])).unwrap()[0];
+        let hit = &parse(TAXA, "baker's yeast", &docs(vec![row.clone()])).unwrap()[0];
         assert_eq!(hit.meta["match_kind"], "exact_synonym");
         assert_eq!(hit.meta["obo_id"], "NCBITaxon:4932");
-        for status in [200, 302, 503] {
+        for (status, changed) in [(200, true), (302, false), (503, false), (200, false)] {
+            let mut called = false;
             let result = super::super::search(TAXA, "ncbitaxon_4932", 1, async |u| {
+                called = true;
                 assert!(u.contains("q=NCBITaxon%3A4932&"));
                 Ok(FetchedBody {
-                    final_url: "https://example.org/".into(),
+                    final_url: if changed {
+                        "https://example.org/".into()
+                    } else {
+                        u
+                    },
                     status,
                     content_type: "application/json".into(),
-                    bytes: docs(vec![]).to_string().into_bytes(),
+                    bytes: docs(vec![row.clone()]).to_string().into_bytes(),
                 })
             })
             .await;
-            assert!(result.is_err());
+            assert!(called);
+            if status == 200 && !changed {
+                assert_eq!(result.unwrap()[0].meta["obo_id"], "NCBITaxon:4932");
+            } else {
+                assert!(result.is_err());
+            }
         }
     }
 }
