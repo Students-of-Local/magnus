@@ -27,6 +27,8 @@ pub enum Tool {
     Places,
     /// Compare publisher claims, hosting hints and declared dependencies from JSON stdin.
     Provenance,
+    /// Filter CSV or TSV by column. Pipe a JSON request line followed by the table.
+    Table,
     /// Offline session summaries. Pipe JSONL to index DB or one JSON search to find DB.
     Traces,
 }
@@ -61,7 +63,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
         Tool::Capture => include_str!("local/capture.py"),
-        Tool::Dataset => include_str!("local/dataset.py"),
+        Tool::Dataset | Tool::Table => include_str!("local/dataset.py"),
         Tool::Events => include_str!("local/events.py"),
         Tool::Genealogy => include_str!("local/genealogy.py"),
         Tool::Motion => include_str!("local/motion.py"),
@@ -100,6 +102,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
                 | Tool::Traces
                 | Tool::Provenance
                 | Tool::Dataset
+                | Tool::Table
         ) {
             Stdio::inherit()
         } else {

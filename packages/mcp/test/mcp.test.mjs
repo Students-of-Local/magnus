@@ -1697,6 +1697,58 @@ assert len(ticks) > 10000, len(ticks)
   assert.equal(probe.status, 0, probe.stderr.toString());
 });
 
+test("local table returns only requested cells and checks the whole export", async t => {
+  const {spawnSync} = await import("node:child_process");
+  const {createHash} = await import("node:crypto");
+  const probe = spawnSync("python3", ["-I", "-c", "import sys; sys.exit(sys.version_info < (3,11))"]);
+  if (probe.status !== 0) return t.skip("Requires Python 3.11+");
+  const run = (request, data, fail = false) => {
+    const input = (typeof request === "string" ? request : JSON.stringify(request)) + "\n" + data;
+    const r = spawnSync(resolveLssBinary(), ["local","table"], {input, timeout:10000, encoding:"utf8"});
+    assert.equal(r.status, fail ? 2 : 0, r.stdout.slice(0,200));
+    assert.ok(Buffer.byteLength(r.stdout) <= 16384);
+    assert.doesNotMatch(r.stdout + r.stderr, /SENTINEL/);
+    const b = JSON.parse(r.stdout);
+    if (fail) assert.deepEqual(Object.keys(b), ["error"]);
+    else {
+      assert.equal(b.sha256, createHash("sha256").update(data).digest("hex"));
+      assert.equal(b.bytes, Buffer.byteLength(data));
+      assert.match(b.safety_notice,/UNTRUSTED EXTERNAL DATA/);
+    }
+    return b;
+  };
+  const csv = "\ufeffid,date,name,amount,note\r\n" +
+    '0012,2024-02-29,"Cafe\u0301,\r\nSouth",9007199254740993.01,SENTINEL\r\n' +
+    '12,2024-02-28,Café,9007199254740993.00,SENTINEL\r\n' +
+    '0012,2023-02-29,Other,1_000,SENTINEL\r\n' +
+    '0012,2024-03-01,Other,,SENTINEL\r\n';
+  const where = [["name","contains","CAFÉ"], ["date","since","2024-02-28"],
+    ["amount","gt","9007199254740993"], ["id","is","0012"]];
+  const q = {select:["id","name","amount"],where};
+  const a = run(q,csv);
+  assert.deepEqual(a.hits,[{start:2,end:3,values:{id:"0012",name:"Cafe\u0301,\r\nSouth",amount:"9007199254740993.01"}}]);
+  assert.deepEqual([a.rows,a.matched,a.invalid_rows,a.omitted],[4,1,2,0]);
+  assert.deepEqual(a,run({...q,where:[...where].reverse()}, csv));
+  assert.equal(run({select:["id"],where:[["amount","gt","9007199254740993"]]},csv).matched,1);
+  assert.equal(run({select:["id"],where:[["id","is","12"]]},csv).matched,1);
+  assert.deepEqual(run({schema:true},csv).columns,["id","date","name","amount","note"]);
+  const tsv = "case\tforce\nabc\t-8e-4\nxy\t 0.003\n";
+  assert.equal(run({format:"tsv",select:["case"],where:[["force","lt","0"]]},tsv).hits[0].values.case,"abc");
+  assert.equal(run({select:["id"],where:[["name","is","missing"]]},csv).matched,0);
+  const many = run({select:["title"],limit:50}, "title\n" + ("字".repeat(2000)+"\n").repeat(25));
+  assert.equal(many.hits.length,2);
+  assert.equal(many.omitted,23);
+  assert.equal(many.hits[1].values.title.length,2000);
+  for (const request of [{select:["id","id"]}, {select:["missing"]}, {select:["id"],limit:true},
+    {schema:true,select:["id"]}, {select:["id"],where:[["amount","gt","1_000"]]},
+    {select:["id"],where:[["date","before","2023-02-29"]]}, '{"select":["id"],"select":["SENTINEL"]}'])
+    run(request,csv,true);
+  for (const bad of ['"SENTINEL','bad"quote','extra,field','"x"oops','x'.repeat(1048577)])
+    run({select:["id"],limit:1},"id\nfirst\n"+bad+"\n",true);
+  run({schema:true},"id,ID\n",true);
+  run({schema:true},"SENTINEL".repeat(2500)+"\n",true);
+});
+
 test("copied CLI runs offline tools without a checkout", { skip: process.platform === "win32" }, async t => {
   const { spawnSync } = await import("node:child_process");
   const python = spawnSync("python3", ["-I", "-c", "import sys; print(int(sys.version_info >= (3,11)))"]);
