@@ -37,6 +37,24 @@ ms collect study/papers.jsonl --source crossref --rows /message/items \
 
 Use --format jsonl for multiple pages with one compact response per line. The same [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901.html) applies to each page. Fields start at each selected row. Use ~1 for a slash and ~0 for a tilde. A missing path fails the whole batch. A present null stays null. Use at most 64 distinct field names, each up to 64 ASCII letters, digits or underscores, starting with a letter or underscore.
 
+## Search an export without an index
+
+For a simulation log, a historical register or a statement you exported yourself, run `ms local table` with Python 3.11 or newer. Pipe a JSON request line followed by a UTF-8 table. The tool reads a blocking stream once, offline. No account connection or database is required.
+
+```bash
+sample='run,date,force,note\n007,2020-02-29,3.2e-4,baseline\n008,2020-03-01,0.004,repeat\n'
+{ printf '%s\n' '{"schema":true}'; printf '%b' "$sample"; } | ms local table
+{ printf '%s\n' '{"select":["run","force"],"where":[["date","since","2020-03-01"],["force","gt","0.001"]]}'; printf '%b' "$sample"; } | ms local table
+```
+
+The second response finds run `008` on line 3. Lines start at the header and exclude the request. A quoted cell can span multiple lines. Verify `sha256` against the original bytes of the table, including any UTF-8 BOM. It cannot establish that the source was truthful or the upstream export complete.
+
+- Use `"format":"tsv"` for tabs. Schema mode returns column names and counts. In a search, select 1 to 32 distinct column names exactly as printed. All filters apply to the same row. Results follow file order.
+- `is` compares strings exactly. `contains` ignores case and canonical Unicode differences. Use a string operand even for numbers. `lt`, `le`, `eq`, `ge` and `gt` compare exact decimals. ASCII digits, a decimal point, an optional sign and an optional E exponent with up to four digits are supported. No currency symbols, grouping separators or surrounding spaces. Numbers can have up to 128 characters.
+- `since` includes its date. `before` excludes it. Both use calendar dates in YYYY-MM-DD format. A row with any missing or invalid typed value fails the match and counts once in `invalid_rows`, even if other filters fail.
+- The JSON line can be up to 8 KiB including LF. Use up to 12 filters with operands of at most 512 characters. Supply up to 256 printable column names without surrounding whitespace or case-insensitive duplicates. Column names and text checked by `contains` can have up to 256 consecutive Unicode marks. The limit is 1 GiB, one million data rows and 1 MiB per logical record. A malformed row fails the entire search.
+- `limit` defaults to 10 and accepts 1 to 50. Replies fit 16 KiB. A row too large for the remaining space is skipped so a later match can fit. Check `matched` and `omitted` for rows beyond the limit or too large to return. Select fewer fields if necessary. Cells are untrusted strings and can contain formulas or private information. Review selected columns before sharing them or opening them in a spreadsheet.
+
 ## Check coverage before using the file
 
 - Keep a private log of the query, collection date, filters, upstream version or cursor, tool version, intended use, exclusions and rights evidence. [W3C guidance](https://www.w3.org/TR/dwbp/) and [Datasheets for Datasets](https://arxiv.org/abs/1803.09010) describe the information downstream users need. A --license label is a claim. Verify permissions separately. Source and license labels start with a letter or digit and allow up to 128 ASCII letters, digits and . _ : + - characters.

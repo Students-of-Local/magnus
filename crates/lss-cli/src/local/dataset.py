@@ -1,6 +1,9 @@
 """Offline dataset collection. All source content comes from stdin."""
 import argparse
 import csv
+from datetime import date
+import operator
+import unicodedata
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
@@ -122,15 +125,19 @@ class Input:
                 start = index + 1
             yield line
 
+    def reader(self, fmt):
+        csv.field_size_limit(MIB)
+        delimiter = "," if fmt == "csv" else "\t"
+        rows = csv.reader(self.table_lines(delimiter), delimiter=delimiter, strict=True)
+        header = next(rows, [])
+        require(header and all(k.strip() for k in header) and len(set(header)) == len(header),
+                "Supply unique, nonempty column names.")
+        self.size = 0
+        return header, rows
+
     def records(self, args):
         if args.format in ("csv", "tsv"):
-            csv.field_size_limit(MIB)
-            delimiter = "," if args.format == "csv" else "\t"
-            rows = csv.reader(self.table_lines(delimiter), delimiter=delimiter, strict=True)
-            header = next(rows, [])
-            require(header and all(k.strip() for k in header) and len(set(header)) == len(header),
-                    "Supply unique, nonempty column names.")
-            self.size = 0
+            header, rows = self.reader(args.format)
             for row in rows:
                 require(len(row) == len(header), "Unexpected column count.")
                 yield dict(zip(header, row))
@@ -231,8 +238,152 @@ def collect(args):
         os.close(directory)
 
 
+
+MAX_REPLY = 16 * 1024
+DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,4})?")
+TABLE_HELP = """Pipe a JSON line, then CSV or TSV with a header.
+{"schema":true}
+{"select":["date","label"],"where":[["amount","gt","2.50"]],"limit":10}
+Use format "tsv" for tabs. All filters must match. Use is, contains, lt, le, gt, ge,
+eq, since or before with string operands. See docs/datasets.md for limits."""
+
+
+def normalized(text):
+    if text.isascii():
+        return text.lower()
+    # Canonical reordering of a single descending run can take quadratic time.
+    marks = 0
+    for char in text:
+        marks = marks + 1 if unicodedata.category(char).startswith("M") else 0
+        if marks > 256:
+            raise Invalid("Too many consecutive Unicode marks in a normalized field.")
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
+
+
+def typed(value, op):
+    if op in ("before", "since"):
+        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+            try:
+                return date.fromisoformat(value)
+            except ValueError:
+                return None
+    elif len(value) <= 128 and DECIMAL.fullmatch(value):
+        return Decimal(value)
+    return None
+
+
+def predicate(condition, columns):
+    msg = "Use [column, operator, string] for each filter."
+    require(isinstance(condition, list) and len(condition) == 3 and
+            all(isinstance(s, str) for s in condition), msg)
+    name, op, value = condition
+    require(name in columns and len(value) <= 512, msg)
+    i = columns[name]
+    if op == "is":
+        return lambda row: row[i] == value
+    if op == "contains":
+        term = normalized(value)
+        require(term, "Use a nonempty substring.")
+        return lambda row: term in normalized(row[i])
+    compare = {"lt": operator.lt, "le": operator.le, "gt": operator.gt,
+               "ge": operator.ge, "eq": operator.eq, "since": operator.ge,
+               "before": operator.lt}.get(op)
+    target = typed(value, op)
+    require(compare and target is not None, "Check the operator, decimal or YYYY-MM-DD date.")
+
+    def check(row):
+        actual = typed(row[i], op)
+        return None if actual is None else compare(actual, target)
+    return check
+
+
+def table():
+    if sys.argv[1:] in (["-h"], ["--help"]):
+        print(TABLE_HELP)
+        return
+    message = "Pipe one JSON request line, then a table. See ms local table --help."
+    require(sys.version_info >= (3, 11), "Table search requires Python 3.11 or newer.")
+    require(len(sys.argv) == 1 and not sys.stdin.isatty(), message)
+    if os.name == "posix":
+        require(os.get_blocking(sys.stdin.fileno()), "Supply a blocking input stream.")
+    line = sys.stdin.buffer.readline(8193)
+    require(len(line) <= 8192 and line.endswith(b"\n"), message)
+    req = json.loads(line.decode(), object_pairs_hook=unique)
+    require(isinstance(req, dict), message)
+    fmt = req.get("format", "csv")
+    require(fmt in ("csv", "tsv"), message)
+    schema = req.get("schema") is True
+    if schema:
+        require(req.keys() <= {"format", "schema"}, message)
+    else:
+        require(req.keys() <= {"format", "select", "where", "limit"}, message)
+    cap = req.get("limit", 10)
+    fields, filters = req.get("select", []), req.get("where", [])
+    require(type(cap) is int and 1 <= cap <= 50 and isinstance(filters, list) and
+            len(filters) <= 12 and isinstance(fields, list) and len(fields) <= 32, message)
+    source = Input()
+    header, reader = source.reader(fmt)
+    require(len(header) <= 256 and all(k.isprintable() and k == k.strip() for k in header)
+            and len({normalized(k) for k in header}) == len(header), "Check column names.")
+    columns = {key: i for i, key in enumerate(header)}
+    require(schema or (fields and all(isinstance(k, str) and k in columns for k in fields)
+                       and len(fields) == len(set(fields))), "Select distinct, existing columns.")
+    checks = [predicate(f, columns) for f in filters]
+    # At most 33 bytes are uncertain until all five counters are known.
+    # A hit needs at least 37 bytes, so any borderline hit must be the last.
+    max_rows = 1_000_000
+    envelope = dict(rows=max_rows, bytes=1024 * MIB, sha256="0"*64, safety_notice=NOTICE,
+                    hits=[], matched=max_rows, invalid_rows=max_rows, omitted=max_rows)
+    guaranteed = MAX_REPLY - len(encode(envelope)) - 1
+    slack = sum(len(str(v))-1 for v in envelope.values() if type(v) is int)
+    candidates = {}
+    rows = invalid = matched = used = 0
+    hits = []
+    start = 2
+    for row in reader:
+        source.size = 0
+        rows += 1
+        require(rows <= max_rows and len(row) == len(header), "Check row count and width.")
+        first, start = start, reader.line_num + 1
+        if schema:
+            continue
+        # Validate every typed column, even when another filter already failed.
+        tests = [check(row) for check in checks]
+        invalid += None in tests
+        if not all(tests):
+            continue
+        matched += 1
+        if len(hits) == cap:
+            continue
+        hit = dict(start=first, end=reader.line_num, values={k: row[columns[k]] for k in fields})
+        size = len(encode(hit)) + bool(hits)  # comma between hits
+        if used + size <= guaranteed:
+            hits.append(hit)
+            used += size
+        elif used + size <= guaranteed + slack:
+            # The first hit of each size at each prefix wins every tie.
+            candidates.setdefault((len(hits), used + size), hit)
+    result = dict(rows=rows, bytes=source.total, sha256=source.digest.hexdigest(), safety_notice=NOTICE)
+    if schema:
+        result.update(columns=header)
+    else:
+        result.update(hits=[], matched=matched, invalid_rows=invalid)
+        for (prefix, cost), hit in candidates.items():
+            result["omitted"] = matched - prefix - 1
+            if len(encode(result)) + cost + 1 <= MAX_REPLY:
+                hits = hits[:prefix] + [hit]
+                break
+        result.update(hits=hits, omitted=matched-len(hits))
+    output = encode(result) + b"\n"
+    require(len(output) <= MAX_REPLY, "Column names exceed the output limit.")
+    sys.stdout.buffer.write(output)
+
+
 try:
-    print(json.dumps(collect(arguments())))
+    if sys.argv[0] == "lss local table":
+        table()
+    else:
+        print(json.dumps(collect(arguments())))
 except (Invalid, OSError, ValueError, RecursionError, InvalidOperation, csv.Error) as error:
     message = str(error) if isinstance(error, Invalid) else (
         "Check the private directory and choose a new file." if isinstance(error, OSError)
