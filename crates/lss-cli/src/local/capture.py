@@ -38,12 +38,16 @@ def options():
     p.add_argument("--pages", type=int, default=1, help="consecutive page count, 1 to 24")
     p.add_argument("--box", nargs=4, type=int, default=[0, 0, 1000, 1000],
                    metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"))
+    p.add_argument("--views", choices=("letter", "spread"),
+                   help="Add overlapping letter sections or upright and rotated halves of one page")
     p.add_argument("--ocr", action="store_true")
     p.add_argument("--table", action="store_true")
     p.add_argument("--lang", default="eng")
     a = p.parse_args()
     if not (1 <= a.page <= 1_000_000 and 1 <= a.pages <= 24):
         raise Failure("Choose a positive start page up to 1000000 and a count from 1 to 24.")
+    if a.views and (a.pages != 1 or a.ocr or a.table or a.box != [0, 0, 1000, 1000]):
+        raise Failure("Use views with one full page and without OCR or table extraction.")
     if a.table and a.pages != 1:
         raise Failure("Choose one page per table.")
     if len(a.lang) > 64 or not re.fullmatch(r"[a-zA-Z0-9_]+(?:\+[a-zA-Z0-9_]+)*", a.lang):
@@ -171,6 +175,37 @@ def cells(image, dest, lang):
     return len(records), bool(records) and not any(r["text"] for r in records)
 
 
+def sections(mode, w, h):
+    # Half-open pixel bounds on the displayed page. Round outward at cut lines.
+    if mode == "letter":
+        third, body = (h+2)//3, (3*h+4)//5
+        yield "top", (0, 0, w, third), 0
+        yield "upper", (0, 0, w, body), 0
+        yield "lower", (0, h-body, w, h), 0
+        yield "bottom", (0, h-third, w, h), 0
+    else:
+        half = (51*w+99)//100
+        for side, box in (("left", (0, 0, half, h)), ("right", (w-half, 0, w, h))):
+            yield side, box, 0
+            yield side+"-cw", box, 90
+            yield side+"-ccw", box, 270
+
+
+def export_views(image, mode, stem):
+    views = []
+    for name, box, degrees in sections(mode, *image.size):
+        cropped = image.crop(box)
+        if degrees:
+            # Pillow's positive rotations run counterclockwise.
+            cropped = cropped.rotate(-degrees, expand=True)
+        target = stem.with_name(f"{stem.name}-{name}.png")
+        cropped.save(target)
+        if target.stat().st_size > 8 * MIB:
+            raise Failure("A page view exceeds 8 MiB. Use a smaller scan or a single box.")
+        views.append(dict(file=target.name, box_px=box, clockwise=degrees, pixels=cropped.size))
+    return views
+
+
 def export(a, work):
     from PIL import Image, ImageOps
 
@@ -198,6 +233,8 @@ def export(a, work):
             total += pixels
             if pixels > MAX_PIXELS or total > MAX_TOTAL or getattr(im, "is_animated", False):
                 raise Failure("Use a single frame up to 24 MP and at most 144 MP per export.")
+            if a.views and (pixels > 16_000_000 or max(im.size) > 16384):
+                raise Failure("For views, use at most 16 MP and 16384 pixels per side.")
             view = ImageOps.exif_transpose(im)
             if im.mode.startswith("I;16") or (im.mode == "I" and im.format == "PNG"):
                 if "transparency" in im.info:
@@ -217,6 +254,8 @@ def export(a, work):
         stem = dest / f"page-{n}"
         image.save(stem.with_suffix(".png"))
         report["pages"].append(dict(page=n, full_pixels=[w, h], box_px=box, pixels=image.size))
+        if a.views:
+            report["pages"][-1]["views"] = export_views(image, a.views, stem)
         if a.table:
             report["detected_cells"], report["empty_table_ocr"] = cells(image, dest, a.lang)
         if a.ocr:

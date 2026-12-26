@@ -154,9 +154,69 @@ def check(root):
     assert not bad.exists()
 
 
+def check_views(root):
+    from PIL import ImageOps
+    source = root / "private-scan.png"
+    im = Image.new("RGBA", (103, 71))
+    im.putdata([(x, y, x+y, 0 if x == 0 else 255) for y in range(71) for x in range(103)])
+    exif = im.getexif()
+    exif[274] = 6
+    im.save(source, exif=exif)
+    displayed = ImageOps.exif_transpose(im)
+    white = Image.new("RGB", displayed.size, "white")
+    white.paste(displayed, mask=displayed.getchannel("A"))
+    assert white.size == (71, 103)
+    for name, bounds in {
+        "letter": {"top": (0, 0, 71, 35), "upper": (0, 0, 71, 62),
+                   "lower": (0, 41, 71, 103), "bottom": (0, 68, 71, 103)},
+        "spread": {"left": (0, 0, 37, 103), "right": (34, 0, 71, 103)},
+    }.items():
+        dest = root / name
+        result = capture(source, dest, "--views", name, embedded=True)
+        proof = json.loads((dest / "provenance.json").read_text())
+        assert str(source) not in str(proof) and "private-scan" not in str(proof)
+        assert proof["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+        page, = proof["pages"]
+        assert page["full_pixels"] == [71, 103] and page["page"] == 1
+        assert result["files"] == len(page["views"])+1 == len(proof["outputs"])
+        with Image.open(dest / "page-1.png") as whole:
+            assert whole.tobytes() == white.tobytes()
+        expected = {}
+        for side, box in bounds.items():
+            upright = white.crop(box)
+            expected[side] = box, 0, upright
+            if name == "spread":
+                expected[side+"-cw"] = box, 90, upright.transpose(Image.Transpose.ROTATE_270)
+                expected[side+"-ccw"] = box, 270, upright.transpose(Image.Transpose.ROTATE_90)
+        for item in page["views"]:
+            file = item["file"]
+            box, angle, image = expected.pop(file.removeprefix("page-1-").removesuffix(".png"))
+            assert item == dict(file=file, box_px=list(box), clockwise=angle, pixels=list(image.size))
+            assert proof["outputs"][file] == hashlib.sha256((dest/file).read_bytes()).hexdigest()
+            with Image.open(dest/file) as actual:
+                assert actual.size == image.size and actual.tobytes() == image.tobytes()
+        assert not expected
+        capture(source, dest, "--views", name, fails=True)
+    pdf = root / "page-two"
+    capture(root/"scan.pdf", pdf, "--views", "letter", "--page", "2")
+    page, = json.loads((pdf/"provenance.json").read_text())["pages"]
+    assert page["page"] == 2 and all(v["file"].startswith("page-2-") for v in page["views"])
+    bad = root / "invalid-views"
+    for options in (["--table"], ["--ocr"], ["--box", "1", "0", "1000", "1000"], ["--pages", "2"]):
+        capture(source, bad, "--views", "letter", *options, fails=True)
+        assert not bad.exists()
+    for size in [(16385, 2), (4001, 4000)]:
+        Image.new("1", size).save(source)
+        assert "16 MP" in capture(source, bad, "--views", "spread", fails=True)["error"]
+        assert not bad.exists()
+    Image.new("RGB", (1, 1)).save(source)
+    capture(source, root/"smallest", "--views", "spread")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(tmp))
+        check_views(Path(tmp))
         check_rollback(Path(tmp))
         test_quoted_word(Path(tmp))
         test_reading_copy(Path(tmp))
