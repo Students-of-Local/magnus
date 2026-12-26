@@ -69,16 +69,20 @@ test("records searches use the local registry even with a remote server and coll
     }});
     const catalog = { action:"add", name:"github", kind:"records", url:"https://example.org/data" };
     await client.sourceManage(catalog);
-    const search = () => client.search({sources:["ReCoRdS:github"], query:"local needle"});
+    const search = (selector="ReCoRdS:github") => client.search({sources:[selector], query:"local needle"});
     await client.sourceManage({action:"add", name:"extra", kind:"json",
       url:baseUrl+"/api?q={query}", presets:["records:github"]});
-    assert.match((await search()).diagnostics[0].error, /fixed public JSON catalog/);
+    // Rust recognizes U+0085 as whitespace. JavaScript trim() does not.
+    for (const selector of ["records:github", "\u0085records:github", " \t\u0085 ReCoRdS:github "]) {
+      assert.match((await search(selector)).diagnostics[0].error, /fixed public JSON catalog/);
+    }
     for (const field of ["itemSelector","linkSelector","titleSelector","snippetSelector"]) {
       await assert.rejects(client.sourceManage({...catalog, url:"https://example.org/other", [field]:""}));
     }
     const saved = (await client.sourceManage({action:"list"})).sources.find(s => s.name==="github");
     assert.equal(saved.url_template,catalog.url);
-    await client.sourceManage({...catalog,kind:"json",url:baseUrl+"/api?q={query}"});
+    const changed = await client.sourceManage({...catalog,kind:"json",titleSelector:"",url:baseUrl+"/api?q={query}"});
+    assert.equal(changed.source.title_selector ?? null, null);
     const after = await search();
     assert.equal(after.diagnostics.length,1);
     assert.match(after.diagnostics[0].error,/unrecognized search source/);

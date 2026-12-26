@@ -72,7 +72,8 @@ export function resolveLssBinary(explicit?: string): string {
 
 // A records selector belongs to the same local registry as sourceManage.
 function usesRecords(sources?: string[]) {
-  return sources?.some(group => group.split(",").some(s => s.trim().toLowerCase().startsWith("records:")));
+  // Match Rust str::trim, including NEL (U+0085), before any HTTP dispatch.
+  return sources?.some(group => /(?:^|,)\p{White_Space}*records:/iu.test(group));
 }
 
 /**
@@ -812,10 +813,10 @@ export class LssClient {
     if (params.kind) args.push("--kind", params.kind);
     if (params.category) args.push("--category", params.category);
     if (params.presets?.length) args.push("--preset", params.presets.join(","));
-    if (params.itemSelector !== undefined) args.push("--item-selector", params.itemSelector);
-    if (params.titleSelector !== undefined) args.push("--title-selector", params.titleSelector);
-    if (params.linkSelector !== undefined) args.push("--link-selector", params.linkSelector);
-    if (params.snippetSelector !== undefined) args.push("--snippet-selector", params.snippetSelector);
+    if (params.itemSelector || (params.kind === "records" && params.itemSelector === "")) args.push("--item-selector", params.itemSelector);
+    if (params.titleSelector || (params.kind === "records" && params.titleSelector === "")) args.push("--title-selector", params.titleSelector);
+    if (params.linkSelector || (params.kind === "records" && params.linkSelector === "")) args.push("--link-selector", params.linkSelector);
+    if (params.snippetSelector || (params.kind === "records" && params.snippetSelector === "")) args.push("--snippet-selector", params.snippetSelector);
     if (params.useBrowser) args.push("--browser");
     return this.execJson<Record<string, unknown>>(args);
   }
