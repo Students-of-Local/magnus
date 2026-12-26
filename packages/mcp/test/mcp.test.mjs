@@ -58,6 +58,38 @@ function startMockHttpServer() {
   });
 }
 
+test("records searches use the local registry even with a remote server and colliding presets", async () => {
+  const { server, baseUrl } = await startMockHttpServer();
+  const tmp = mkdtempSync(path.join(tmpdir(), "lss-records-"));
+  let requests = 0;
+  server.on("request", () => requests++);
+  try {
+    const client = new LssClient({serverUrl:baseUrl, env:{
+      LSS_ALLOW_PRIVATE_URLS:"1", LSS_SOURCES_FILE:path.join(tmp,"sources.json"), LSS_CACHE_DIR:tmp,
+    }});
+    const catalog = { action:"add", name:"github", kind:"records", url:"https://example.org/data" };
+    await client.sourceManage(catalog);
+    const search = () => client.search({sources:["ReCoRdS:github"], query:"local needle"});
+    await client.sourceManage({action:"add", name:"extra", kind:"json",
+      url:baseUrl+"/api?q={query}", presets:["records:github"]});
+    assert.match((await search()).diagnostics[0].error, /fixed public JSON catalog/);
+    for (const field of ["itemSelector","linkSelector","titleSelector","snippetSelector"]) {
+      await assert.rejects(client.sourceManage({...catalog, url:"https://example.org/other", [field]:""}));
+    }
+    const saved = (await client.sourceManage({action:"list"})).sources.find(s => s.name==="github");
+    assert.equal(saved.url_template,catalog.url);
+    await client.sourceManage({...catalog,kind:"json",url:baseUrl+"/api?q={query}"});
+    const after = await search();
+    assert.equal(after.diagnostics.length,1);
+    assert.match(after.diagnostics[0].error,/unrecognized search source/);
+    assert.equal(after.cached,false);
+    assert.equal(requests,0);
+  } finally {
+    server.close();
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
 test("LssClient enforces SSRF block by default and scrapes cleanly with opt-in local override", async () => {
   const { server, baseUrl } = await startMockHttpServer();
   try {

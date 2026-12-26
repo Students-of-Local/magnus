@@ -682,7 +682,7 @@ ms search Alaska --sources records:quakes --json
 ms source remove quakes
 ~~~
 
-In full MCP, call `source_manage` with `action: "add"`, `name`, `kind: "records"` and `url`. Pass only `["records:quakes"]` to `search.sources` to match locally. This selector skips preset expansion, result caching, highlights and model reranking. The publisher sees a request for the same URL for every search. Other sources you explicitly add to a search may receive your query.
+In full MCP, call `source_manage` with `action: "add"`, `name`, `kind: "records"` and `url`. Pass only `["records:quakes"]` to `search.sources` to match locally. The SDK runs this selector with the local CLI even if a search server is configured. It skips preset expansion and result caching and refuses highlights and model reranking. The publisher sees a request for the same URL for every search. Other sources you explicitly add to a search may receive your query.
 
 Use an array or one of `items`, `results`, `data`, `records`, `features`, `entries`, `docs` or `hits`. For nested or ambiguous data, provide [JSON Pointers](https://www.rfc-editor.org/rfc/rfc6901) such as `--item-selector /payload/list --title-selector /name --link-selector /links/0/href --snippet-selector /abstract`. In MCP use `itemSelector`, `titleSelector`, `linkSelector` and `snippetSelector`. The item pointer starts at the document. Other pointers start at each record.
 

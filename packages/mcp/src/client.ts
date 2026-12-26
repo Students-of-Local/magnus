@@ -70,6 +70,11 @@ export function resolveLssBinary(explicit?: string): string {
   return "lss";
 }
 
+// A records selector belongs to the same local registry as sourceManage.
+function usesRecords(sources?: string[]) {
+  return sources?.some(group => group.split(",").some(s => s.trim().toLowerCase().startsWith("records:")));
+}
+
 /**
  * Ultralightweight typed SDK calling the compiled Rust `lss` binary over `--json`
  * (or talking to `lss serve` over loopback HTTP when `serverUrl` is set).
@@ -266,7 +271,7 @@ export class LssClient {
     filetype?: string;
     withHighlights?: boolean;
   }): Promise<SearchResponse> {
-    if (this.serverUrl) {
+    if (this.serverUrl && !usesRecords(params.sources)) {
       return this.postHttp<SearchResponse>("/v1/search", {
         query: params.query,
         sources: params.sources ?? ["web"],
@@ -314,7 +319,7 @@ export class LssClient {
     privateMode?: boolean;
     tor?: boolean;
   }): Promise<Record<string, unknown>> {
-    if (this.serverUrl) {
+    if (this.serverUrl && !usesRecords(params.sources)) {
       return this.postHttp<Record<string, unknown>>("/v1/answer", {
         query: params.query,
         sources: params.sources ?? ["gems"],
@@ -349,7 +354,7 @@ export class LssClient {
     privateMode?: boolean;
     tor?: boolean;
   }): Promise<Record<string, unknown>> {
-    if (this.serverUrl) {
+    if (this.serverUrl && !usesRecords(params.sources)) {
       return this.postHttp<Record<string, unknown>>("/v1/similar", {
         url: params.url,
         sources: params.sources ?? ["gems"],
@@ -408,7 +413,7 @@ export class LssClient {
     useProxy?: boolean;
     useBrowser?: boolean;
   }): Promise<ResearchDossier> {
-    if (this.serverUrl) {
+    if (this.serverUrl && !usesRecords(params.sources)) {
       return this.postHttp<ResearchDossier>("/v1/research", {
         query: params.query,
         sources: params.sources ?? ["gems"],
@@ -807,10 +812,10 @@ export class LssClient {
     if (params.kind) args.push("--kind", params.kind);
     if (params.category) args.push("--category", params.category);
     if (params.presets?.length) args.push("--preset", params.presets.join(","));
-    if (params.itemSelector) args.push("--item-selector", params.itemSelector);
-    if (params.titleSelector) args.push("--title-selector", params.titleSelector);
-    if (params.linkSelector) args.push("--link-selector", params.linkSelector);
-    if (params.snippetSelector) args.push("--snippet-selector", params.snippetSelector);
+    if (params.itemSelector !== undefined) args.push("--item-selector", params.itemSelector);
+    if (params.titleSelector !== undefined) args.push("--title-selector", params.titleSelector);
+    if (params.linkSelector !== undefined) args.push("--link-selector", params.linkSelector);
+    if (params.snippetSelector !== undefined) args.push("--snippet-selector", params.snippetSelector);
     if (params.useBrowser) args.push("--browser");
     return this.execJson<Record<string, unknown>>(args);
   }

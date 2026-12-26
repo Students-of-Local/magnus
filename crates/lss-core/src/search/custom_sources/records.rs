@@ -45,6 +45,63 @@ fn public(url: &Url) -> bool {
         && validate_url_syntax(url.as_str(), false).is_ok()
 }
 
+// A JSON Pointer must have a single meaning, including below the selected array.
+struct Unique(Value);
+impl<'de> serde::Deserialize<'de> for Unique {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{self, MapAccess, SeqAccess};
+        struct Node;
+        impl<'de> de::Visitor<'de> for Node {
+            type Value = Unique;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("unambiguous catalog JSON")
+            }
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                mut map: M,
+            ) -> std::result::Result<Unique, M::Error> {
+                let mut out = serde_json::Map::new();
+                while let Some((key, Unique(v))) = map.next_entry::<String, Unique>()? {
+                    if out.insert(key, v).is_some() {
+                        return Err(de::Error::custom("duplicate catalog key"));
+                    }
+                }
+                Ok(Unique(Value::Object(out)))
+            }
+            fn visit_seq<S: SeqAccess<'de>>(
+                self,
+                mut seq: S,
+            ) -> std::result::Result<Unique, S::Error> {
+                let mut rows = Vec::new();
+                while let Some(Unique(v)) = seq.next_element()? {
+                    rows.push(v);
+                }
+                Ok(Unique(Value::Array(rows)))
+            }
+            fn visit_str<E>(self, value: &str) -> std::result::Result<Unique, E> {
+                Ok(Unique(Value::from(value)))
+            }
+            // Selectors only consume strings, arrays and objects. Keep scalar slots for array indexes.
+            fn visit_bool<E>(self, _: bool) -> std::result::Result<Unique, E> {
+                Ok(Unique(Value::Null))
+            }
+            fn visit_u64<E>(self, _: u64) -> std::result::Result<Unique, E> {
+                Ok(Unique(Value::Null))
+            }
+            fn visit_i64<E>(self, _: i64) -> std::result::Result<Unique, E> {
+                Ok(Unique(Value::Null))
+            }
+            fn visit_f64<E>(self, _: f64) -> std::result::Result<Unique, E> {
+                Ok(Unique(Value::Null))
+            }
+            fn visit_unit<E>(self) -> std::result::Result<Unique, E> {
+                Ok(Unique(Value::Null))
+            }
+        }
+        de.deserialize_any(Node)
+    }
+}
+
 fn collection<'a>(root: &'a Value, selector: Option<&str>) -> Option<&'a Vec<Value>> {
     if let Some(path) = selector {
         return root.pointer(path)?.as_array();
@@ -81,7 +138,7 @@ pub(super) fn parse(
     query: &str,
     limit: usize,
 ) -> Option<Vec<SearchHit>> {
-    if query.len() > 4096 {
+    if query.len() > 4096 || limit == 0 {
         return None;
     }
     let query = query.to_lowercase();
@@ -93,7 +150,7 @@ pub(super) fn parse(
     if terms.is_empty() || terms.len() > 32 {
         return None;
     }
-    let root: Value = serde_json::from_str(body).ok()?;
+    let Unique(root) = serde_json::from_str(body).ok()?;
     let rows = collection(&root, spec.item_selector.as_deref())?;
     if rows.len() > 50_000 {
         return None;
@@ -177,7 +234,7 @@ pub(super) fn parse(
             });
         }
     }
-    (usable || rows.is_empty() || limit == 0).then_some(hits)
+    (usable || rows.is_empty()).then_some(hits)
 }
 
 #[cfg(test)]
@@ -189,6 +246,30 @@ mod tests {
             r#"{"name":"example","kind":"records","url_template":"https://example.com/items"}"#,
         )
         .unwrap()
+    }
+
+    #[tokio::test]
+    async fn both_filters_fetch_the_same_url_and_refuse_redirects() {
+        let mut requests = Vec::new();
+        for (term, status) in [("north", 200), ("south", 200), ("north", 302)] {
+            let hits = super::super::fixed_catalog(&spec(), term, 3, async |url| {
+                requests.push(url.to_string());
+                Some(crate::http::FetchedBody {
+                    final_url: url.to_string(),
+                    status,
+                    content_type: "application/json".into(),
+                    bytes: br#"[{"title":"north","url":"/a"},{"title":"south","url":"/b"}]"#
+                        .to_vec(),
+                })
+            })
+            .await;
+            if status == 200 {
+                assert_eq!(hits.unwrap()[0].title, term);
+            } else {
+                assert!(hits.is_err());
+            }
+        }
+        assert_eq!(requests, ["https://example.com/items"; 3]);
     }
 
     #[test]
@@ -254,6 +335,15 @@ mod tests {
             assert!(parse(&s, &u, bad, "label", 1).is_none());
         }
         assert!(parse(&s, &u, "[]", "label", 1).unwrap().is_empty());
+        for bad in [
+            r#"{"items":[{"title":"label","url":"/a"}],"items":[]}"#,
+            r#"[{"title":"a","title":"label","url":"/b"}]"#,
+        ] {
+            assert!(parse(&s, &u, bad, "label", 1).is_none());
+        }
+        for zero in ["[{}]", r#"[{"title":"label","url":"/a"}]"#] {
+            assert!(parse(&s, &u, zero, "label", 0).is_none());
+        }
         let data = r#"{"box":{"a/b":[{"meta":[{"~key":"東京"}],"landing":"/b","info":{"text":"survey"}}]}}"#;
         s.item_selector = Some("/box/a~1b".into());
         s.title_selector = Some("/meta/0/~0key".into());
