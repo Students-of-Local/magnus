@@ -1743,6 +1743,23 @@ test("local table returns only requested cells and checks the whole export", asy
     assert.equal(actual.matched,2);
     assert.equal(actual.omitted,1);
   }
+  // Compute the exact capacity from an ordinary hit with the same counter widths.
+  const ref = run(one,"id\n"+"x".repeat(15000)+"\nOK\n");
+  const full = "x".repeat(15000 + 16384 - Buffer.byteLength(JSON.stringify(ref)+"\n"));
+  for (const value of ["x".repeat(16080),full,full+"x"]) {
+    const result = run(one,"id\n"+value+"\nOK\n");
+    assert.equal(result.hits[0].start,value.length > full.length ? 3 : 2);
+    assert.equal(result.omitted,1);
+    if (value === full) assert.equal(Buffer.byteLength(JSON.stringify(result)+"\n"),16384);
+  }
+  const dates = "id,date\n1,2024-02-28\n2,2024-02-29\n3,2024-03-01\n4,2023-02-29\n";
+  for (const [op, ids] of [["before",["1"]],["since",["2","3"]]]) {
+    const filtered = run({select:["id"],where:[["date",op,"2024-02-29"]]},dates);
+    assert.deepEqual(filtered.hits.map(h => h.values.id),ids);
+    assert.equal(filtered.invalid_rows,1);
+  }
+  run({select:["id"],where:[["id","contains","x"]]},
+    "id\n"+"\u0301".repeat(200000)+"\u0323".repeat(200000)+"\n",true);
   const greek = "α\u0301\u0345", reordered = "α\u0345\u0301";
   assert.equal(run({...one,where:[["id","contains",greek]]},"id\n"+reordered+"\n").matched,1);
   run({schema:true},greek+","+reordered+"\n",true);

@@ -249,6 +249,14 @@ eq, since or before with string operands. See docs/datasets.md for limits."""
 
 
 def normalized(text):
+    if text.isascii():
+        return text.lower()
+    # Canonical reordering of a single descending run can take quadratic time.
+    marks = 0
+    for char in text:
+        marks = marks + 1 if unicodedata.category(char).startswith("M") else 0
+        if marks > 256:
+            raise Invalid("Too many consecutive Unicode marks in a normalized field.")
     return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
 
 
@@ -321,13 +329,15 @@ def table():
     require(schema or (fields and all(isinstance(k, str) and k in columns for k in fields)
                        and len(fields) == len(set(fields))), "Select distinct, existing columns.")
     checks = [predicate(f, columns) for f in filters]
-    # Reserve the complete envelope at maximum counter widths. An oversized hit
-    # must never occupy the last slot and displace a later, smaller hit.
+    # At most 33 bytes are uncertain until all five counters are known.
+    # A hit needs at least 37 bytes, so any borderline hit must be the last.
     max_rows = 1_000_000
     envelope = dict(rows=max_rows, bytes=1024 * MIB, sha256="0"*64, safety_notice=NOTICE,
                     hits=[], matched=max_rows, invalid_rows=max_rows, omitted=max_rows)
-    used = len(encode(envelope)) + 1  # trailing newline
-    rows = invalid = matched = 0
+    guaranteed = MAX_REPLY - len(encode(envelope)) - 1
+    slack = sum(len(str(v))-1 for v in envelope.values() if type(v) is int)
+    candidates = {}
+    rows = invalid = matched = used = 0
     hits = []
     start = 2
     for row in reader:
@@ -347,14 +357,23 @@ def table():
             continue
         hit = dict(start=first, end=reader.line_num, values={k: row[columns[k]] for k in fields})
         size = len(encode(hit)) + bool(hits)  # comma between hits
-        if used + size <= MAX_REPLY:
+        if used + size <= guaranteed:
             hits.append(hit)
             used += size
+        elif used + size <= guaranteed + slack:
+            # The first hit of each size at each prefix wins every tie.
+            candidates.setdefault((len(hits), used + size), hit)
     result = dict(rows=rows, bytes=source.total, sha256=source.digest.hexdigest(), safety_notice=NOTICE)
     if schema:
         result.update(columns=header)
     else:
-        result.update(hits=hits, matched=matched, invalid_rows=invalid, omitted=matched-len(hits))
+        result.update(hits=[], matched=matched, invalid_rows=invalid)
+        for (prefix, cost), hit in candidates.items():
+            result["omitted"] = matched - prefix - 1
+            if len(encode(result)) + cost + 1 <= MAX_REPLY:
+                hits = hits[:prefix] + [hit]
+                break
+        result.update(hits=hits, omitted=matched-len(hits))
     output = encode(result) + b"\n"
     require(len(output) <= MAX_REPLY, "Column names exceed the output limit.")
     sys.stdout.buffer.write(output)
