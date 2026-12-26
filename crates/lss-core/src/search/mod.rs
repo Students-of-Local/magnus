@@ -367,6 +367,25 @@ fn inferred_lookups(
     (lookup, inferred)
 }
 
+fn reference_limits(source: &str, network: &mut crate::config::NetworkConfig) {
+    let cap = if source == discovery::phase::SOURCE || discovery::terms::selected(source) {
+        1_000_000
+    } else if discovery::catalogs::selected(source)
+        || discovery::opportunities::selected(source)
+        || source == discovery::rights::SOURCE
+    {
+        2_000_000
+    } else if source == discovery::books::SOURCE {
+        network.max_body_bytes
+    } else {
+        return;
+    };
+    network.max_body_bytes = network.max_body_bytes.min(cap);
+    network.max_redirects = 0;
+    network.allow_private_urls = false;
+    network.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
+}
+
 /// Parallel multi-engine search with bounded per-source deadlines, disk+memory TTL cache,
 /// Reciprocal Rank Fusion + BM25 lexical scoring, hidden-gem boosting, and optional Liquid d1 reranking.
 pub async fn meta_search(
@@ -412,6 +431,20 @@ pub async fn meta_search(
         return Err(crate::error::LssError::InvalidArgument {
             field: "query".into(),
             message: "Use owner/repo#42 and terms without search operators.".into(),
+        });
+    }
+    let terminology = discovery && discovery::terms::selected(&sources[0]);
+    if terminology
+        && (opts.with_highlights
+            || opts.rerank_with_liquid
+            || parsed_q.has_filters()
+            || query.trim() != parsed_q.clean_query
+            || query.contains(char::is_control))
+    {
+        return Err(crate::error::LssError::InvalidArgument {
+            field: "query".into(),
+            message: "Use a public name or ID without search operators, highlights or reranking."
+                .into(),
         });
     }
     let rights = discovery && sources[0] == discovery::rights::SOURCE;
@@ -553,20 +586,10 @@ pub async fn meta_search(
         network.max_redirects = 0;
         network.allow_private_urls = false;
     }
-    let books = discovery && sources[0] == discovery::books::SOURCE;
     let nist = discovery && sources[0] == discovery::phase::SOURCE;
     let catalog = discovery && discovery::catalogs::selected(&sources[0]);
-    let opportunities = discovery && discovery::opportunities::selected(&sources[0]);
-    if books || nist || catalog || opportunities || rights {
-        network.max_redirects = 0;
-        network.allow_private_urls = false;
-        network.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
-    }
-    if catalog || opportunities || rights {
-        network.max_body_bytes = network.max_body_bytes.min(2_000_000);
-    }
-    if nist {
-        network.max_body_bytes = network.max_body_bytes.min(1_000_000);
+    if discovery {
+        reference_limits(&sources[0], &mut network);
     }
     if discovery && sources[0] == discovery::prices::SOURCE {
         if opts.with_highlights || parsed_q.has_filters() {

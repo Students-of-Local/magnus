@@ -14,6 +14,7 @@ Check which tools the host exposes. Keep private queries, paths and file content
 
 - **Compact MCP** offers `search` and `read`. To check a local connection, call `search` with `{"kind":"law","query":"US 17 USC 107"}`. Expect `law:us` and a GovInfo locator ending in `/17/107`. This does not verify the law in force.
 - **Full MCP** takes `sources` instead of `kind`. Use `search` with `{"query":"Python asyncio.TaskGroup","sources":["builtin:docs"]}`, then `scrape` for a public page. Check the tool schema before calling.
+- **Cell types and organisms** use one full MCP source, `builtin:cells` or `builtin:taxa`. Send only public terminology. Check the record behind `meta.obo_id` and distinguish an exact synonym from a related name or candidate. Repeat with the ID to exclude similar terms.
 - **Private MCP** offers only `private_search`. Use the operator's trusted Tor listener. Stop on route failure. Never retry over a public connection or promise anonymity.
 - **Local** uses only approved resources. For `local_find` use the assigned resource ID. Without a grant, ask for the specific file or index. Never send local results to a provider as a fallback.
 
