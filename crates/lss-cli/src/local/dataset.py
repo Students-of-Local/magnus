@@ -249,7 +249,7 @@ eq, since or before with string operands. See docs/datasets.md for limits."""
 
 
 def normalized(text):
-    return unicodedata.normalize("NFC", text.casefold())
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
 
 
 def typed(value, op):
@@ -321,13 +321,19 @@ def table():
     require(schema or (fields and all(isinstance(k, str) and k in columns for k in fields)
                        and len(fields) == len(set(fields))), "Select distinct, existing columns.")
     checks = [predicate(f, columns) for f in filters]
-    rows = invalid = matched = used = 0
+    # Reserve the complete envelope at maximum counter widths. An oversized hit
+    # must never occupy the last slot and displace a later, smaller hit.
+    max_rows = 1_000_000
+    envelope = dict(rows=max_rows, bytes=1024 * MIB, sha256="0"*64, safety_notice=NOTICE,
+                    hits=[], matched=max_rows, invalid_rows=max_rows, omitted=max_rows)
+    used = len(encode(envelope)) + 1  # trailing newline
+    rows = invalid = matched = 0
     hits = []
     start = 2
     for row in reader:
         source.size = 0
         rows += 1
-        require(rows <= 1_000_000 and len(row) == len(header), "Check row count and width.")
+        require(rows <= max_rows and len(row) == len(header), "Check row count and width.")
         first, start = start, reader.line_num + 1
         if schema:
             continue
@@ -340,7 +346,7 @@ def table():
         if len(hits) == cap:
             continue
         hit = dict(start=first, end=reader.line_num, values={k: row[columns[k]] for k in fields})
-        size = len(encode(hit)) + 1
+        size = len(encode(hit)) + bool(hits)  # comma between hits
         if used + size <= MAX_REPLY:
             hits.append(hit)
             used += size
@@ -349,14 +355,9 @@ def table():
         result.update(columns=header)
     else:
         result.update(hits=hits, matched=matched, invalid_rows=invalid, omitted=matched-len(hits))
-    while True:
-        output = encode(result) + b"\n"
-        if len(output) <= MAX_REPLY:
-            sys.stdout.buffer.write(output)
-            return
-        require(hits, "Column names exceed the output limit.")
-        hits.pop()
-        result["omitted"] += 1
+    output = encode(result) + b"\n"
+    require(len(output) <= MAX_REPLY, "Column names exceed the output limit.")
+    sys.stdout.buffer.write(output)
 
 
 try:

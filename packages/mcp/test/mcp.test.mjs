@@ -1735,13 +1735,24 @@ test("local table returns only requested cells and checks the whole export", asy
   const tsv = "case\tforce\nabc\t-8e-4\nxy\t 0.003\n";
   assert.equal(run({format:"tsv",select:["case"],where:[["force","lt","0"]]},tsv).hits[0].values.case,"abc");
   assert.equal(run({select:["id"],where:[["name","is","missing"]]},csv).matched,0);
+  const one = {select:["id"],limit:1};
+  for (const [a,b] of [["OK","second"],["a".repeat(16250),"OK"]]) {
+    const actual = run(one,"id\n"+a+"\n"+b+"\n");
+    assert.equal(actual.hits.length,1);
+    assert.equal(actual.hits[0].values.id,"OK");
+    assert.equal(actual.matched,2);
+    assert.equal(actual.omitted,1);
+  }
+  const greek = "α\u0301\u0345", reordered = "α\u0345\u0301";
+  assert.equal(run({...one,where:[["id","contains",greek]]},"id\n"+reordered+"\n").matched,1);
+  run({schema:true},greek+","+reordered+"\n",true);
   const many = run({select:["title"],limit:50}, "title\n" + ("字".repeat(2000)+"\n").repeat(25));
   assert.equal(many.hits.length,2);
   assert.equal(many.omitted,23);
   assert.equal(many.hits[1].values.title.length,2000);
   for (const request of [{select:["id","id"]}, {select:["missing"]}, {select:["id"],limit:true},
     {schema:true,select:["id"]}, {select:["id"],where:[["amount","gt","1_000"]]},
-    {select:["id"],where:[["date","before","2023-02-29"]]}, '{"select":["id"],"select":["SENTINEL"]}'])
+    {select:["id"],where:[["date","before","2023-02-29"]]}, '{"select":["id"],"select":["date"]}'])
     run(request,csv,true);
   for (const bad of ['"SENTINEL','bad"quote','extra,field','"x"oops','x'.repeat(1048577)])
     run({select:["id"],limit:1},"id\nfirst\n"+bad+"\n",true);

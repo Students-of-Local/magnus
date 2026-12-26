@@ -42,9 +42,9 @@ Use --format jsonl for multiple pages with one compact response per line. The sa
 For a simulation log, a historical register or a statement you exported yourself, run `ms local table` with Python 3.11 or newer. Pipe a JSON request line followed by a UTF-8 table. The tool reads a blocking stream once, offline. No account connection or database is required.
 
 ```bash
-printf 'run,date,force,note\n007,2020-02-29,3.2e-4,baseline\n008,2020-03-01,0.004,repeat\n' > runs.csv
-{ printf '%s\n' '{"schema":true}'; cat runs.csv; } | ms local table
-{ printf '%s\n' '{"select":["run","force"],"where":[["date","since","2020-03-01"],["force","gt","0.001"]]}'; cat runs.csv; } | ms local table
+sample='run,date,force,note\n007,2020-02-29,3.2e-4,baseline\n008,2020-03-01,0.004,repeat\n'
+{ printf '%s\n' '{"schema":true}'; printf '%b' "$sample"; } | ms local table
+{ printf '%s\n' '{"select":["run","force"],"where":[["date","since","2020-03-01"],["force","gt","0.001"]]}'; printf '%b' "$sample"; } | ms local table
 ```
 
 The second response finds run `008` on line 3. Lines start at the header and exclude the request. A quoted cell can span multiple lines. Verify `sha256` against the original bytes of the table, including any UTF-8 BOM. It cannot establish that the source was truthful or the upstream export complete.
