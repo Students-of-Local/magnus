@@ -51,7 +51,9 @@ impl Lookup {
                     || (c == '+'
                         && source == CELLS
                         && q[..i].ends_with(char::is_alphanumeric)
-                        && (i + 1 == q.len() || q[i + 1..].starts_with([' ', ',', ')'])))
+                        && (i + 1 == q.len()
+                            || q[i + 1..].starts_with([' ', ',', ')'])
+                            || q[i + 1..].starts_with(char::is_alphanumeric)))
             })
             || ["cl", "ncbitaxon"].iter().any(|key| {
                 q.to_ascii_lowercase()
@@ -99,7 +101,7 @@ pub(super) fn parse(source: &str, q: &str, data: &Value) -> Option<Vec<SearchHit
         return None;
     }
     let mut candidates = Vec::new();
-    let mut labels = HashMap::new();
+    let mut records = HashMap::new();
     for row in docs {
         let id = row["obo_id"].as_str()?;
         let (prefix, n) = id.split_once(':')?;
@@ -120,19 +122,26 @@ pub(super) fn parse(source: &str, q: &str, data: &Value) -> Option<Vec<SearchHit
         {
             obsolete |= flag.as_bool()?;
         }
-        if obsolete {
-            continue;
+        let label = if obsolete {
+            None
+        } else {
+            Some(row["label"].as_str()?.trim())
+        };
+        let (status, definition) = records.entry(id).or_insert((label, String::new()));
+        if *status != label {
+            return None;
         }
-        let label = row["label"].as_str()?.trim();
-        if label.is_empty()
-            || label.len() > 384
-            || label.contains(char::is_control)
-            || labels.insert(id, label).is_some_and(|prev| prev != label)
-        {
+        let Some(label) = label else { continue };
+        if label.is_empty() || label.len() > 384 || label.contains(char::is_control) {
             return None;
         }
         if lookup.id.as_ref().is_some_and(|wanted| wanted != id) {
             continue;
+        }
+        if definition.is_empty()
+            && let Some(d) = row["description"][0].as_str()
+        {
+            *definition = clean(d, 410);
         }
         let matches = |field: &str| {
             row[field].as_array().is_some_and(|a| {
@@ -152,15 +161,12 @@ pub(super) fn parse(source: &str, q: &str, data: &Value) -> Option<Vec<SearchHit
         } else {
             (4, "candidate")
         };
-        let evidence = row["description"][0]
-            .as_str()
-            .map_or_else(String::new, |d| clean(d, 410));
         let url = format!(
             "{OLS}/ontologies/{}/terms/http%253A%252F%252Fpurl.obolibrary.org%252Fobo%252F{key}",
             lookup.ontology
         );
-        let summary = format!("{id} ({reason}). {evidence}");
-        let mut h = hit(source, lookup.ontology, label, url, summary.trim())?;
+        let summary = format!("{id} ({reason}).");
+        let mut h = hit(source, lookup.ontology, label, url, &summary)?;
         h.meta.insert("obo_id".into(), json!(id));
         h.meta.insert("match_kind".into(), json!(reason));
         h.meta.insert("ontology".into(), json!(lookup.ontology));
@@ -170,7 +176,14 @@ pub(super) fn parse(source: &str, q: &str, data: &Value) -> Option<Vec<SearchHit
     Some(
         candidates
             .into_iter()
-            .filter_map(|(_, id, h)| labels.remove(id).map(|_| h))
+            .filter_map(|(_, id, mut h)| {
+                let (_, definition) = records.remove(id)?;
+                if !definition.is_empty() {
+                    h.snippet.push(' ');
+                    h.snippet.push_str(&definition);
+                }
+                Some(h)
+            })
             .collect(),
     )
 }
@@ -218,16 +231,39 @@ mod tests {
     }
 
     #[test]
+    fn restrict_public_lookups_even_with_permissive_config() {
+        for source in [CELLS, TAXA] {
+            for cap in [4096, 8_000_000] {
+                let mut net = crate::config::NetworkConfig {
+                    allow_private_urls: true,
+                    max_redirects: 8,
+                    max_body_bytes: cap,
+                    ..Default::default()
+                };
+                crate::search::reference_limits(source, &mut net);
+                assert!(!net.allow_private_urls);
+                assert_eq!(net.max_redirects, 0);
+                assert_eq!(net.max_body_bytes, cap.min(1_000_000));
+            }
+        }
+    }
+
+    #[test]
     fn identifier_queries_do_not_expand_into_prefix_matches() {
         for (source, id) in [(CELLS, "cl_0000232"), (TAXA, "NCBITaxon:4932")] {
             let url = request(source, id).unwrap();
             assert!(url.contains("&queryFields=obo_id&"));
             assert!(url.contains("&exact=true"));
         }
-        for name in ["CD4+ T cell", "CD8+ T cell"] {
+        for name in ["CD4+ T cell", "CD8+ T cell", "CD4+CD8+ T cell"] {
             assert!(super::super::plan(&[CELLS.into()], name).unwrap());
             assert!(request(CELLS, name).unwrap().contains("%2B+T+cell&"));
         }
+        assert!(
+            request(CELLS, "CD4+CD8+ T cell")
+                .unwrap()
+                .contains("CD4%2BCD8%2B+T+cell")
+        );
         for q in ["+CD4", "CD4++", "CD4 +T cell", "CD4+site:example.org"] {
             assert!(request(CELLS, q).is_none());
         }
@@ -263,6 +299,23 @@ mod tests {
         assert!(parse(CELLS, "RBC", &docs(vec![])).unwrap().is_empty());
         assert!(parse(CELLS, "RBC", &docs(vec![row; 33])).is_none());
         assert!(parse(CELLS, "RBC", &json!({})).is_none());
+    }
+
+    #[test]
+    fn keep_definitions_but_reject_conflicting_status_in_both_orders() {
+        let row = cell("0000232", "erythrocyte");
+        let mut detail = row.clone();
+        detail["description"] = json!(["Sample definition."]);
+        for mut pair in [vec![row.clone(), detail.clone()], vec![detail, row]] {
+            let hits = parse(CELLS, "RBC", &docs(pair.clone())).unwrap();
+            assert_eq!(hits.len(), 1);
+            assert!(hits[0].snippet.ends_with("Sample definition."));
+            for i in 0..2 {
+                pair[i]["obsolete"] = json!(true);
+                assert!(parse(CELLS, "RBC", &docs(pair.clone())).is_none());
+                pair[i]["obsolete"] = json!(false);
+            }
+        }
     }
 
     #[tokio::test]
@@ -316,7 +369,7 @@ mod tests {
         bad.sources.push("ddg".into());
         reject("RBC", &bad).await;
         // The first connection probes the local proxy. The second carries the request.
-        let _ = meta_search("CD4+ T cell", &cfg, None, &opts).await;
+        let _ = meta_search("CD4+CD8+ T cell", &cfg, None, &opts).await;
         drop(proxy.accept().unwrap());
         drop(proxy.accept().unwrap());
     }
