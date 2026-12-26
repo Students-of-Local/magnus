@@ -671,6 +671,23 @@ The publisher receives a request for its fixed feed URL. LSS matches all search 
 
 Choose the final HTTPS feed URL without query parameters, fragments, credentials, headers or browser mode. Only article links on that same HTTPS origin qualify. Redirected feeds and private-network mode overrides are rejected. Results cover the current feed only. Check the original link and publisher-supplied date. Use the registered name alone with plain search. Other sources, research or configured model ranking can send terms elsewhere.
 
+#### Add a JSON catalog by URL
+
+Use the final public HTTPS URL of a JSON snapshot. For example, search the [USGS daily earthquake feed](https://earthquake.usgs.gov/earthquakes/feed/v1.0/geojson.php). The contents change throughout the day.
+
+~~~sh
+ms source add quakes --kind records --url https://earthquake.usgs.gov/earthquakes/feed/v1.0/summary/all_day.geojson
+ms source test records:quakes --query Alaska --json
+ms search Alaska --sources records:quakes --json
+ms source remove quakes
+~~~
+
+In full MCP, call `source_manage` with `action: "add"`, `name`, `kind: "records"` and `url`. Pass only `["records:quakes"]` to `search.sources` to match locally. This selector skips preset expansion, result caching, highlights and model reranking. The publisher sees a request for the same URL for every search. Other sources you explicitly add to a search may receive your query.
+
+Use an array or one of `items`, `results`, `data`, `records`, `features`, `entries`, `docs` or `hits`. For nested or ambiguous data, provide [JSON Pointers](https://www.rfc-editor.org/rfc/rfc6901) such as `--item-selector /payload/list --title-selector /name --link-selector /links/0/href --snippet-selector /abstract`. In MCP use `itemSelector`, `titleSelector`, `linkSelector` and `snippetSelector`. The item pointer starts at the document. Other pointers start at each record.
+
+Use up to 4 MiB and 50,000 records. The endpoint must have no query, fragment, credentials, custom headers, browser or redirect. Local matching checks all 1 to 32 terms against the returned title and summary (up to 320 and 600 characters). Rows need a title, a public HTTPS link or root-relative path, and any requested fields. Hits include the catalog URL and zero-based `record_index`. Review links before following them.
+
 #### Search across public indexes
 
 Use `lss search "historic street maps" --sources builtin:frontier --limit 6 --json` for broad public discovery. Use this source alone. Check provider errors, then open the best original. If coverage is thin, try an earlier name, identifier or date in the relevant archive. Empty results cannot prove absence.

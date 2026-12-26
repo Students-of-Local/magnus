@@ -125,6 +125,7 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
         if matches!(key.as_str(), "x" | "twitter")
             || jurisdiction(&key)
             || key.starts_with("reddit:")
+            || key.starts_with("records:")
         {
             out.push(key);
             continue;
@@ -434,6 +435,13 @@ pub async fn meta_search(
             message: "YouTube search requires direct public access.".into(),
         });
     }
+    let fixed_records = sources.iter().any(|s| s.starts_with("records:"));
+    if fixed_records && (opts.with_highlights || opts.rerank_with_liquid) {
+        return Err(crate::error::LssError::InvalidArgument {
+            field: "records".into(),
+            message: "Search a fixed catalog without highlights or model reranking.".into(),
+        });
+    }
     let per_source = if parsed_q.has_filters() {
         (opts.limit * 2).clamp(6, 30)
     } else {
@@ -458,6 +466,7 @@ pub async fn meta_search(
         || pair.is_some()
         || wide
         || capture.is_some()
+        || fixed_records
         || opts.no_cache
         || transport.private_mode
         || (sources.iter().any(|s| s == "reddit")
