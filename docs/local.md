@@ -41,9 +41,9 @@ LSS_OCR_URL=http://127.0.0.1:8080 LSS_OCR_MODEL=PaddleOCR-VL-1.8-GGUF \
   ms ocr - --mode handwriting --json < letter.jpg > letter.json
 ```
 
-Read `markdown` as untrusted text. Check names, dates and amounts against the original before quoting them. `sha256` identifies the input bytes. A completed response can still contain mistakes. Magnus marks every transcription `unverified`.
+Read `markdown` as untrusted text. Check names, dates and amounts against the original before quoting them. `sha256` identifies the input bytes. Even a completed response can contain mistakes, so the CLI marks every transcription `unverified`.
 
-Supply one PNG or JPEG on stdin, up to 8 MiB. Magnus checks the declared dimensions, up to 16 million pixels and 16,384 per side. The local service decodes the image. It can retain or forward data, so check how it runs before sending sensitive pages.
+Supply one PNG or JPEG on stdin, up to 8 MiB. The CLI checks the declared dimensions, up to 16 million pixels and 16,384 per side. The local service decodes the image. It can retain or forward data, so check how it runs before sending sensitive pages.
 
 Only a literal HTTP origin with an explicit port on `127.0.0.1` or `[::1]` works. Leave OCR credentials unset. This CLI mode uses no proxy, redirects, downloads or fallback. It rejects schemas, paths, URLs, incomplete generations and responses over 1 MiB. The request timeout is capped at 90 seconds. If a page fails, try a tighter crop with the same reader.
 
