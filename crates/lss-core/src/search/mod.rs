@@ -125,6 +125,7 @@ pub fn expand_sources(raw: &[String], cfg: &Config) -> Vec<String> {
         if matches!(key.as_str(), "x" | "twitter")
             || jurisdiction(&key)
             || key.starts_with("reddit:")
+            || key.starts_with("records:")
         {
             out.push(key);
             continue;
@@ -434,6 +435,13 @@ pub async fn meta_search(
             message: "YouTube search requires direct public access.".into(),
         });
     }
+    let fixed_records = sources.iter().any(|s| s.starts_with("records:"));
+    if fixed_records && (opts.with_highlights || opts.rerank_with_liquid) {
+        return Err(crate::error::LssError::InvalidArgument {
+            field: "records".into(),
+            message: "Search a fixed catalog without highlights or model reranking.".into(),
+        });
+    }
     let per_source = if parsed_q.has_filters() {
         (opts.limit * 2).clamp(6, 30)
     } else {
@@ -458,6 +466,7 @@ pub async fn meta_search(
         || pair.is_some()
         || wide
         || capture.is_some()
+        || fixed_records
         || opts.no_cache
         || transport.private_mode
         || (sources.iter().any(|s| s == "reddit")
@@ -1966,6 +1975,34 @@ mod tests {
             cache::put_cached(&legacy, &seeded, 60);
             assert!(!meta_search("map", &cfg, None, &opts).await.unwrap().cached);
         }
+        // A previous catalog hit cannot survive a missing or replaced registration.
+        let mut old = seeded.clone();
+        old.diagnostics[0].source = "records:fixture".into();
+        let parts = [
+            "map",
+            "records:fixture",
+            "12",
+            "",
+            filters[0],
+            "0",
+            "0",
+            "0",
+            suffix[0],
+            suffix[1],
+        ];
+        cache::put_cached(&cache::cache_key("search", &parts), &old, 60);
+        let fresh = meta_search(
+            "map",
+            &cfg,
+            None,
+            &SearchOptions {
+                sources: vec!["records:fixture".into()],
+                ..opts.clone()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!fresh.cached && fresh.hits.is_empty() && !fresh.diagnostics[0].ok);
         let names = ["fixture".into(), "other".into()];
         assert!(!complete_search(&seeded, &names));
         seeded.diagnostics.push(seeded.diagnostics[0].clone());

@@ -1,4 +1,5 @@
 mod feed;
+mod records;
 
 use reqwest::Client;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
@@ -26,7 +27,7 @@ pub struct CustomSourceSpec {
     pub name: String,
     /// URL template containing `{query}` (or a base URL that expands to `{base}/search?q={query}`).
     pub url_template: String,
-    /// Parser mode: `auto` (default), `html`, `json`, `opds`, `rss`, or fixed `feed`.
+    /// Parser mode: `auto` (default), `html`, `json`, `opds`, `rss`, fixed `feed`, or fixed JSON `records`.
     #[serde(default = "default_kind")]
     pub kind: String,
     /// Category label used for hidden-gem ranking (`catalog`, `web`, `commerce`, `paper`, `forum`).
@@ -78,7 +79,7 @@ impl CustomSourceSpec {
     }
 
     pub fn build_query_url(&self, query: &str) -> String {
-        if self.kind == "feed" {
+        if matches!(self.kind.as_str(), "feed" | "records") {
             return self.url_template.clone();
         }
         let encoded = urlencoding_component(query);
@@ -179,6 +180,8 @@ pub fn upsert_custom_source(mut spec: CustomSourceSpec) -> Result<(CustomSourceS
     spec.name = normalize_source_name(&spec.name)?;
     if spec.kind == "feed" {
         feed::endpoint(&spec)?;
+    } else if spec.kind == "records" {
+        records::endpoint(&spec)?;
     }
     let url_check = spec.build_query_url("test");
     let parsed = url::Url::parse(&url_check).map_err(|e| LssError::InvalidUrl {
@@ -215,9 +218,46 @@ pub fn remove_custom_source(name: &str) -> Result<bool> {
 
 pub fn get_custom_source(name: &str) -> Option<CustomSourceSpec> {
     let lower = name.trim().to_ascii_lowercase();
-    load_custom_sources()
-        .into_iter()
-        .find(|s| s.enabled && s.name == lower)
+    let fixed = lower.strip_prefix("records:");
+    load_custom_sources().into_iter().find(|s| {
+        s.enabled && s.name == fixed.unwrap_or(&lower) && (fixed.is_none() || s.kind == "records")
+    })
+}
+
+// The transport receives only the validated URL. Neither parser can submit headers or a body.
+async fn fixed_catalog(
+    spec: &CustomSourceSpec,
+    query: &str,
+    limit: usize,
+    get: impl AsyncFnOnce(&str) -> Option<crate::http::FetchedBody>,
+) -> Result<Vec<SearchHit>> {
+    let records = spec.kind == "records";
+    let url = if records {
+        records::endpoint(spec)?
+    } else {
+        feed::endpoint(spec)?
+    };
+    let unavailable = || {
+        LssError::Upstream {
+        provider: spec.name.clone(),
+        message: if records {
+            "Check the fixed public JSON catalog, /JSON/Pointers, record limits and 1 to 32 search terms."
+        } else {
+            "Expected a fixed public RSS or Atom feed and 1 to 32 search terms."
+        }.into(),
+    }
+    };
+    let body = get(url.as_str()).await.ok_or_else(unavailable)?;
+    if body.status != 200 || body.final_url != url.as_str() {
+        return Err(unavailable());
+    }
+    let text = std::str::from_utf8(&body.bytes).map_err(|_| unavailable())?;
+    if records {
+        records::parse(spec, &url, text, query, limit)
+    } else {
+        feed::parse(spec, &url, text, query, limit)
+    }
+    .ok_or_else(unavailable)
 }
 
 /// Execute a query against a user/agent-registered custom source with full SSRF/privacy enforcement.
@@ -232,33 +272,31 @@ pub async fn query_custom_source(
     via_tor: bool,
     private_mode: bool,
 ) -> Result<Vec<SearchHit>> {
-    if spec.kind == "feed" {
-        let url = feed::endpoint(spec)?;
-        let unavailable = || LssError::Upstream {
-            provider: spec.name.clone(),
-            message: "Expected a fixed public RSS or Atom feed and 1 to 32 search terms.".into(),
-        };
-        if cfg.network.allow_private_urls {
-            return Err(unavailable());
-        }
-        let mut net = cfg.network.clone();
-        net.max_redirects = 0;
-        let fixed = crate::http::build_client_with_privacy(&net, proxy_url, private_mode)?;
-        let body = crate::http::fetch_bounded_with_transport(
-            &fixed,
-            url.as_str(),
-            &net,
-            None,
-            via_tor,
-            private_mode,
-        )
-        .await
-        .map_err(|_| unavailable())?;
-        if body.status != 200 || body.final_url != url.as_str() {
-            return Err(unavailable());
-        }
-        let xml = std::str::from_utf8(&body.bytes).map_err(|_| unavailable())?;
-        return feed::parse(spec, &url, xml, query, limit).ok_or_else(unavailable);
+    if matches!(spec.kind.as_str(), "feed" | "records") {
+        let records = spec.kind == "records";
+        return fixed_catalog(spec, query, limit, async |url| {
+            if cfg.network.allow_private_urls {
+                return None;
+            }
+            let mut net = cfg.network.clone();
+            net.max_redirects = 0;
+            if records {
+                net.max_body_bytes = net.max_body_bytes.min(4 * 1024 * 1024);
+            }
+            let fixed =
+                crate::http::build_client_with_privacy(&net, proxy_url, private_mode).ok()?;
+            crate::http::fetch_bounded_with_transport(
+                &fixed,
+                url,
+                &net,
+                None,
+                via_tor,
+                private_mode,
+            )
+            .await
+            .ok()
+        })
+        .await;
     }
     let target_url = spec.build_query_url(query);
     let validated =

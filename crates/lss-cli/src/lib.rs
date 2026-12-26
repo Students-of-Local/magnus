@@ -478,7 +478,7 @@ enum SourceAction {
         /// URL template with `{query}` (e.g. "https://catalog.example.org/search?q={query}") or base URL
         #[arg(long)]
         url: String,
-        /// Parser mode: auto (default), html, json, opds, rss, or feed (fixed public RSS or Atom URL)
+        /// Parser mode: auto (default), html, json, opds, rss, feed (fixed RSS or Atom) or records (fixed JSON)
         #[arg(long, default_value = "auto")]
         kind: String,
         /// Category label (catalog, web, commerce, paper, forum)
@@ -490,16 +490,16 @@ enum SourceAction {
         /// Optional custom header (`Name: Value`, repeatable)
         #[arg(long)]
         header: Vec<String>,
-        /// Optional CSS selector (HTML) or JSON array path (JSON) for result items
+        /// Optional CSS selector, JSON array path or /JSON/Pointer (records) for result items
         #[arg(long)]
         item_selector: Option<String>,
-        /// Optional CSS selector (HTML) or JSON field name for item title
+        /// Optional CSS selector (HTML) or JSON field name or /JSON/Pointer (records) for item title
         #[arg(long)]
         title_selector: Option<String>,
-        /// Optional CSS selector (HTML) or JSON field name for item URL
+        /// Optional CSS selector (HTML) or JSON field name or /JSON/Pointer (records) for item URL
         #[arg(long)]
         link_selector: Option<String>,
-        /// Optional CSS selector (HTML) or JSON field name for item snippet
+        /// Optional CSS selector (HTML) or JSON field name or /JSON/Pointer (records) for item snippet
         #[arg(long)]
         snippet_selector: Option<String>,
         /// Render page via the 5-tier browser escalation stack before parsing

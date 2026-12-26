@@ -495,12 +495,12 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
 
   server.tool(
     "source_manage",
-    "Dynamically add, list, live-test, or remove custom search sources, OPDS/HTML catalogs, RSS feeds, or JSON APIs (including optional CSS/JSON selectors and 5-tier browser rendering) without recompiling. Once added, any source works immediately in search, answer, similar, and research.",
+    "Dynamically add, list, live-test, or remove custom search sources, OPDS/HTML catalogs, RSS feeds, or JSON APIs (including optional CSS/JSON selectors and 5-tier browser rendering) without recompiling. For fixed JSON use kind records and search only records:NAME to match locally. Optional selectors are JSON Pointers in this mode.",
     {
       action: z.enum(["add", "list", "remove", "test"]).describe("Registry action"),
       name: z.string().optional().describe("Short source slug (required for add/remove/test)"),
-      url: z.string().optional().describe("For feed use a fixed public HTTPS URL. Other modes accept a {query} template or base URL."),
-      kind: z.enum(["auto", "html", "json", "opds", "rss", "feed"]).optional(),
+      url: z.string().optional().describe("For feed or records use a fixed public HTTPS URL without a query. Other modes accept a {query} template or base URL."),
+      kind: z.enum(["auto", "html", "json", "opds", "rss", "feed", "records"]).optional(),
       category: z.string().optional().describe("Category label such as catalog, web, commerce, paper, forum"),
       presets: z.array(z.string()).optional().describe("Presets to subscribe this source to (e.g. ['books', 'gems'])"),
       itemSelector: z.string().optional().describe("Optional CSS selector (HTML) or dotted JSON array path"),

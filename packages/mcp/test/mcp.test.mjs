@@ -58,6 +58,42 @@ function startMockHttpServer() {
   });
 }
 
+test("records searches use the local registry even with a remote server and colliding presets", async () => {
+  const { server, baseUrl } = await startMockHttpServer();
+  const tmp = mkdtempSync(path.join(tmpdir(), "lss-records-"));
+  let requests = 0;
+  server.on("request", () => requests++);
+  try {
+    const client = new LssClient({serverUrl:baseUrl, env:{
+      LSS_ALLOW_PRIVATE_URLS:"1", LSS_SOURCES_FILE:path.join(tmp,"sources.json"), LSS_CACHE_DIR:tmp,
+    }});
+    const catalog = { action:"add", name:"github", kind:"records", url:"https://example.org/data" };
+    await client.sourceManage(catalog);
+    const search = (selector="ReCoRdS:github") => client.search({sources:[selector], query:"local needle"});
+    await client.sourceManage({action:"add", name:"extra", kind:"json",
+      url:baseUrl+"/api?q={query}", presets:["records:github"]});
+    // Rust recognizes U+0085 as whitespace. JavaScript trim() does not.
+    for (const selector of ["records:github", "\u0085records:github", " \t\u0085 ReCoRdS:github "]) {
+      assert.match((await search(selector)).diagnostics[0].error, /fixed public JSON catalog/);
+    }
+    for (const field of ["itemSelector","linkSelector","titleSelector","snippetSelector"]) {
+      await assert.rejects(client.sourceManage({...catalog, url:"https://example.org/other", [field]:""}));
+    }
+    const saved = (await client.sourceManage({action:"list"})).sources.find(s => s.name==="github");
+    assert.equal(saved.url_template,catalog.url);
+    const changed = await client.sourceManage({...catalog,kind:"json",titleSelector:"",url:baseUrl+"/api?q={query}"});
+    assert.equal(changed.source.title_selector ?? null, null);
+    const after = await search();
+    assert.equal(after.diagnostics.length,1);
+    assert.match(after.diagnostics[0].error,/unrecognized search source/);
+    assert.equal(after.cached,false);
+    assert.equal(requests,0);
+  } finally {
+    server.close();
+    rmSync(tmp,{recursive:true,force:true});
+  }
+});
+
 test("LssClient enforces SSRF block by default and scrapes cleanly with opt-in local override", async () => {
   const { server, baseUrl } = await startMockHttpServer();
   try {
@@ -246,6 +282,24 @@ test("MCP server over stdio exposes all 19 tools, manages custom sources, scans 
       arguments: { action: "remove", name: "my_catalog" },
     });
     assert.equal(JSON.parse(rmSrc.content[0].text).removed, true);
+
+    const registry = async (action, extra = {}) => mcp.callTool({
+      name: "source_manage", arguments: {action, name:"lab_catalog", ...extra},
+    });
+    const registered = await registry("add", {kind:"records", url:"https://example.org/data",
+      itemSelector:"/collection/items", titleSelector:"/info/name", linkSelector:"/url", snippetSelector:"/summary"});
+    assert.equal(JSON.parse(registered.content[0].text).ok,true);
+    const saved = JSON.parse((await registry("list")).content[0].text).sources[0];
+    assert.deepEqual([saved.kind,saved.item_selector,saved.title_selector,saved.link_selector,saved.snippet_selector],
+      ["records","/collection/items","/info/name","/url","/summary"]);
+    // This test server enables private URLs. The public catalog must decline before any fetch.
+    const directTest = () => registry("test", {name:"records:lab_catalog", query:"needle"});
+    assert.match((await directTest()).content[0].text,/fixed public JSON catalog/);
+    // Changing kind must not silently turn a local filter into a remote search.
+    const changed = await registry("add", {kind:"json", url:baseUrl+"/api?q={query}"});
+    assert.equal(JSON.parse(changed.content[0].text).ok, true);
+    assert.match((await directTest()).content[0].text,/records:lab_catalog.*not found/);
+    assert.equal(JSON.parse((await registry("remove")).content[0].text).removed,true);
 
     // Verify ultrafast Rust AV + prompt-injection scan tool over MCP.
     const scanRes = await mcp.callTool({
