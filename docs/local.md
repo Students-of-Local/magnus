@@ -17,7 +17,7 @@ cat first.json second.json | ms local readings "Lily Kanely" --edits 1
 cat evidence/letter/provenance.json full.json top.json upper.json | ms local readings "Hewitt" --limit 5
 ```
 
-Magnus matches consecutive whole words within each reading. It ignores case and treats punctuation as a separator. Use this for space-separated writing. Exact matches come first. With `--edits 1`, one alphabetic word can differ by one character. Both spellings must have at least four letters. Numbers never get fuzzy matches. Check `observed` for what the model actually read.
+The command matches consecutive whole words within each reading. It ignores case and treats punctuation as a separator. Use this for space-separated writing. Exact matches come first. With `--edits 1`, one alphabetic word can differ by one character. Both spellings must have at least four letters. Numbers never get fuzzy matches. Check `observed` for what the model actually read.
 
 Line numbers start at one within that reading. For a view, `box_px` locates the entire crop on the source page. The recorded hashes link the inputs but cannot authenticate a manifest. Readings can disagree, overlap or repeat the same error.
 
