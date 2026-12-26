@@ -1,4 +1,5 @@
 """Check a copied CLI in isolation. No downloads, models or optional packages."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -8,12 +9,8 @@ import subprocess
 import sys
 import tempfile
 
-with tempfile.TemporaryDirectory() as d:
-    root = Path(d)
-    binary = shutil.copy(Path(sys.argv[1]).absolute(), root)
-    (root/"json.py").write_text("raise RuntimeError('loaded working directory')")
-    private = root/"PRIVATE.py"
-    private.write_text("raise RuntimeError('executed source')\nreturn 1\n")
+
+def check_files(d, root, binary, private):
     def call(*args, fail=False, runtime=sys.executable):
         p = subprocess.run([binary, "--json", "--config", private, "local", *args],
                            env=dict(os.environ, PYTHONPATH=d, LSS_LOCAL_PYTHON=str(runtime),
@@ -257,6 +254,8 @@ with tempfile.TemporaryDirectory() as d:
     collect("study", raw, fail=True)
     assert not (root / "absent").exists() and (root/"study").read_bytes() == (root/"copy").read_bytes()
 
+
+def check_board(d, root, binary, private):
     def board(data, *options, fail=False):
         if isinstance(data, list):
             data = b"".join(json.dumps(c).encode() + b"\n" for c in data)
@@ -449,4 +448,25 @@ with tempfile.TemporaryDirectory() as d:
     report(raw, question="r.1.1", fail=True)
     board(b'x\nx'+b'"'*2998, "report", "--question", "q", "--run", "r", "--query", "x",
           "--source", "\U00010000"*512, "--owner", '"'*200, fail=True)
-    print("Portable local CLI passed")
+
+
+def run(check):
+    with tempfile.TemporaryDirectory() as d:
+        root = Path(d)
+        binary = shutil.copy(Path(sys.argv[1]).absolute(), root)
+        (root/"json.py").write_text("raise RuntimeError('loaded working directory')")
+        private = root/"PRIVATE.py"
+        private.write_text("raise RuntimeError('executed source')\nreturn 1\n")
+        try:
+            check(d, root, binary, private)
+        except SystemExit as error:
+            raise RuntimeError(f'{check.__name__} exited before completing') from error
+
+
+# Independent workspaces let the two groups use the same filenames and launch
+# real processes concurrently. Wait for both cleanups before reporting success.
+with ThreadPoolExecutor(max_workers=2) as pool:
+    jobs = [pool.submit(run, check) for check in (check_files, check_board)]
+    for job in jobs:
+        job.result()
+print("Portable local CLI passed")
