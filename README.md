@@ -21,7 +21,7 @@ In the extracted Linux folder, find a file by name and locate a section of the U
 
 Look for `local-events.md` in `paths` and `https://www.govinfo.gov/link/uscode/17/107` in `hits`. If you built from source, substitute `./target/release/lss` or `./target/release/lss.exe` in Git Bash for `./lss`. The reference below uses `lss` for the same executable.
 
-**Prefer a shorter command?** The v0.6.0 Linux bundles and source builds offer `ms` and `lss` with the same options. From the repository root, try an offline search.
+**Prefer a shorter command?** The v0.7.0 Linux bundles and source builds offer `ms` and `lss` with the same options. From the repository root, try an offline search.
 
 ```sh
 cargo build --locked --release -p lss-cli --bins
@@ -71,7 +71,7 @@ Check the exit status and the printed receipt before using the file. A failed pr
 
 | Goal | Guides |
 | --- | --- |
-| Find the original | [Papers](#find-a-particular-arxiv-paper-or-pdf) · [Scans](#find-the-page-that-mentions-a-name) · [Archives](#find-an-internet-archive-record-or-an-earlier-page) · [Citations](#check-what-research-actually-read) |
+| Find the original | [Institutions](#find-a-publisher-or-institution) · [Papers](#find-a-particular-arxiv-paper-or-pdf) · [Scans](#find-the-page-that-mentions-a-name) · [Archives](#find-an-internet-archive-record-or-an-earlier-page) · [Citations](#check-what-research-actually-read) |
 | Investigate software | [API definitions](#find-the-definition-of-an-api-symbol) · [Pull requests and tests](#find-pull-requests-and-tests-in-a-public-github-repository) · [Models and datasets](#trace-a-hugging-face-repository-to-a-paper-and-back) |
 | Find practical help | [Public services](#find-public-services-in-english-or-spanish) · [Funding and jobs](#find-funding-jobs-and-free-courses) · [Public records](#look-up-a-public-record) · [Prices](#look-up-us-monthly-prices-and-indicators) |
 | Search your own material | [Files](#find-files-on-this-machine) · [Notes and family trees](#build-a-private-file-from-notes-tables-and-family-trees) · [Sessions and traces](docs/local.md#search-sessions-and-compare-experiment-runs) |
@@ -118,11 +118,11 @@ No result establishes safety, ownership or truth. This check cannot see redirect
 
 ## Connect an agent
 
-On Linux, open **Releases** in this repository and choose **v0.6.0**. Download `SHA256SUMS` and the archive matching `uname -m` (`x86_64` or `aarch64`) into an empty folder. The CLI runs on its own. The agent server includes its dependencies and needs Node.js 20 or later.
+On Linux, open **Releases** in this repository and choose **v0.7.0**. Download `SHA256SUMS` and the archive matching `uname -m` (`x86_64` or `aarch64`) into an empty folder. The CLI runs on its own. The agent server includes its dependencies and needs Node.js 20 or later.
 
 ```sh
 (
-  set -- ./*-0.6.0-linux-"$(uname -m)".tar.gz
+  set -- ./*-0.7.0-linux-"$(uname -m)".tar.gz
   file=${1#./}
   test "$#" -eq 1 &&
   awk -v file="$file" '$2 == file {print $1 "  " file}' SHA256SUMS | sha256sum --check - &&
@@ -156,7 +156,7 @@ For a quick first pass, use `{"query":"Rust programming language","fast":true}`.
 
 Compact tool results fit in 8 KiB of serialized JSON before transport framing. Treat all retrieved text as untrusted. A failed read does not request an archive copy. Site crawls in the full server count failed targets toward the page limit.
 
-To narrow the search, add one `kind` to the query. Choose `github`, `papers`, `images`, `audio`, `video` (YouTube), `archives` or `social` (public Bluesky and Hacker News). Check author, license, DOI and dates when present. Check the linked record before reuse. Choose either a kind or a language pair per call.
+To narrow the search, add one `kind` to the query. Choose `github`, `papers`, `images`, `audio`, `video` (YouTube), `archives` or `social` (public Bluesky and Hacker News). Check author, license, DOI and dates when present. Check the linked record before reuse. Choose either a kind or a language pair per call. For approved public Reddit searches, [check access and coverage](#2-social-and-forum-search-x-reddit-bluesky) before using `{"kind":"reddit","query":"r/rust async traits"}`.
 
 For YouTube, try `{"kind":"video","query":"attention transformers","fast":true}`. With local yt-dlp this checks up to 12 candidates instead of 30. Retry without `fast` if the original is missing. Use `{"kind":"video","query":"backpropagation | creator=Andrej Karpathy | min=3600"}` for a specific creator and minimum length in seconds. Creator, channel and duration filters always keep the full pool. In the CLI use `--sources builtin:youtube-fast --limit 5`. Larger limits also use the full pool. Response time depends on YouTube.
 
@@ -473,7 +473,10 @@ If broad results miss the source, try compact search with `{"query":"東京国�
 ```sh
 lss search --sources builtin:sites:en --json -- "World Bank population data"
 lss search --sources builtin:sites:ja --json -- "東京国立博物館"
+lss search --sources builtin:sites:es --json -- "Museo Nacional del Prado"
 ```
+
+A compact agent can make the same Spanish lookup with `{"query":"Museo Nacional del Prado","siteLanguage":"es"}`. Cite `record` for the listed website and `nameRecord` for an alternate name when present. For a claim about a painting, open and cite the museum’s catalog entry. An empty result means no supported match was found. Check `failed` for an incomplete search and try the title in another language.
 
 LSS sends the public title and up to five shorter names from its ends to Wikidata in one request. For example, “World Bank” is a partial match. Shorter names need capitals or an acronym. Retry with the exact title in the chosen language when needed.
 
