@@ -62,16 +62,25 @@ impl Lookup {
 
 pub(super) fn request(source: &str, q: &str) -> Option<String> {
     let lookup = Lookup::new(source, q)?;
+    let fields = if lookup.id.is_some() {
+        "obo_id"
+    } else {
+        "label,synonym,obo_id,short_form"
+    };
     let mut url = Url::parse(&format!("{OLS}/search")).ok()?;
     url.query_pairs_mut()
         .append_pair("q", lookup.id.as_deref().unwrap_or(q))
         .append_pair("ontology", lookup.ontology)
         .append_pair("type", "class")
-        .append_pair("queryFields", "label,synonym,obo_id,short_form")
+        .append_pair("queryFields", fields)
         .append_pair("obsoletes", "false")
         // Exclude imported classes, such as Gene Ontology entries bundled with CL.
         .append_pair("local", "true")
         .append_pair("rows", "32");
+    // Prefix expansion can bury an exact ID behind hundreds of longer numbers.
+    if lookup.id.is_some() {
+        url.query_pairs_mut().append_pair("exact", "true");
+    }
     Some(url.into())
 }
 
@@ -191,6 +200,18 @@ mod tests {
         assert_eq!(one[0].meta["obo_id"], "CL:0000232");
         assert!(one[0].url.ends_with("obo%252FCL_0000232"));
         assert!(parse(CELLS, "CL:0000012", &entries).unwrap().is_empty());
+    }
+
+    #[test]
+    fn identifier_queries_do_not_expand_into_prefix_matches() {
+        for (source, id) in [(CELLS, "cl_0000232"), (TAXA, "NCBITaxon:4932")] {
+            let url = request(source, id).unwrap();
+            assert!(url.contains("&queryFields=obo_id&"));
+            assert!(url.contains("&exact=true"));
+        }
+        let name = request(TAXA, "baker's yeast").unwrap();
+        assert!(name.contains("&queryFields=label%2Csynonym"));
+        assert!(!name.contains("&exact=true"));
     }
 
     #[test]

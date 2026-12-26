@@ -594,7 +594,7 @@ ms search 'NCBITaxon:4932' --sources builtin:taxa --json
 
 Use one source at a time. Full MCP accepts the same query and `"sources":["builtin:cells"]` or `"sources":["builtin:taxa"]`. This sends the public name or ID to [EMBL-EBI's Ontology Lookup Service](https://www.ebi.ac.uk/ols4/ols3help). Keep personal notes and sample information out of the query.
 
-Use `builtin:cells` for Cell Ontology and `builtin:taxa` for NCBI Taxonomy, including microbes. An ID filters out other IDs. A name ranks matching labels and explicitly marked exact synonyms first within the first 32 candidates. Check `meta.obo_id`, `meta.match_kind` and the linked record. A related name or a broad match is a lead. An empty result can reflect incomplete coverage. For private spreadsheet cells, use the [offline tools](docs/local.md).
+Use `builtin:cells` for Cell Ontology and `builtin:taxa` for NCBI Taxonomy, including microbes. An ID requests an exact match and discards any other identifiers. A name ranks matching labels and explicitly marked exact synonyms first within the first 32 candidates. Check `meta.obo_id`, `meta.match_kind` and the linked record. A related name or a broad match is a lead. An empty result can reflect incomplete coverage. For private spreadsheet cells, use the [offline tools](docs/local.md).
 
 ### Look up a phase temperature
 
