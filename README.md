@@ -583,6 +583,19 @@ A bare domain includes subdomains. Use a full HTTP or HTTPS prefix to require th
 
 A result can match any included prefix. Exclusions always win. The same rules apply to `--include-domains` and `--exclude-domains`. Web engines receive your public query. The CLI checks returned links before ranking them, even when a provider ignores the filters. A missing result can mean the provider never returned that page.
 
+### Find a cell type or an organism
+
+```sh
+ms search 'red blood cell' --sources builtin:cells --json
+ms search 'CL:0000232' --sources builtin:cells --json
+ms search "baker's yeast" --sources builtin:taxa --json
+ms search 'NCBITaxon:4932' --sources builtin:taxa --json
+```
+
+Use one source at a time. Full MCP accepts the same query and `"sources":["builtin:cells"]` or `"sources":["builtin:taxa"]`. This sends the public name or ID to [EMBL-EBI's Ontology Lookup Service](https://www.ebi.ac.uk/ols4/ols3help). Keep personal notes and sample information out of the query.
+
+Use `builtin:cells` for Cell Ontology and `builtin:taxa` for NCBI Taxonomy, including microbes. An ID filters out other IDs. A name ranks matching labels and explicitly marked exact synonyms first within the first 32 candidates. Check `meta.obo_id`, `meta.match_kind` and the linked record. A related name or a broad match is a lead. An empty result can reflect incomplete coverage. For private spreadsheet cells, use the [offline tools](docs/local.md).
+
 ### Look up a phase temperature
 
 Use the [NIST Chemistry WebBook, SRD 69](https://webbook.nist.gov/chemistry/) to identify a species first. For example, “deuterium” can refer to an atom or a molecule. Check the formula and CAS number.

@@ -414,6 +414,20 @@ pub async fn meta_search(
             message: "Use owner/repo#42 and terms without search operators.".into(),
         });
     }
+    let terminology = discovery && discovery::terms::selected(&sources[0]);
+    if terminology
+        && (opts.with_highlights
+            || opts.rerank_with_liquid
+            || parsed_q.has_filters()
+            || query.trim() != parsed_q.clean_query
+            || query.contains(char::is_control))
+    {
+        return Err(crate::error::LssError::InvalidArgument {
+            field: "query".into(),
+            message: "Use a public name or ID without search operators, highlights or reranking."
+                .into(),
+        });
+    }
     let rights = discovery && sources[0] == discovery::rights::SOURCE;
     if rights && (opts.with_highlights || parsed_q.has_filters()) {
         return Err(crate::error::LssError::InvalidArgument {
@@ -557,7 +571,7 @@ pub async fn meta_search(
     let nist = discovery && sources[0] == discovery::phase::SOURCE;
     let catalog = discovery && discovery::catalogs::selected(&sources[0]);
     let opportunities = discovery && discovery::opportunities::selected(&sources[0]);
-    if books || nist || catalog || opportunities || rights {
+    if books || nist || catalog || opportunities || rights || terminology {
         network.max_redirects = 0;
         network.allow_private_urls = false;
         network.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
@@ -565,7 +579,7 @@ pub async fn meta_search(
     if catalog || opportunities || rights {
         network.max_body_bytes = network.max_body_bytes.min(2_000_000);
     }
-    if nist {
+    if nist || terminology {
         network.max_body_bytes = network.max_body_bytes.min(1_000_000);
     }
     if discovery && sources[0] == discovery::prices::SOURCE {

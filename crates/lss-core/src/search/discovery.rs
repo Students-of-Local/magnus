@@ -16,6 +16,7 @@ pub(super) mod scans;
 mod sites;
 pub(super) mod suppliers;
 mod symbols;
+pub(super) mod terms;
 use crate::error::{LssError, Result};
 use crate::http::FetchedBody;
 use crate::security::sanitize_external_text as clean;
@@ -46,6 +47,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
             || audio::selected(&source)
             || source.starts_with(books::SOURCE)
             || source.starts_with(prices::SOURCE)
+            || terms::selected(&source)
             || source.starts_with(symbols::SOURCE)
     })
 }
@@ -55,6 +57,12 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         return Ok(false);
     }
     let source = raw[0].trim().to_ascii_lowercase();
+    if terms::selected(&source) && terms::request(&source, query).is_none() {
+        return Err(LssError::InvalidArgument {
+            field: "query".into(),
+            message: "Use a public name or CL:0000232 for cells, NCBITaxon:4932 for taxa.".into(),
+        });
+    }
     if source.starts_with(licenses::SOURCE)
         && (source != licenses::SOURCE || !licenses::valid(query))
     {
@@ -147,6 +155,9 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
 }
 
 fn request(source: &str, query: &str, limit: usize, today: NaiveDate) -> String {
+    if terms::selected(source) {
+        return terms::request(source, query).expect("validated ontology lookup");
+    }
     if source == prices::SOURCE {
         return prices::request(query).expect("validated series");
     }
@@ -300,6 +311,9 @@ fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<V
     }
     if let Some(kind) = source.strip_prefix(hub::PREFIX) {
         return hub::parse(source, kind, query, &data);
+    }
+    if terms::selected(source) {
+        return terms::parse(source, query, &data);
     }
     if source == prices::SOURCE {
         return prices::parse(query, now.date_naive(), &data);
