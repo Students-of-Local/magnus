@@ -8,6 +8,21 @@ Use a trusted Unix computer, Python 3.11 or newer and a private working director
 
 Pipe JSON Lines to `ms local board gaps` to find unanswered questions, incomplete searches and conflicting evidence. The [research board guide](research-board.md) covers reports, definitions, task owners, graphs and dataset exports.
 
+## Find a name across several readings of a scan
+
+Keep the compact JSON from each `ms ocr - --mode handwriting --json` run. Pipe the readings for the same image into one search. If you also read crops, put the original `ms local capture --views` manifest first. Read the exported PNGs, including the full-page PNG, to match their recorded hashes.
+
+```sh
+cat first.json second.json | ms local readings "Lily Kanely" --edits 1
+cat evidence/letter/provenance.json full.json top.json upper.json | ms local readings "Hewitt" --limit 5
+```
+
+Magnus matches consecutive whole words within each reading. It ignores case and treats punctuation as a separator. Use this for space-separated writing. Exact matches come first. With `--edits 1`, one alphabetic word can differ by one character. Both spellings must have at least four letters. Numbers never get fuzzy matches. Check `observed` for what the model actually read.
+
+Line numbers start at one within that reading. For a view, `box_px` locates the entire crop on the source page. The recorded hashes link the inputs but cannot authenticate a manifest. Readings can disagree, overlap or repeat the same error.
+
+This offline command accepts up to 32 readings and 4 MiB total on stdin. Each transcript can use 1 MiB, with 100,000 words across all readings. Queries can use 16 words and 256 characters. The response counts all matches and reports how many it omitted to fit the limit or 32 KiB.
+
 ## Compare publisher disclosures offline
 
 Copy a publisher object from a saved page's structured data. Give each record its page URL. When you know the expected host from an independent directory, include it too.

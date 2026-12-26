@@ -219,6 +219,54 @@ def check_files(d, root, binary, private):
     assert tree(block, "here", "--after", "5")["hits"][0]["lines"] == [7, 8]
     tree(block.replace(b"here", b"here "), "here", fail=True)
 
+    def readings(term, data, *args, fail=False):
+        result = subprocess.run([binary, "local", "readings", term, *args],
+                                env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable), cwd=root,
+                                input=data, capture_output=True, timeout=10)
+        assert bool(result.returncode) == fail and not result.stderr and b"PRIVATE" not in result.stdout
+        assert len(result.stdout) <= 32768
+        return json.loads(result.stdout)
+
+    def pack(*items):
+        return b"\n".join(json.dumps(o, indent=1).encode() for o in items)
+
+    sample = dict(engine="local_vlm", mode="handwriting", sha256="a"*64, pages_processed=1,
+                  elapsed_ms=4, injection_warnings=[], safety_notice="Untrusted", unverified=True,
+                  model="reader", markdown="Café\nKamely 1907")
+    other = dict(sample, markdown="Cafe\u0301\r\nKanely 1907", model="second")
+    both = pack(sample, other)
+    found = readings("CAFÉ Kanely", both, "--edits", "1", "--limit", "1")
+    assert (found["exact"], found["variants"], found["omitted"], found["matched_readings"]) == (1, 1, 1, 2)
+    hit, = found["hits"]
+    assert hit["model"] == "second" and hit["lines"] == [1, 2] and hit["edits"] == 0
+    assert readings("Kanely", pack(sample), "--edits", "1")["hits"][0]["observed"] == ["Kamely"]
+    for query in ["1907 Café", "Kame", "Kamely 1908", "KameIy 1906"]:
+        assert not readings(query, both, "--edits", "1")["hits"]
+    for query, witness in [("Jon", "John"), ("John", "Jon"), ("John Holt", "Joan Hilt")]:
+        assert not readings(query, pack(dict(sample, markdown=witness)), "--edits", "1")["hits"]
+    page = dict(page=5, full_pixels=[50, 60], box_px=[0, 0, 50, 60], pixels=[50, 60], views=[])
+    proof = dict(source_sha256="1"*64, box_1000=[0, 0, 1000, 1000],
+                 pages=[page], outputs={"page-5.png": "a"*64})
+    for key, (name, y, h) in zip("bcde", [("top", 0, 20), ("upper", 0, 36),
+                                           ("lower", 24, 36), ("bottom", 40, 20)]):
+        path = f"page-5-{name}.png"
+        page["views"].append(dict(file=path, clockwise=0, box_px=[0, y, 50, y+h], pixels=[50, h]))
+        proof["outputs"][path] = key*64
+    crop = dict(other, sha256="e"*64)
+    hit, = readings("Kanely", pack(proof, sample, crop))["hits"]
+    assert hit["page"] == 5 and hit["file"] == "page-5-bottom.png" and hit["box_px"] == [0,40,50,60]
+    for bad in [pack(sample, crop), both+b" PRIVATE", both+b' {"a":1,"a":2}', both+b' {"a":NaN}',
+                pack(sample, dict(other, markdown="PRIVATE\u202e")), pack(sample, dict(other, pages_processed=True)),
+                pack(proof, dict(crop, sha256="f"*64)), pack(*[sample]*33), pack(dict(sample, markdown="a "*100001))]:
+        readings("Café", bad, "--limit", "1", fail=True)
+    many = readings("É"*200, pack(dict(sample, markdown=("é"*200+" ")*100)), "--limit", "50")
+    assert many["exact"] == 100 == many["omitted"]+len(many["hits"]) and many["omitted"] > 50
+    unreadable = readings("Café", pack(dict(sample, markdown="[?]"), sample))
+    assert unreadable["readings"] == 2 and unreadable["matched_readings"] == 1
+    page["views"][-1]["box_px"][1] += 1
+    readings("Café", pack(proof, sample, crop), fail=True)
+    readings("a"*257, both, fail=True)
+
     def genealogy(request, records, fail=False, mode=()):
         data = request if isinstance(request, bytes) else json.dumps(request).encode()
         p = subprocess.run([binary, "local", "genealogy", *mode],
