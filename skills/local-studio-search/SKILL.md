@@ -64,6 +64,8 @@ Check `failed`, `omitted` and source warnings when present. Retry a thin fast se
 
 For 1920 US census cards, `ms archive soundex PA T615 --json` sends the state series to Internet Archive and filters codes locally. Check every matching item. Use `ms archive frame ITEM COUNT` offline. Add exclusive `--after` and `--before` bounds only after reading all cards on a sorted image. Confirm names on the original schedule. Treat gaps as unknown.
 
+For a file inside a public Hugging Face repo, use full `search` with `{"sources":["builtin:hf:files"],"query":"dataset ylecun/mnist | test parquet"}`. Replace `dataset` with `model` or `space` as needed. Cite the revision and file page. Check the byte size, license and any reported hash before using a file.
+
 ## Work offline
 
 For a [CSV or TSV export](../../docs/datasets.md#search-an-export-without-an-index), pipe one JSON line and the table into `ms local table`. Start with `{"schema":true}`, then select just the fields you need. Check `invalid_rows`, `omitted`, physical lines and the input digest before reporting coverage.

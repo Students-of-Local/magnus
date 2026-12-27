@@ -370,6 +370,8 @@ fn inferred_lookups(
 fn reference_limits(source: &str, network: &mut crate::config::NetworkConfig) {
     let cap = if source == discovery::phase::SOURCE || discovery::terms::selected(source) {
         1_000_000
+    } else if source == discovery::hub::FILES {
+        discovery::hub::BODY_LIMIT
     } else if discovery::catalogs::selected(source)
         || discovery::opportunities::selected(source)
         || source == discovery::rights::SOURCE
@@ -434,8 +436,10 @@ pub async fn meta_search(
         });
     }
     let terminology = discovery && discovery::terms::selected(&sources[0]);
-    if terminology
-        && (opts.with_highlights
+    let hub_files = discovery && sources[0] == discovery::hub::FILES;
+    if (terminology || hub_files)
+        && ((hub_files && opts.time_range.is_some())
+            || opts.with_highlights
             || opts.rerank_with_liquid
             || parsed_q.has_filters()
             || query.trim() != parsed_q.clean_query
