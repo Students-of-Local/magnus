@@ -2175,10 +2175,10 @@ mod tests {
             "dataverse",
             "harvard_dataverse",
         ] {
-            assert!(keep_until_timeout(
-                &[format!(" {} ", source.to_uppercase())],
-                source
-            ));
+            let requested = [format!(" {} ", source.to_uppercase())];
+            let planned = expand_sources(&requested, &Config::default());
+            assert_eq!(planned, [source]);
+            assert!(keep_until_timeout(&requested, &planned[0]));
             for preset in ["datasets", "ML_DATASETS"] {
                 assert!(keep_until_timeout(&[preset.into()], source));
             }
@@ -2227,6 +2227,11 @@ mod tests {
                     name.as_str(),
                     "huggingface" | "dataverse" | "zenodo" | "arxiv"
                 ) {
+                    // Every retained request must be polled before the cutoff.
+                    assert!(
+                        rx.has_changed().is_ok(),
+                        "{name} started after cancellation"
+                    );
                     rx.changed().await.unwrap_err();
                 }
                 if name == "dataverse" {
@@ -2263,7 +2268,13 @@ mod tests {
         .unwrap();
         assert_eq!(diagnostics.len(), plan.len());
         assert_eq!(hits.len(), 8);
-        assert!(hits.iter().any(|h| h.url.ends_with("/zenodo")));
+        assert_eq!(
+            hits.iter()
+                .take(opts.limit)
+                .map(|h| h.source.as_str())
+                .collect::<Vec<_>>(),
+            ["zenodo"]
+        );
         let diag = |name: &str| diagnostics.iter().find(|d| d.source == name).unwrap();
         assert_eq!(diag("dataverse").error.as_deref(), Some("provider timeout"));
         assert!(diag("github").error.as_ref().unwrap().contains("grace"));
