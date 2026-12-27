@@ -74,15 +74,14 @@ fn licenses(value: &Value) -> Option<Vec<&str>> {
         Value::Null => vec![],
         _ => return None,
     };
-    values
-        .iter()
-        .all(|s| {
-            !s.is_empty()
-                && s.len() <= 80
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-._+".contains(&b))
-        })
-        .then_some(values)
+    values.iter().all(|s| valid_license(s)).then_some(values)
+}
+
+fn valid_license(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 80
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-._+".contains(&b))
 }
 
 fn safe_path(name: &str) -> bool {
@@ -90,7 +89,7 @@ fn safe_path(name: &str) -> bool {
         c.is_control()
             || matches!(c,
         '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' |
-        '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
+        '\u{2060}'..='\u{206f}' | '\u{fe00}'..='\u{fe0f}' | '\u{e0100}'..='\u{e01ef}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
     };
     name.len() <= 384
         && !name.contains(['\\', '%', '?', '#', ':'])
@@ -126,9 +125,12 @@ fn variant(name: &str, parts: &[&str]) -> bool {
     })
 }
 
+// Flattening the remaining keys forces objects and rules out positional arrays.
 // Deserialize identity, access and file fields directly so duplicate keys are errors.
 #[derive(Deserialize)]
 struct Listing {
+    #[serde(flatten)]
+    _other: serde::de::IgnoredAny,
     id: String,
     sha: String,
     private: bool,
@@ -138,16 +140,22 @@ struct Listing {
     #[serde(rename = "cardData")]
     card: Option<Card>,
     siblings: Vec<File>,
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct Card {
+    #[serde(flatten)]
+    _other: serde::de::IgnoredAny,
     #[serde(default)]
     license: Value,
 }
 
 #[derive(Deserialize)]
 struct File {
+    #[serde(flatten)]
+    _other: serde::de::IgnoredAny,
     rfilename: String,
     size: u64,
     #[serde(default, deserialize_with = "present_lfs")]
@@ -156,6 +164,8 @@ struct File {
 
 #[derive(Deserialize)]
 struct Lfs {
+    #[serde(flatten)]
+    _other: serde::de::IgnoredAny,
     sha256: String,
     size: u64,
 }
@@ -192,7 +202,19 @@ pub(in crate::search::discovery) fn decode(
     {
         return None;
     }
-    let licenses = licenses(data.card.as_ref().map_or(&Value::Null, |c| &c.license))?;
+    let mut licenses = licenses(data.card.as_ref().map_or(&Value::Null, |c| &c.license))?;
+    for tag in data
+        .tags
+        .iter()
+        .filter_map(|tag| tag.strip_prefix("license:"))
+    {
+        if !licenses.contains(&tag) {
+            if licenses.len() >= 16 || !valid_license(tag) {
+                return None;
+            }
+            licenses.push(tag);
+        }
+    }
     let folded = plan.filter.to_lowercase();
     let terms: Vec<_> = folded
         .split_whitespace()
@@ -323,6 +345,28 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
+        }
+    }
+
+    #[test]
+    fn require_named_objects_and_preserve_license_tags() {
+        let mut d = sample();
+        d["cardData"] = Value::Null;
+        d["tags"] = json!(["image", "license:mit"]);
+        assert_eq!(
+            parse("s", Q, &d).unwrap()[0].meta["repository_licenses"],
+            json!(["mit"])
+        );
+        for (pointer, value) in [
+            ("/id", json!("org/other")),
+            ("/siblings/0", json!(["train.parquet", 80])),
+            ("/siblings/1/lfs", json!(["e".repeat(64), 93])),
+            ("/cardData", json!(["mit"])),
+            ("/siblings/1/rfilename", json!("train\\u{fe0f}.parquet")),
+        ] {
+            let mut bad = d.clone();
+            *bad.pointer_mut(pointer).unwrap() = value;
+            assert!(parse("s", Q, &bad).is_none(), "{pointer}");
         }
     }
 
