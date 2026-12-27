@@ -10,7 +10,7 @@ use tokio::process::Child;
 pub(super) struct Renderer {
     child: Child,
     #[cfg(unix)]
-    _group: Group,
+    pub(super) group: Group,
 }
 impl Renderer {
     #[cfg(windows)]
@@ -31,10 +31,7 @@ impl Renderer {
         {
             let group = Group::attach(&mut command)?;
             let child = command.kill_on_drop(false).spawn()?;
-            Ok(Self {
-                child,
-                _group: group,
-            })
+            Ok(Self { child, group })
         }
         #[cfg(not(unix))]
         command
@@ -57,12 +54,27 @@ impl Renderer {
 }
 
 #[cfg(unix)]
-struct Group {
+pub(super) struct Group {
     control: std::os::unix::net::UnixStream,
 }
 
 #[cfg(unix)]
 impl Group {
+    // Half-close first. The monitor never sends data. EOF tells us it
+    // has released its socket after requesting termination of the group.
+    // Drop still initiates cleanup if the caller cancels either future.
+    pub(super) async fn stop(&self) -> io::Result<()> {
+        use std::time::Duration;
+        use tokio::io::AsyncReadExt;
+        self.control.shutdown(std::net::Shutdown::Write)?;
+        self.control.set_nonblocking(true)?;
+        let mut socket = tokio::net::UnixStream::from_std(self.control.try_clone()?)?;
+        match tokio::time::timeout(Duration::from_millis(500), socket.read(&mut [0])).await?? {
+            0 => Ok(()),
+            _ => Err(io::Error::other("unexpected renderer monitor output")),
+        }
+    }
+
     fn attach(command: &mut Command) -> io::Result<Self> {
         use std::{os::fd::AsRawFd, os::unix::net::UnixStream};
         let (control, socket) = UnixStream::pair()?;
@@ -125,8 +137,18 @@ impl Group {
                 #[cfg(not(target_os = "linux"))]
                 let closed = false;
                 if !closed {
+                    // Large hard limits can take longer to sweep than
+                    // a whole render. Check for shutdown between batches.
+                    let mut watch = libc::pollfd {
+                        fd: 0,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
                     for i in 1..limit {
                         libc::close(i);
+                        if i % 512 == 0 && libc::poll(&mut watch, 1, 0) > 0 {
+                            break;
+                        }
                     }
                 }
                 let mut byte = 0u8;
@@ -372,6 +394,26 @@ mod tests {
         let mut command = launcher(0);
         command.env("LSS_RENDER_TEST_EXIT", "0");
         assert!(super::Renderer::spawn(Command::from(command)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_waits_for_monitor_close_without_blocking_the_runtime() {
+        use std::os::unix::net::UnixStream;
+        let (control, peer) = UnixStream::pair().unwrap();
+        peer.set_nonblocking(true).unwrap();
+        let mut monitor = tokio::net::UnixStream::from_std(peer).unwrap();
+        let group = super::Group { control };
+        let stop = group.stop();
+        tokio::pin!(stop);
+        let mut byte = [0];
+        tokio::select! {
+            biased;
+            result = &mut stop => panic!("completed before monitor closed: {result:?}"),
+            result = monitor.read(&mut byte) => assert_eq!(result.unwrap(), 0),
+        }
+        drop(monitor);
+        stop.await.unwrap();
     }
 
     #[tokio::test]

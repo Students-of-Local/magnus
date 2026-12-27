@@ -449,9 +449,14 @@ async fn renderer_process(
         }
         String::from_utf8(bytes).map_err(|_| fail("invalid UTF-8 in renderer output"))
     };
-    tokio::time::timeout(Duration::from_secs(seconds), response)
+    let result = tokio::time::timeout(Duration::from_secs(seconds), response)
         .await
-        .map_err(|_| fail("renderer timed out"))?
+        .unwrap_or_else(|_| Err(fail("renderer timed out")));
+    #[cfg(unix)]
+    if child.group.stop().await.is_err() && result.is_ok() {
+        return Err(fail("could not confirm renderer shutdown"));
+    }
+    result
 }
 
 async fn fetch_via_custom_renderer(
