@@ -1,5 +1,5 @@
 //! Search supplied captions without needing a matching recording or opening media.
-use super::{Hit, LocalInput, invalid, regular};
+use super::{Hit, LocalInput, invalid};
 use crate::error::Result;
 use crate::media::{caption_tokens, matching_captions};
 use crate::security::sanitize_external_text;
@@ -48,15 +48,163 @@ fn local_path(path: &Path) -> bool {
     true
 }
 
+// Check the mount table without probing the supplied directory. An ordinary
+// stat of an automount can contact a server, even if the file does not exist.
+#[cfg(target_os = "linux")]
+fn on_local_mount(path: &Path, table: &str) -> Option<()> {
+    let mut root = false;
+    for line in table.lines() {
+        let (fields, fs) = line.split_once(" - ")?;
+        let mount = fields
+            .split_ascii_whitespace()
+            .nth(4)?
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\");
+        if path.starts_with(&mount) {
+            root |= mount == "/";
+            match fs.split_ascii_whitespace().next()? {
+                "ext2" | "ext3" | "ext4" | "btrfs" | "xfs" | "tmpfs" | "ramfs" | "overlay"
+                | "zfs" | "f2fs" | "erofs" | "vfat" | "exfat" | "ntfs3" | "iso9660"
+                | "squashfs" => (),
+                _ => return None,
+            }
+        }
+    }
+    root.then_some(())
+}
+
+#[cfg(target_os = "macos")]
+fn on_local_mount(path: &Path) -> Option<()> {
+    use rustix::fs::StatFs;
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        #[cfg_attr(target_arch = "x86_64", link_name = "getfsstat$INODE64")]
+        fn getfsstat(buf: *mut StatFs, size: i32, flags: i32) -> i32;
+    }
+    // MNT_NOWAIT returns cached records. Reject a truncated snapshot.
+    let mut mounts = Vec::<StatFs>::with_capacity(512);
+    let size = (mounts.capacity() * size_of::<StatFs>()).try_into().ok()?;
+    // SAFETY: writable storage for size bytes. Only the records initialized
+    // by getfsstat below are exposed to Rust.
+    let count = usize::try_from(unsafe { getfsstat(mounts.as_mut_ptr(), size, 2) }).ok()?;
+    if count == 0 || count >= mounts.capacity() {
+        return None;
+    }
+    // SAFETY: count is the number of returned statfs structures and fits.
+    unsafe {
+        mounts.set_len(count);
+    }
+    let key = PathBuf::from(path.to_str()?.to_lowercase());
+    for m in mounts {
+        if m.f_flags & 0x1000 == 0 {
+            // MNT_LOCAL
+            let bytes: Vec<_> = m
+                .f_mntonname
+                .iter()
+                .take_while(|&&b| b != 0)
+                .map(|&b| b as u8)
+                .collect();
+            let mount = Path::new(std::ffi::OsStr::from_bytes(&bytes));
+            // APFS firmlinks and case-insensitive volumes can alias a mount.
+            let visible = mount
+                .strip_prefix("/System/Volumes/Data")
+                .map(|p| Path::new("/").join(p))
+                .unwrap_or_else(|_| mount.to_owned());
+
+            if key.starts_with(mount.to_str()?.to_lowercase())
+                || key.starts_with(visible.to_str()?.to_lowercase())
+            {
+                return None;
+            }
+        }
+    }
+    Some(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn open_caption(path: &Path) -> Option<LocalInput> {
+    use rustix::fs::{Mode, OFlags, open, openat};
+    use std::fs::File;
+    let full = std::path::absolute(path).ok()?;
+    #[cfg(target_os = "linux")]
+    on_local_mount(
+        &full,
+        &std::fs::read_to_string("/proc/self/mountinfo").ok()?,
+    )?;
+    #[cfg(target_os = "macos")]
+    let full = {
+        let full = if full.starts_with("/var") || full.starts_with("/tmp") {
+            Path::new("/private").join(full.strip_prefix("/").ok()?)
+        } else {
+            full
+        };
+        on_local_mount(&full)?;
+        full
+    };
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let mut dir = open("/", flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    for part in full.parent()?.strip_prefix("/").ok()?.iter() {
+        dir = openat(&dir, part, flags | OFlags::DIRECTORY, Mode::empty()).ok()?;
+    }
+    let file = File::from(openat(dir, full.file_name()?, flags, Mode::empty()).ok()?);
+    #[cfg(target_os = "macos")]
+    if rustix::fs::fstatfs(&file).ok()?.f_flags & 0x1000 == 0 {
+        return None;
+    }
+    let before = file.metadata().ok()?;
+    before.is_file().then_some(LocalInput { file, before })
+}
+
+#[cfg(windows)]
+fn open_caption(path: &Path) -> Option<LocalInput> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    let full = std::path::absolute(path).ok()?;
+    // Hold every directory without write/delete sharing while opening the
+    // next component. Open the reparse point itself, never its target.
+    let mut locks = Vec::new();
+    for dir in full
+        .parent()?
+        .ancestors()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .skip(1)
+    {
+        let handle = std::fs::File::options()
+            .read(true)
+            .share_mode(1)
+            .custom_flags(0x02200000)
+            .open(dir)
+            .ok()?;
+        let meta = handle.metadata().ok()?;
+        if !meta.is_dir() || meta.file_attributes() & 0x400 != 0 {
+            return None;
+        }
+        locks.push(handle);
+    }
+    LocalInput::open(&full)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn open_caption(_: &Path) -> Option<LocalInput> {
+    None
+}
+
 fn read(path: &Path, remaining: &mut u64) -> Option<String> {
     if !local_path(path)
         || !caption(path)
-        || !regular(path)
+        || path.to_str()?.ends_with("/.")
+        || path.to_str()?.ends_with(['/', '\\'])
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
         || sanitize_external_text(path.to_str()?, 4096) != path.to_str()?
     {
         return None;
     }
-    let input = LocalInput::open(path)?;
+    let input = open_caption(path)?;
     let cap = (*remaining).min(FILE_BYTES);
     if input.before.len() > cap {
         return None;
@@ -66,7 +214,10 @@ fn read(path: &Path, remaining: &mut u64) -> Option<String> {
     if n != input.before.len() {
         return None;
     }
-    input.unchanged(path)?;
+    let now = input.file.metadata().ok()?;
+    if now.len() != n || now.modified().ok()? != input.before.modified().ok()? {
+        return None;
+    }
     *remaining -= n;
     Some(raw)
 }
@@ -151,6 +302,40 @@ mod tests {
         assert_eq!(hits.len(), 4);
         assert_eq!(hits[3].source, decoy);
         assert!(find("index", &paths, 25).unwrap().is_empty());
+    }
+
+    #[test]
+    fn lectures_rank_before_truncating_and_reject_directory_links() {
+        let d = tempfile::tempdir().unwrap();
+        let good = d.path().join("real");
+        fs::create_dir(&good).unwrap();
+        let file = good.join("a.vtt");
+        fs::write(
+            &file,
+            "00:01.000 --> 00:02.000\npicture of column\n\n00:30.000 --> 00:32.000\ncolumn picture",
+        )
+        .unwrap();
+        let hits = find("column picture", &[file], 1).unwrap();
+        assert_eq!(hits[0].start_ms, Some(30000));
+        let link = d.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&good, &link).unwrap();
+        #[cfg(windows)]
+        if let Err(err) = std::os::windows::fs::symlink_dir(&good, &link) {
+            assert_eq!(err.raw_os_error(), Some(1314));
+            return;
+        }
+        assert!(find("column", &[link.join("a.vtt")], 1).is_err());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn lectures_check_each_mount_before_opening() {
+        let table = "1 2 0:1 / / rw - ext4 disk rw\n2 1 0:2 / /mnt/course rw - nfs server rw\n3 1 0:3 / /auto\\040mount rw - autofs none rw";
+        let local = |p: &str| super::on_local_mount(std::path::Path::new(p), table).is_some();
+        assert!(!local("/mnt/course/lesson.vtt"));
+        assert!(!local("/auto mount/lesson.vtt"));
+        assert!(local("/mnt/courses/lesson.vtt"));
     }
 
     #[test]
