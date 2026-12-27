@@ -29,11 +29,8 @@ impl Renderer {
     pub(super) fn spawn(mut command: Command) -> io::Result<Self> {
         #[cfg(unix)]
         {
-            let group = Group::new()?;
-            let child = command
-                .process_group(group.id)
-                .kill_on_drop(false)
-                .spawn()?;
+            let group = Group::attach(&mut command)?;
+            let child = command.kill_on_drop(false).spawn()?;
             Ok(Self {
                 child,
                 _group: group,
@@ -62,19 +59,17 @@ impl Renderer {
 #[cfg(unix)]
 struct Group {
     control: std::os::unix::net::UnixStream,
-    id: libc::pid_t,
 }
 
 #[cfg(unix)]
 impl Group {
-    fn new() -> io::Result<Self> {
-        use std::{io::Read, os::fd::AsRawFd, os::unix::net::UnixStream, time::Duration};
-        let (control, peer) = UnixStream::pair()?;
-        control.set_read_timeout(Some(Duration::from_secs(2)))?;
-        let fd = peer.as_raw_fd();
-        // SAFETY: query signal state without modifying it. In the fork child
-        // only use async-signal-safe operations and finish with _exit.
-        let id = unsafe {
+    fn attach(command: &mut Command) -> io::Result<Self> {
+        use std::{os::fd::AsRawFd, os::unix::net::UnixStream};
+        let (control, socket) = UnixStream::pair()?;
+        // The launcher's stdio setup can replace descriptors zero through two.
+        let peer = rustix::io::fcntl_dupfd_cloexec(&socket, 3)?;
+        // SAFETY: read process settings into correctly typed local storage.
+        let limit = unsafe {
             let mut action: libc::sigaction = std::mem::zeroed();
             if libc::sigaction(libc::SIGCHLD, std::ptr::null(), &mut action) != 0 {
                 return Err(io::Error::last_os_error());
@@ -82,21 +77,46 @@ impl Group {
             if action.sa_sigaction == libc::SIG_IGN || action.sa_flags & libc::SA_NOCLDWAIT != 0 {
                 return Err(io::Error::other("renderer requires child exit status"));
             }
-            let limit = libc::sysconf(libc::_SC_OPEN_MAX);
-            if limit <= 0 || limit > i32::MAX as _ {
-                return Err(io::Error::other("no descriptor limit"));
-            }
-            let id = libc::fork();
-            if id < 0 {
+            let mut limits: libc::rlimit = std::mem::zeroed();
+            if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) != 0 {
                 return Err(io::Error::last_os_error());
             }
-            if id == 0 {
+            i32::try_from(limits.rlim_max).unwrap_or(1 << 20)
+        };
+        // Resolve before fork. Prefer POSIX _Fork so the monitor never runs
+        // application pthread_atfork callbacks a second time where supported.
+        type Fork = unsafe extern "C" fn() -> libc::pid_t;
+        // SAFETY: POSIX _Fork has the same C signature as fork.
+        let fork: Fork = unsafe {
+            let symbol = libc::dlsym(libc::RTLD_DEFAULT, c"_Fork".as_ptr());
+            if symbol.is_null() {
+                libc::fork
+            } else {
+                std::mem::transmute::<*mut libc::c_void, Fork>(symbol)
+            }
+        };
+        command.process_group(0);
+        // SAFETY: do not allocate, run destructors or touch the host runtime
+        // after fork. The monitor inherits the already isolated renderer group.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::getpgrp() != libc::getpid() {
+                    return Err(io::Error::from_raw_os_error(libc::EPERM));
+                }
+                let fd = peer.as_raw_fd();
+                let id = fork();
+                if id < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if id > 0 {
+                    return Ok(());
+                }
                 let mut signals: libc::sigset_t = std::mem::zeroed();
                 libc::sigfillset(&mut signals);
                 if libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut()) != 0
-                    || libc::setpgid(0, 0) != 0
                     || libc::dup2(fd, 0) != 0
                 {
+                    libc::kill(0, libc::SIGKILL);
                     libc::_exit(1);
                 }
                 // Do not retain unrelated application pipes, sockets or files.
@@ -105,26 +125,19 @@ impl Group {
                 #[cfg(not(target_os = "linux"))]
                 let closed = false;
                 if !closed {
-                    for i in 1..limit as i32 {
+                    for i in 1..limit {
                         libc::close(i);
                     }
                 }
-                let mut ready = 1u8;
-                if libc::write(0, (&raw const ready).cast(), 1) == 1 {
-                    libc::read(0, (&raw mut ready).cast(), 1);
-                }
-                // Only the live group leader signals its own group. No PID
-                // lookup, even if the host reaped the renderer or quit abruptly.
+                let mut byte = 0u8;
+                libc::read(0, (&raw mut byte).cast(), 1);
+                // The monitor belongs to the launcher. No deferred PID
+                // operation in the embedding host, even after external reaping.
                 libc::kill(0, libc::SIGKILL);
                 libc::_exit(1);
-            }
-            id
-        };
-        drop(peer);
-        let mut group = Self { control, id };
-        let mut ready = [0];
-        group.control.read_exact(&mut ready)?;
-        Ok(group)
+            });
+        }
+        Ok(Self { control })
     }
 }
 
@@ -132,19 +145,6 @@ impl Group {
 impl Drop for Group {
     fn drop(&mut self) {
         let _ = self.control.shutdown(std::net::Shutdown::Both);
-        let id = self.id;
-        // Reap the short-lived leader outside the async I/O worker.
-        let reap = move || {
-            // SAFETY: wait only for our positive child ID. No signal by number.
-            while unsafe { libc::waitpid(id, std::ptr::null_mut(), 0) } < 0
-                && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
-            {}
-        };
-        if let Ok(rt) = tokio::runtime::Handle::try_current() {
-            rt.spawn_blocking(reap);
-        } else {
-            reap();
-        }
     }
 }
 
@@ -216,7 +216,31 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[tokio::test]
+    #[test]
+    fn reaping_the_group_leader_does_not_queue_a_second_pid_wait() {
+        tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (started, ready) = tokio::sync::oneshot::channel();
+                let (release, hold) = std::sync::mpsc::channel();
+                let occupied = tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    hold.recv_timeout(Duration::from_secs(20))
+                });
+                timeout(Duration::from_secs(3), ready)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                cleanup_survives_external_reaping().await;
+                release.send(()).unwrap();
+                occupied.await.unwrap().unwrap();
+            });
+    }
+
+    #[cfg(unix)]
     async fn cleanup_survives_external_reaping() {
         let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut command = launcher(socket.local_addr().unwrap().port());
@@ -228,9 +252,9 @@ mod tests {
         let mut peer = after_exit(socket).await;
         peer.write_all(&[0]).await.unwrap();
         timeout(Duration::from_secs(3), async {
-            // SAFETY: simulate an embedding host reaping just this launcher.
+            // SAFETY: reap the leader of this test launcher group as its host.
             loop {
-                let got = unsafe { libc::waitpid(id, std::ptr::null_mut(), libc::WNOHANG) };
+                let got = unsafe { libc::waitpid(-id, std::ptr::null_mut(), libc::WNOHANG) };
                 if got != 0 {
                     assert_eq!(got, id);
                     break;
@@ -295,7 +319,13 @@ mod tests {
     async fn preserve_success_and_nonzero_status() {
         let mut good = launcher(0);
         good.env("LSS_RENDER_TEST_EXIT", "0");
-        let expected = good.output().unwrap().stdout;
+        let mut baseline = Command::from(launcher(0));
+        baseline.env("LSS_RENDER_TEST_EXIT", "0").kill_on_drop(true);
+        let expected = timeout(Duration::from_secs(6), baseline.output())
+            .await
+            .unwrap()
+            .unwrap()
+            .stdout;
         assert!(expected.ends_with(b"rendered\n"));
         assert_eq!(
             renderer_process(Command::from(good), "fixture", 6, 4096)
@@ -319,9 +349,20 @@ mod tests {
     #[tokio::test]
     async fn ignored_child_status_is_rejected_before_launch() {
         if env::var_os("LSS_IGNORED_CHILD_TEST").is_none() {
-            assert!(std::process::Command::new(env::current_exe().unwrap())
-                .args(["--exact","crawl::browser::process::tests::ignored_child_status_is_rejected_before_launch"])
-                .env("LSS_IGNORED_CHILD_TEST","1").status().unwrap().success());
+            let mut cmd = Command::new(env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "crawl::browser::process::tests::ignored_child_status_is_rejected_before_launch",
+            ])
+            .env("LSS_IGNORED_CHILD_TEST", "1")
+            .kill_on_drop(true);
+            assert!(
+                timeout(Duration::from_secs(6), cmd.status())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .success()
+            );
             return;
         }
         // SAFETY: only the disposable single-test child changes disposition.
