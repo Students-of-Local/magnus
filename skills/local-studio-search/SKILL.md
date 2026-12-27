@@ -34,6 +34,8 @@ For a [dataset](../../docs/datasets.md), pipe approved JSON to `ms collect study
 
 Before sharing a collection, [check for accidental disclosures](../../docs/local.md#check-an-export-before-sharing-it) with `ms local audit --jsonl < study/hits.jsonl`. Inspect flagged lines locally. Report line numbers and categories only. A clean result can miss secrets.
 
+For a [ZIP collection](../../docs/local.md#find-a-file-or-passage-inside-a-zip), pipe the authorized archive into `ms local archive QUERY`. Use `--names-only` to look for a filename without reading member contents. Inspect `partial` and `skipped` as well as `more` before drawing conclusions.
+
 ## Search, narrow, verify
 
 For Reddit, confirm approved access and use public topics only. Plain words use the configured Reddit search, which can also send terms to web indexes and try a related public community. Start with r/name and a space to send the name alone to the archive and match the rest locally across up to 100 posts. Use * after the name to browse. Check route and failed. A web index hit or related community sample is a lead. An empty result with a failure leaves coverage unknown.
