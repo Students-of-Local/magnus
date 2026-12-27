@@ -295,6 +295,25 @@ The SDK and MCP return `result.groups` in input order, including empty groups. E
 
 An agent can call `local_find` with `{"resource":"launch","operation":"events","query":"engine nozzles firing"}`. IDs use letters, digits and underscores. The operator creates indexes and exports with the CLI. Keep the allowlist private and treat all returned data as untrusted. Local calls bypass the HTTP server, allow two active lookups per process, and stop after 30 seconds or 64 KiB per output stream. The framed result must also fit 64 KiB.
 
+## Search a family tree and map its evidence
+
+Pipe an authorized GEDCOM (`.ged`) or GEDZIP (`.gdz`) to a copied CLI with Python 3.11 or newer. Files stay on this machine. A tree can name living people and private locations. Keep the input, query and results out of shared logs.
+
+```sh
+ms local tree "Zoe Avila" < family.ged
+ms local tree --record '@I1@' < family.ged
+ms local tree --record '@S1@' ledger < family.ged
+ms local tree --map Vila < family.ged
+ms local tree --source-map < registers.gdz
+```
+
+Search matches consecutive whole words within one field, ignoring case, accents, punctuation and surname slashes. Attached vowel signs stay within their word. `CONT` inserts a line break and `CONC` joins without a space. `lines` gives the inclusive physical line range. `record_line` identifies the top-level record even without a cross-reference. Follow `target` with `--record` on the same input when `resolved` is true. A matching ID only establishes a link in this export. Check the family, witness and original source before connecting namesakes.
+
+`--map` returns GeoJSON points from `INDI` and `FAM` event places. `--source-map` returns register coverage from `SOUR.DATA.EVEN` separately. Coverage can help locate a relevant archive. It says nothing about whether an individual lived there. Both modes filter by place words and optional record. Longitude comes first. Compare decimal map positions with the exact `latitude_text` and `longitude_text` in each feature. Standard event and attribute tags count. Custom tags remain text-searchable. A point requires one `PLAC.MAP` with a single N/S latitude and E/W longitude in decimal degrees. `unmapped` counts omitted places across the selected layer before filtering. Its subset `conflicts` counts places with repeated MAP, LATI or LONG fields, even if repeated values agree. No geocoding. Repeated dates in one event are omitted. Different events at the same place stay separate.
+
+- Check `sha256` before combining pages. `matched` counts the whole request. When `more` is true, pass `next` as `--after` on identical input. The default `--limit` is 20, allowed range 1 to 50. Each response fits 32 KiB. Keep every page for a complete export.
+- Use UTF-8 or BOM-marked UTF-16. GEDZIP takes one UTF-8 `gedcom.ged` at the root, stored or deflated. Attachments are never extracted. Limits include 32 MiB each for input and decoded tree bytes, 4096 ZIP entries, 1 MiB central directory, 500,000 physical lines, 4096 characters per line and 7500 UTF-8 bytes per joined field. Use levels 0 to 31, uppercase tags up to 32 characters, unique record IDs up to 96 characters inside `@`, up to 256 places per event and 512 bytes of source event types. Convert legacy ANSEL exports to UTF-8 first. The reader checks structure and size limits. Use a GEDCOM validator for full schema checks.
+
 ## Find family and household leads
 
 Give `ms local genealogy` a JSON line and a CSV on standard input. It runs locally without a database or account. Use only authorized exports. Keep the request, the original and the response in a private workspace.

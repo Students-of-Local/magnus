@@ -31,6 +31,8 @@ pub enum Tool {
     Table,
     /// Offline session summaries. Pipe JSONL to index DB or one JSON search to find DB.
     Traces,
+    /// Search GEDCOM or GEDZIP stdin for a name or --record @ID@. Use --map for recorded places.
+    Tree,
 }
 
 pub fn error() -> i32 {
@@ -71,6 +73,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Math => include_str!("local/calculus.py"),
         Tool::Provenance => include_str!("local/provenance.py"),
         Tool::Audit | Tool::Traces => include_str!("local/traces.py"),
+        Tool::Tree => include_str!("local/tree.py"),
         Tool::Places => include_str!("local/places.py"),
     };
     let runtime = matches!(tool, Tool::Events | Tool::Math)
@@ -100,6 +103,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
                 | Tool::Audit
                 | Tool::Genealogy
                 | Tool::Traces
+                | Tool::Tree
                 | Tool::Provenance
                 | Tool::Dataset
                 | Tool::Table

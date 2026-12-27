@@ -18,6 +18,8 @@ Check which tools the host exposes. Keep private queries, paths and file content
 - **Private MCP** offers only `private_search`. Use the operator's trusted Tor listener. Stop on route failure. Never retry over a public connection or promise anonymity.
 - **Local** uses only approved resources. For `local_find` use the assigned resource ID. Without a grant, ask for the specific file or index. Never send local results to a provider as a fallback.
 
+For [family trees](../../docs/local.md#search-a-family-tree-and-map-its-evidence), run `ms local tree "Name" < family.ged` or use GEDZIP stdin. Follow resolved IDs with `--record`. Separate personal event points (`--map`) from register coverage (`--source-map`). Continue with `--after` and verify the file digest. Keep names and coordinates local.
+
 For an authorized family CSV use [local genealogy](../../docs/local.md#find-family-and-household-leads). Pipe a request line such as `{"name":"Example","year":1920}` then the CSV to `ms local genealogy`. Follow the row references. Keep namesakes separate and verify relationships in the originals. Never send private records to public search.
 
 No MCP connection? Use the trusted CLI supplied by the host. In a Linux release folder use `./lss`. In a source checkout use `./target/release/lss` after `cargo build --locked --release --bin lss`. Use the repository README’s `--compact --print-config` command for bundles and source builds. The older `lss setup --mcp` expects a global entry point.
