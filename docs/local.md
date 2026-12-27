@@ -437,3 +437,9 @@ The second record appears once in `leads`. Its `links` point back to matching re
 - Pages hold up to eight names (exact, alias, spelling, phonetic) and 16 related rows in input order, within 16 KiB. Only returned exact and alias records expand, one step. An empty result describes only this export.
 - When `more` is true, copy `next` into `cursor` in the original JSON request and send the identical CSV again. A full request line can instead be preceded by the token alone as a JSON string line. The token checks for changed input, not identity. Keep it private. Each group of names repeats until all its leads have been returned. Deduplicate by row number and preserve each distinct pair of named and related rows.
 - To check a particular namesake, add `"focus":14` to the original request without a cursor. Row 14 must match. Only that record can start a link. Counts and `multiple_seeds` still reflect all matching names, so a narrow view never hides the ambiguity.
+
+## When a media search uses a downloader
+
+Use a current, trusted yt-dlp binary for online media commands. The helper runs without its configuration files, plugins, remote components, cache or interactive input. The command rejects embedded proxy credentials. It discards helper diagnostics and rejects failed runs, malformed records and output larger than 8 MiB. A helper failure is different from an empty search.
+
+An explicit proxy overrides ambient proxy and bypass settings. Input still goes to the helper in process arguments. Keep private links and search terms off shared machines. The helper can contact remote sites and follow redirects. Use an isolated environment with restricted network access for untrusted sources.
