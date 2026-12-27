@@ -210,11 +210,9 @@ pub fn run(args: &Args, input: impl Read) -> Result<Value> {
                 bytes.extend_from_slice(&buf[pos..end]);
             }
         } else {
-            // Sparse images can contain gigabytes of one repeated byte. A
-            // single comparison covers all needles, including the saved tail.
-            let fill = buf[1..used] == buf[..used - 1];
+            let alphabet = batch::alphabet(&buf[..used], searches.len());
             for search in &mut searches {
-                if fill && !search.matches_fill(buf[0]) {
+                if alphabet.as_ref().is_some_and(|set| !search.possible(set)) {
                     continue;
                 }
                 search.scan(&buf[..used], base, tail, limit);
@@ -402,12 +400,13 @@ mod tests {
             length: None,
             expect: None,
         };
-        let mut file=br#"[{"encoding":"hex","value":"ffff00"},{"encoding":"hex","value":"00"},{"encoding":"hex","value":"0000ff"}]
+        let mut file=br#"[{"encoding":"hex","value":"ffff00"},{"encoding":"hex","value":"00"},{"encoding":"hex","value":"0000ff"},{"encoding":"hex","value":"0001"}]
 "#.to_vec();
         file.extend(vec![255; BLOCK]);
         file.extend(vec![0; 2 * BLOCK]);
         file.push(255);
         let found = run(&args, file.as_slice()).unwrap();
+        assert_eq!(found["results"][3]["offsets"], json!([]));
         assert_eq!(found["results"][0]["offsets"], json!([BLOCK - 2]));
         assert_eq!(found["results"][1]["offsets"], json!([BLOCK]));
         assert_eq!(found["results"][2]["offsets"], json!([3 * BLOCK - 2]));

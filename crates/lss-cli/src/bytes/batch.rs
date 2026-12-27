@@ -47,6 +47,32 @@ pub(super) fn header(input: &mut impl BufRead) -> Result<Vec<Search>> {
         .collect()
 }
 
+// Sampling can only turn this optimization off. Excluding a needle requires
+// checking every byte including the saved suffix of the previous block.
+pub(super) fn alphabet(data: &[u8], count: usize) -> Option<[bool; 256]> {
+    let mut seen = [false; 256];
+    if data[1..] == data[..data.len() - 1] {
+        seen[data[0] as usize] = true;
+    } else if count >= 4 {
+        let mut unique = 0;
+        for &x in &data[..data.len().min(128)] {
+            if !seen[x as usize] {
+                unique += 1;
+                if unique > 16 {
+                    return None;
+                }
+                seen[x as usize] = true;
+            }
+        }
+        for &x in data.get(128..).unwrap_or_default() {
+            seen[x as usize] = true;
+        }
+    } else {
+        return None;
+    }
+    Some(seen)
+}
+
 pub(super) struct Search {
     finder: Finder<'static>,
     from: u64,
@@ -72,8 +98,12 @@ impl Search {
         self.finder.needle().len() - 1
     }
 
-    pub(super) fn matches_fill(&self, byte: u8) -> bool {
-        self.finder.needle().iter().all(|&x| x == byte)
+    pub(super) fn possible(&self, present: &[bool; 256]) -> bool {
+        self.finder
+            .needle()
+            .iter()
+            .rev()
+            .all(|&x| present[x as usize])
     }
 
     pub(super) fn scan(&mut self, data: &[u8], base: u64, tail: usize, limit: usize) {
