@@ -328,8 +328,9 @@ mod runtime_tests {
         .unwrap();
         let mut findings = Vec::new();
         let mut seen = HashSet::new();
-        rules.scan_buffer(b"x sample-788", None, &mut findings, &mut seen);
-        assert!(findings.is_empty());
+        let mut scanner = yara_x::Scanner::new(&rules.rules);
+        let miss = scanner.scan(b"x sample-788").unwrap();
+        assert_eq!(miss.matching_rules().count(), 0);
         rules.scan_buffer(b"x sample-789", None, &mut findings, &mut seen);
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].rule, "YARA.LocalFixture");
