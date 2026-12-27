@@ -64,3 +64,17 @@ ms bytes view 0x50 --length 4 < model.stl
 - Search patterns span 1 to 4,096 bytes. Each zero-based `offsets` entry starts a match of `width` bytes. Overlaps count. A match must fit within the selected interval, from `--from` inclusive to `--to` exclusive. The default is the whole input. An explicit end past EOF fails.
 - Request 1 to 64 hits with `--limit` (default 10). If `more` is true, repeat with `--from` set to `next_from` and `--expect` set to the first response's `sha256`. Use the same digest with `view OFFSET --length N` to read exactly 1 to 4,096 bytes as hex. Every request reads and hashes the complete input, even for short views.
 - A signature alone cannot identify a file. The third example checks a possible binary STL triangle count. Confirm the format and the length separately. Keep sensitive values out of shell history and process arguments. Treat decoded bytes as untrusted data.
+
+## Decode fields in one pass
+
+Use `ms bytes fields` when you know a layout. The input can be a pipe. For a binary STL, read the face count, first stored normal and five low bits of the first attribute together.
+
+~~~sh
+ms bytes fields '80:u32le,84:f32le,88:f32le,92:f32le,132:u16le:0:5' < part.stl
+~~~
+
+Supply up to 64 comma-separated `OFFSET:TYPE` requests without spaces, up to 4096 bytes in total. Offsets count bytes from 0 and can be unaligned, repeated or out of order. Use decimal or `0x` hexadecimal numbers. The result preserves request order and the complete original hex for each field. Pass `--expect` with a trusted whole-stream SHA-256 to check the input. A short or failed read rejects the entire result.
+
+- Use `u8` or `i8` for a single byte. For unsigned or signed two's complement integers use `u16`, `i16`, `u32`, `i32`, `u64` or `i64` with a required `le` or `be` suffix. Use `f32le`, `f32be`, `f64le` or `f64be` for IEEE 754.
+- Unsigned fields can add `:LSB:WIDTH`. Bit 0 is the least significant bit of the decoded integer in either byte order. The selection must fit entirely in that field and include at least one bit.
+- Read `value` as a string. This preserves large integers in JavaScript. Floats use decimal strings, including signed zero, or `NaN`, `inf` and `-inf`. Use the original hex to distinguish NaN encodings. Interpretations depend on the chosen layout.

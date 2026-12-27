@@ -1,4 +1,6 @@
 //! One pass over a finite stream. A reported offset always belongs to the full digest.
+mod fields;
+
 use clap::ValueEnum;
 use lss_core::error::{LssError, Result};
 use memchr::memmem::Finder;
@@ -23,20 +25,25 @@ enum Encoding {
     U64le,
     U64be,
     View,
+    Fields,
 }
 
 #[derive(clap::Args)]
 #[command(after_help = "ms bytes hex '50 4b 03 04' < bundle.zip
 ms bytes u32le 128 < model.stl
 ms bytes view 0x50 --length 4 < model.stl
+ms bytes fields 80:u32le,84:f32le,132:u16le:0:5 < model.stl
+
+Fields use offset:type with optional :lsb:width for unsigned integers.
+Types are u8 and i8, u16/i16 through u64/i64 and f32/f64 with le or be.
 
 Offsets count bytes from zero. Search arguments may appear in shell history.
 Use a trusted pipe with finite binary input. The digest covers every byte.")]
 pub struct Args {
-    /// Exact encoding, or view for a byte range in hexadecimal.
+    /// Search encoding, view for hex or fields for typed values.
     #[arg(value_enum)]
     encoding: Encoding,
-    /// Search value, or the starting offset for view. Numbers use decimal or 0x hex.
+    /// Search value, view offset or field list. Numbers use decimal or 0x hex.
     value: String,
     /// First byte to search, inclusive.
     #[arg(long)]
@@ -77,7 +84,7 @@ fn needle(kind: Encoding, value: &str) -> Result<Vec<u8>> {
         return Err(invalid());
     }
     let bytes = match kind {
-        View => return Err(invalid()),
+        View | Fields => return Err(invalid()),
         Hex => {
             if value.contains(' ') && !value.split(' ').all(|s| s.len() == 2) {
                 return Err(invalid());
@@ -120,7 +127,15 @@ pub fn run(args: &Args, mut input: impl Read) -> Result<Value> {
     }
     let view = matches!(args.encoding, Encoding::View);
     let limit = args.limit.unwrap_or(10);
-    let (from, to, pattern) = if view {
+    let mut fields = None;
+    let (from, to, pattern) = if matches!(args.encoding, Encoding::Fields) {
+        if args.limit.is_some() || args.from.is_some() || args.to.is_some() || args.length.is_some()
+        {
+            return Err(invalid());
+        }
+        fields = Some(fields::parse(&args.value)?);
+        (0, None, Vec::new())
+    } else if view {
         if args.limit.is_some() || args.from.is_some() || args.to.is_some() {
             return Err(invalid());
         }
@@ -163,6 +178,12 @@ pub fn run(args: &Args, mut input: impl Read) -> Result<Value> {
         digest.update(&buf[tail..tail + count]);
         let base = size - tail as u64;
         size = size.checked_add(count as u64).ok_or_else(invalid)?;
+        if let Some(rows) = &mut fields {
+            for field in rows {
+                field.capture(base, size, &buf[..count]);
+            }
+            continue;
+        }
         let used = tail + count;
         let mut pos = from.saturating_sub(base).min(used as u64) as usize;
         let end = to.unwrap_or(size).min(size).saturating_sub(base) as usize;
@@ -201,7 +222,13 @@ pub fn run(args: &Args, mut input: impl Read) -> Result<Value> {
         return Err(invalid());
     }
     let mut result = json!({"sha256":sha,"size":size,"safety_notice":NOTICE});
-    if view {
+    if let Some(rows) = fields {
+        let values = rows
+            .into_iter()
+            .map(|f| f.report(size))
+            .collect::<Result<Vec<_>>>()?;
+        result["fields"] = Value::Array(values);
+    } else if view {
         result["offset"] = json!(from);
         result["hex"] = json!(hex::encode(bytes));
     } else {
@@ -249,7 +276,18 @@ mod tests {
             data: b"aaaaa",
             late_error,
         };
-        assert_eq!(run(&args, short(false)).unwrap()["next_from"], 1);
+        let page = run(&args, short(false)).unwrap();
+        assert_eq!(page["next_from"], 1);
+        assert_eq!(page["size"], 5);
+        let expected = "ed968e840d10d2d313a870bc131a4e2c311d7ad09bdf32b3418147221f51a6e2";
+        assert_eq!(page["sha256"], expected);
+        args.expect = Some(expected.into());
+        let changed = Short {
+            data: b"aaaaz",
+            late_error: false,
+        };
+        assert!(run(&args, changed).is_err());
+        args.expect = None;
         assert!(run(&args, short(true)).is_err());
         args.limit = None;
         assert_eq!(
@@ -260,6 +298,14 @@ mod tests {
         args.value = "0x01".into();
         args.length = Some(2);
         assert_eq!(run(&args, short(false)).unwrap()["hex"], "6161");
+        assert!(run(&args, short(true)).is_err());
+        args.length = None;
+        args.encoding = Encoding::Fields;
+        args.value = "1:u32be".into();
+        assert_eq!(
+            run(&args, short(false)).unwrap()["fields"][0]["hex"],
+            "61616161"
+        );
         assert!(run(&args, short(true)).is_err());
     }
 
