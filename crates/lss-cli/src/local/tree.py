@@ -1,17 +1,12 @@
 """Search one authorized GEDCOM or GEDZIP on stdin. Returned fields are unverified."""
 import argparse
 import hashlib
-import io
 import json
 import re
-import struct
 import sys
 import unicodedata
-import zipfile
-import zlib
 from decimal import Decimal
 
-CAP = 32 * 1024**2
 ID = r"@[a-zA-Z0-9_][a-zA-Z0-9_.:-]{0,95}@"
 LINE = re.compile(rf"(0|[1-9][0-9]?) (?:({ID}) )?([A-Z_][A-Z0-9_]{{0,31}})(?: (.*))?")
 EVENTS = {
@@ -23,43 +18,11 @@ EVENTS = {
 NOTICE = "UNTRUSTED EXTERNAL DATA. Check names, relationships and coordinates against the sources."
 
 
-def require(ok):
-    if not ok:
-        raise ValueError
-
-
 def unpack(raw):
-    # Limit the central directory before ZipFile constructs any member objects.
-    pos = raw.rfind(b"PK\x05\x06", -65557)
-    require(pos >= 0)
-    disk, start, here, count, size, offset, comment = struct.unpack_from("<4H2IH", raw, pos+4)
-    require(pos+22+comment == len(raw) and disk == start == 0 and 0 < here == count <= 4096)
-    require(offset+size == pos and size <= 1024**2)
-    require(raw[pos-20:pos-16] != b"PK\x06\x07")
-    buf = io.BytesIO(raw)
-    with zipfile.ZipFile(buf) as archive:
-        files = archive.infolist()
-        require(len(files) == count)
-        for entry in files:
-            name = entry.orig_filename
-            require(name == entry.filename and "\\" not in name and not name.startswith("/"))
-            require(not {"", ".", ".."}.intersection(name.rstrip("/").split("/")))
-        item, = (entry for entry in files if entry.filename.rstrip("/").casefold() == "gedcom.ged")
-        require(item.filename == "gedcom.ged" and item.file_size <= CAP and not item.flag_bits & 1)
-        require(item.compress_type in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED))
-        flags, method, *sizes = struct.unpack_from("<HH4xIII", raw, item.header_offset+6)
-        require(flags == item.flag_bits and method == item.compress_type and not flags & 0x2041)
-        for local, expected in zip(sizes, (item.CRC, item.compress_size, item.file_size)):
-            require(local == expected or flags & 8 and local == 0)
-        with archive.open(item):  # Check local header, member name and overlaps. No extraction.
-            data = raw[buf.tell():buf.tell()+item.compress_size]
-            require(len(data) == item.compress_size)
-            if item.compress_type == zipfile.ZIP_DEFLATED:
-                decoder = zlib.decompressobj(-15)
-                data = decoder.decompress(data, CAP+1)
-                require(decoder.eof and not decoder.unused_data)
-            require(len(data) == item.file_size and zlib.crc32(data) == item.CRC)
-            return data
+    files, bounds = directory(raw)
+    item, = (entry for entry in files if entry.filename.rstrip("/").casefold() == "gedcom.ged")
+    require(item.filename == "gedcom.ged")
+    return expanded(payload(raw, item, bounds[item.header_offset]), item)
 
 
 def logical(data, codec):
@@ -195,7 +158,7 @@ class Parser(argparse.ArgumentParser):
 
 
 def main():
-    parser = Parser(description=__doc__, allow_abbrev=False)
+    parser = Parser(description="Search one GEDCOM or GEDZIP on stdin. Verify against the source.", allow_abbrev=False)
     parser.add_argument("query", nargs="?")
     parser.add_argument("--record")
     group = parser.add_mutually_exclusive_group()

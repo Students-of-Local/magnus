@@ -3,6 +3,8 @@ use std::process::{Command, Stdio};
 
 #[derive(Clone, clap::ValueEnum)]
 pub enum Tool {
+    /// Search ZIP filenames and text from stdin. Use --names-only to skip member contents.
+    Archive,
     /// Check stdin for possible disclosure. Use --jsonl for JSON Lines. Reports counts, line numbers and warning categories.
     Audit,
     /// Read research cards with show or gaps. Collect report text with report.
@@ -65,7 +67,10 @@ sys.exit(2)
 
 pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     use clap::ValueEnum;
-    const TREE: &str = include_str!("local/tree.py");
+    const TREE: &str = concat!(
+        include_str!("local/zip_input.py"),
+        include_str!("local/tree.py")
+    );
     const PLACES: &str = include_str!("local/places.py");
     #[cfg(unix)]
     let import;
@@ -95,6 +100,10 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
             &import
         }
         Tool::Places => PLACES,
+        Tool::Archive => concat!(
+            include_str!("local/zip_input.py"),
+            include_str!("local/archive.py")
+        ),
     };
     let runtime = matches!(tool, Tool::Events | Tool::Math)
         .then(|| std::env::var_os("LSS_MEDIA_PYTHON"))
@@ -120,6 +129,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         if matches!(
             tool,
             Tool::Places
+                | Tool::Archive
                 | Tool::Audit
                 | Tool::Genealogy
                 | Tool::Traces
