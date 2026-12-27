@@ -444,7 +444,7 @@ async fn renderer_process(
         if bytes.len() > limit {
             return Err(fail("renderer response exceeds the page byte limit"));
         }
-        if !child.wait().await.is_ok_and(|status| status.success()) {
+        if !child.succeeded().await.unwrap_or(false) {
             return Err(fail("renderer did not finish successfully"));
         }
         String::from_utf8(bytes).map_err(|_| fail("invalid UTF-8 in renderer output"))

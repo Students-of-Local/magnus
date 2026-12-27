@@ -1,5 +1,5 @@
 //! Hold the launcher and its helper scope while reading a rendered page.
-use std::{io, process::ExitStatus};
+use std::io;
 use tokio::process::{ChildStdout, Command};
 
 #[cfg(windows)]
@@ -48,8 +48,16 @@ impl Renderer {
         out.take()
     }
 
-    pub(super) async fn wait(&mut self) -> io::Result<ExitStatus> {
-        self.child.wait().await
+    pub(super) async fn succeeded(&mut self) -> io::Result<bool> {
+        #[cfg(unix)]
+        {
+            // Only the supervisor can wait for the executable. The host
+            // never receives or looks up the executable's numeric PID.
+            use tokio::io::AsyncReadExt;
+            Ok(self.group.reader()?.read_u8().await? == b'S')
+        }
+        #[cfg(not(unix))]
+        self.child.wait().await.map(|s| s.success())
     }
 }
 
@@ -60,19 +68,30 @@ pub(super) struct Group {
 
 #[cfg(unix)]
 impl Group {
-    // Half-close first. The monitor never sends data. EOF tells us it
-    // has released its socket after requesting termination of the group.
-    // Drop still initiates cleanup if the caller cancels either future.
+    fn reader(&self) -> io::Result<tokio::net::UnixStream> {
+        self.control.set_nonblocking(true)?;
+        tokio::net::UnixStream::from_std(self.control.try_clone()?)
+    }
+
+    // A dead supervisor also produces EOF. Require its shutdown message
+    // and EOF, even when the launcher reported success earlier.
     pub(super) async fn stop(&self) -> io::Result<()> {
-        use std::time::Duration;
         use tokio::io::AsyncReadExt;
         self.control.shutdown(std::net::Shutdown::Write)?;
-        self.control.set_nonblocking(true)?;
-        let mut socket = tokio::net::UnixStream::from_std(self.control.try_clone()?)?;
-        match tokio::time::timeout(Duration::from_millis(500), socket.read(&mut [0])).await?? {
-            0 => Ok(()),
-            _ => Err(io::Error::other("unexpected renderer monitor output")),
-        }
+        let mut socket = self.reader()?;
+        tokio::time::timeout(std::time::Duration::from_millis(500), async {
+            let mut tag = socket.read_u8().await?;
+            if tag == b'S' {
+                tag = socket.read_u8().await?;
+            }
+            if tag != b'K' || socket.read(&mut [0]).await? != 0 {
+                return Err(io::Error::other(
+                    "missing renderer shutdown acknowledgement",
+                ));
+            }
+            Ok(())
+        })
+        .await?
     }
 
     fn attach(command: &mut Command) -> io::Result<Self> {
@@ -95,6 +114,15 @@ impl Group {
             }
             i32::try_from(limits.rlim_max).unwrap_or(1 << 20)
         };
+        // Hard and soft limits can both have been lowered since a file
+        // was opened. Include descriptors already above today's limit.
+        let limit = std::fs::read_dir("/dev/fd")
+            .or_else(|_| std::fs::read_dir("/proc/self/fd"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().to_str()?.parse::<i32>().ok())
+            .fold(limit, |n, fd| n.max(fd.saturating_add(1)));
         // Resolve before fork. Prefer POSIX _Fork so the monitor never runs
         // application pthread_atfork callbacks a second time where supported.
         type Fork = unsafe extern "C" fn() -> libc::pid_t;
@@ -116,18 +144,25 @@ impl Group {
                     return Err(io::Error::from_raw_os_error(libc::EPERM));
                 }
                 let fd = peer.as_raw_fd();
+                // Keep the group leader as supervisor. Only its child
+                // continues to exec, with no injected children of its own.
+                let mut signals: libc::sigset_t = std::mem::zeroed();
+                let mut saved: libc::sigset_t = std::mem::zeroed();
+                libc::sigfillset(&mut signals);
+                if libc::sigprocmask(libc::SIG_BLOCK, &signals, &mut saved) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
                 let id = fork();
                 if id < 0 {
                     return Err(io::Error::last_os_error());
                 }
-                if id > 0 {
+                if id == 0 {
+                    if libc::sigprocmask(libc::SIG_SETMASK, &saved, std::ptr::null_mut()) != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
                     return Ok(());
                 }
-                let mut signals: libc::sigset_t = std::mem::zeroed();
-                libc::sigfillset(&mut signals);
-                if libc::sigprocmask(libc::SIG_BLOCK, &signals, std::ptr::null_mut()) != 0
-                    || libc::dup2(fd, 0) != 0
-                {
+                if libc::dup2(fd, 0) != 0 {
                     libc::kill(0, libc::SIGKILL);
                     libc::_exit(1);
                 }
@@ -151,10 +186,28 @@ impl Group {
                         }
                     }
                 }
-                let mut byte = 0u8;
-                libc::read(0, (&raw mut byte).cast(), 1);
-                // The monitor belongs to the launcher. No deferred PID
-                // operation in the embedding host, even after external reaping.
+                // Once reaped, never touch this PID again. On exec failure
+                // spawn itself can be waiting for us, so fail immediately.
+                let mut request = libc::pollfd {
+                    fd: 0,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let mut status = 0;
+                loop {
+                    let child = libc::waitpid(id, &mut status, libc::WNOHANG);
+                    if child == id && libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+                        if libc::write(0, b"S".as_ptr().cast(), 1) == 1 {
+                            libc::poll(&mut request, 1, -1);
+                        }
+                        break;
+                    }
+                    if child != 0 || libc::poll(&mut request, 1, 10) != 0 {
+                        break;
+                    }
+                }
+                // Signal only the group we are still a member of.
+                libc::write(0, b"K".as_ptr().cast(), 1);
                 libc::kill(0, libc::SIGKILL);
                 libc::_exit(1);
             });
@@ -195,6 +248,22 @@ mod tests {
     #[test]
     fn member() {
         use std::io::{Read, Write};
+        #[cfg(unix)]
+        if env::var_os("LSS_RENDER_TEST_DRAIN").is_some() {
+            let mut worker = launcher(0);
+            worker
+                .env_remove("LSS_RENDER_TEST_DRAIN")
+                .env("LSS_RENDER_TEST_EXIT", "0");
+            assert!(worker.status().unwrap().success());
+            // SAFETY: this is an isolated fixture process, not the test runner.
+            while unsafe { libc::waitpid(-1, std::ptr::null_mut(), 0) } > 0 {}
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+            println!("drained");
+            std::process::exit(0);
+        }
         if let Ok(code) = env::var("LSS_RENDER_TEST_EXIT") {
             println!("rendered");
             std::process::exit(code.parse().unwrap());
@@ -269,10 +338,28 @@ mod tests {
         command
             .stdout(std::process::Stdio::piped())
             .env_remove("LSS_RENDER_TEST_WORKER");
-        let job = super::Renderer::spawn(Command::from(command)).unwrap();
+        let mut job = super::Renderer::spawn(Command::from(command)).unwrap();
         let id = job.child.id().unwrap() as i32;
         let mut peer = after_exit(socket).await;
         peer.write_all(&[0]).await.unwrap();
+        // A competing host reaper cannot steal the launcher's status.
+        // Only the supervisor is its child. Reap it before reading status.
+        let mut unrelated = launcher(0);
+        unrelated
+            .env("LSS_RENDER_TEST_EXIT", "23")
+            .stdout(std::process::Stdio::null());
+        let mut unrelated = unrelated.spawn().unwrap();
+        timeout(
+            Duration::from_secs(3),
+            job.group.reader().unwrap().readable(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        job.group
+            .control
+            .shutdown(std::net::Shutdown::Write)
+            .unwrap();
         timeout(Duration::from_secs(3), async {
             // SAFETY: reap the leader of this test launcher group as its host.
             loop {
@@ -286,6 +373,8 @@ mod tests {
         })
         .await
         .unwrap();
+        assert!(job.succeeded().await.unwrap());
+        assert_eq!(unrelated.wait().unwrap().code(), Some(23));
         drop(job);
         assert!(!matches!(
             timeout(Duration::from_secs(3), peer.read(&mut [0]))
@@ -369,6 +458,68 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn renderer_can_wait_for_all_its_children() {
+        let mut cmd = launcher(0);
+        cmd.env("LSS_RENDER_TEST_DRAIN", "1");
+        let page = timeout(
+            Duration::from_secs(8),
+            renderer_process(Command::from(cmd), "fixture", 4, 4096),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(page.ends_with("drained\n"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inherited_files_above_lowered_limits_are_released() {
+        use std::{io::Read, os::unix::net::UnixStream};
+        const FLAG: &str = "LSS_RENDER_TEST_LOWER_LIMIT";
+        if env::var_os(FLAG).is_none() {
+            let mut cmd = Command::new(env::current_exe().unwrap());
+            cmd.args([
+                "--exact",
+                "crawl::browser::process::tests::inherited_files_above_lowered_limits_are_released",
+                "--nocapture",
+            ])
+            .env(FLAG, "1")
+            .kill_on_drop(true);
+            let out = timeout(Duration::from_secs(10), cmd.output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert!(
+                String::from_utf8(out.stdout)
+                    .unwrap()
+                    .contains("writer released")
+            );
+            return;
+        }
+        let (mut read, writer) = UnixStream::pair().unwrap();
+        let high = rustix::io::fcntl_dupfd_cloexec(&writer, 128).unwrap();
+        drop(writer);
+        read.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cmd = launcher(socket.local_addr().unwrap().port());
+        cmd.stdout(std::process::Stdio::piped()).env_remove(FLAG);
+        let limits = libc::rlimit {
+            rlim_cur: 96,
+            rlim_max: 96,
+        };
+        // SAFETY: only a disposable, single-test process lowers its limits.
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limits) }, 0);
+        let job = super::Renderer::spawn(Command::from(cmd)).unwrap();
+        let _peer = after_exit(socket).await;
+        drop(high);
+        assert_eq!(read.read(&mut [0]).unwrap(), 0);
+        job.group.stop().await.unwrap();
+        println!("writer released");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn ignored_child_status_is_rejected_before_launch() {
         if env::var_os("LSS_IGNORED_CHILD_TEST").is_none() {
             let mut cmd = Command::new(env::current_exe().unwrap());
@@ -378,12 +529,15 @@ mod tests {
             ])
             .env("LSS_IGNORED_CHILD_TEST", "1")
             .kill_on_drop(true);
+            let output = timeout(Duration::from_secs(6), cmd.arg("--nocapture").output())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(output.status.success());
             assert!(
-                timeout(Duration::from_secs(6), cmd.status())
-                    .await
+                String::from_utf8(output.stdout)
                     .unwrap()
-                    .unwrap()
-                    .success()
+                    .contains("ignored status rejected")
             );
             return;
         }
@@ -394,6 +548,7 @@ mod tests {
         let mut command = launcher(0);
         command.env("LSS_RENDER_TEST_EXIT", "0");
         assert!(super::Renderer::spawn(Command::from(command)).is_err());
+        println!("ignored status rejected");
     }
 
     #[cfg(unix)]
@@ -412,8 +567,12 @@ mod tests {
             result = &mut stop => panic!("completed before monitor closed: {result:?}"),
             result = monitor.read(&mut byte) => assert_eq!(result.unwrap(), 0),
         }
+        monitor.write_all(b"K").await.unwrap();
         drop(monitor);
         stop.await.unwrap();
+        let (control, lost) = UnixStream::pair().unwrap();
+        drop(lost);
+        assert!(super::Group { control }.stop().await.is_err());
     }
 
     #[tokio::test]
