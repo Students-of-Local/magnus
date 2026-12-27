@@ -380,7 +380,7 @@ printf '%s\n' 'site:bsky.app trail maps' | ms private-search --source web
 
 This searches indexed pages and sends the query to the web provider. Check dates and hosts before relying on a post. There is no direct fallback. The general `--private` flag controls routing and can still use configured account tokens.
 
-When you want an official access guide, run `ms key-help reddit` or substitute `x`, `bluesky`, `github`, `hf`, `youtube` or `twitch`. The offline JSON reply identifies which tokens Magnus can use. A null `environment` means the linked guide is for separate provider access. Supply only a provider name. Keep credentials out of chat and command arguments.
+When you want an official access guide, run `ms key-help reddit` or substitute `x`, `bluesky`, `github`, `hf`, `youtube` or `twitch`. The offline JSON reply identifies which tokens the CLI can use. A null `environment` means the linked guide is for separate provider access. Supply only a provider name. Keep credentials out of chat and command arguments.
 
 ## Check routes before sending a query
 
