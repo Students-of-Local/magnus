@@ -76,9 +76,14 @@ pub(super) fn request(source: &str, q: &str) -> Option<String> {
                     .append_pair("$top", "25");
                 return Some(url.into());
             }
-            let selector = first.contains('_')
-                || (first.bytes().any(|c| c.is_ascii_digit())
-                    && first.bytes().all(|c| !c.is_ascii_lowercase()));
+            let selector = !q.starts_with("topic ")
+                && (first.contains('_')
+                    || first.bytes().any(|c| c.is_ascii_digit())
+                    || q.split_whitespace().nth(1).is_some_and(|cc| {
+                        cc.len() == 3
+                            && cc.bytes().all(|c| c.is_ascii_uppercase())
+                            && q.split_whitespace().count() >= 3
+                    }));
             if !plain || (selector && first != q) {
                 return None;
             }
@@ -333,7 +338,8 @@ pub(super) fn parse(source: &str, q: &str, body: &[u8]) -> Option<Vec<SearchHit>
         }
         CDC => {
             let rows = d["results"].as_array()?;
-            if rows.len() > 12 {
+            let count = d["resultSetSize"].as_u64()?;
+            if rows.len() != count.min(12) as usize {
                 return None;
             }
             rows.iter().map(dataset).collect()
@@ -348,7 +354,15 @@ pub(super) fn parse(source: &str, q: &str, body: &[u8]) -> Option<Vec<SearchHit>
             if rows.len() > 50 || (exact.is_some() && rows.len() != 1) {
                 return None;
             }
-            rows.iter().map(|r| compound(r, exact)).collect()
+            let mut ids = std::collections::HashSet::new();
+            rows.iter()
+                .map(|r| {
+                    if !ids.insert(r["CID"].as_u64()?) {
+                        return None;
+                    }
+                    compound(r, exact)
+                })
+                .collect()
         }
         _ => None,
     }
@@ -455,7 +469,7 @@ mod tests {
                 status: 200,
                 final_url: "https://example.org/".into(),
                 content_type: "application/json".into(),
-                bytes: br#"{"results":[]}"#.to_vec()
+                bytes: br#"{"resultSetSize":0,"results":[]}"#.to_vec()
             }))
             .await
             .is_err()
@@ -464,9 +478,22 @@ mod tests {
 
     #[tokio::test]
     async fn simultaneous_lookups_share_one_pacing_window() {
-        let start = Instant::now();
-        futures::future::join_all((0..5).map(|_| reserve(CHEM))).await;
-        assert!(start.elapsed() >= Duration::from_secs(1));
+        let calls = std::cell::RefCell::new(Vec::new());
+        futures::future::join_all((0..5).map(|_| {
+            search(CHEM, "water", 1, async |url| {
+                calls.borrow_mut().push(Instant::now());
+                Ok(FetchedBody {
+                    final_url: url,
+                    status: 200,
+                    content_type: "application/json".into(),
+                    bytes: br#"{"PropertyTable":{"Properties":[]}}"#.to_vec(),
+                })
+            })
+        }))
+        .await;
+        let times = calls.into_inner();
+        assert_eq!(times.len(), 5);
+        assert!(times[4].duration_since(times[0]) >= Duration::from_secs(1));
     }
 
     #[tokio::test]
@@ -530,6 +557,41 @@ mod tests {
     }
 
     #[test]
+    fn reject_partial_or_inconsistent_catalog_pages() {
+        for bad in [json!(3), json!("0"), json!(-1), json!(null)] {
+            assert!(
+                parse(
+                    CDC,
+                    "survey",
+                    json!({"results":[],"resultSetSize":bad})
+                        .to_string()
+                        .as_bytes()
+                )
+                .is_none()
+            );
+        }
+        assert!(
+            parse(CDC, "survey", br#"{"resultSetSize":0,"results":[]}"#)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn malformed_lowercase_selector_does_not_retry_as_topic() {
+        for q in [
+            "anc4 CAN 19",
+            "anc4 CA 2019",
+            "anc4 CAN",
+            "abc CAN 19",
+            "anc4 can 2019",
+        ] {
+            assert!(plan(&[WHO.into()], q).is_err(), "{q}");
+        }
+        assert!(plan(&[WHO.into()], "topic anc4 coverage").is_ok());
+    }
+
+    #[test]
     fn names_are_candidates_and_cids_must_agree() {
         let row = |n| json!({"CID":n,"Title":"Reference","MolecularFormula":"H2O","MolecularWeight":"18.015","InChIKey":"XLYOFNOQVPJJNP-UHFFFAOYSA-N"});
         let lookup = |query: &str, rows: Vec<Value>| {
@@ -541,6 +603,10 @@ mod tests {
                     .as_bytes(),
             )
         };
+        let mut other = row(962);
+        other["MolecularFormula"] = json!("CO2");
+        other["InChIKey"] = json!("CURLTUGMZLYLDI-UHFFFAOYSA-N");
+        assert!(lookup("water", vec![row(962), other]).is_none());
         let hits = lookup("water", vec![row(962), row(963)]).unwrap();
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().all(|h| h.meta["candidate"] == true));
