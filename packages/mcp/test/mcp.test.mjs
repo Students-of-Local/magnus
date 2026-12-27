@@ -525,6 +525,21 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
           {...hit,url:url.replace("/42#", "/420#")}, {...hit,url:url+"?x"}, {...hit,source:"web"}] }));
         return;
       }
+      if (body.sources?.[0] === "builtin:cad") {
+        const prefix = "https://github.com/FreeCAD/FreeCAD-library/blob/" + "a".repeat(40) + "/";
+        const meta = { format: "stl", bytes: 85, blob_sha: "b".repeat(40) };
+        const hits = Array.from({length: 5}, (_, i) => {
+          const name = "機".repeat(124) + i + " #.STL";
+          return {source:"builtin:cad", category:"cad_file", title:"Parts/" + name, meta,
+            url:prefix + "Parts/" + encodeURIComponent(name), snippet:"Listed part"};
+        });
+        const h = hits[0];
+        res.end(JSON.stringify({diagnostics:[{source:h.source,ok:true}], hits:[
+          {...h, title:"x.stl"}, {...h, url:h.url.replace("/blob/", "/raw/")}, {...h, source:"web"},
+          {...h, meta:{...meta, format:"step"}}, {...h, meta:{...meta, bytes:84}},
+          {...h, meta:{...meta, blob_sha:"bad"}}, {...h, category:"other"}, ...hits]}));
+        return;
+      }
       if (body.query === "serde-rs/json number" || body.query === "serde-rs/json  " + "x".repeat(200)) {
         const source = body.sources[0], pr = source === "builtin:prs";
         assert.deepEqual(body.sources, [pr ? "builtin:prs" : "builtin:tests"]);
@@ -934,6 +949,15 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       assert.equal(hits.length, 1);
       assert.equal(hits[0].license_url, "https://creativecommons.org/publicdomain/zero/1.0/");
       assert.equal(hits[0].rights_source,query.startsWith("video") ? "search_index" : "item_metadata");
+    }
+    const cad = await call("search", {kind:"cad",query:"機 ext:stl"});
+    assert.ok(cad.hits.length > 0 && cad.hits.length < 5);
+    assert.equal(cad.hits.length + cad.omitted, 12);
+    for (const [i,h] of cad.hits.entries()) {
+      assert.equal(h.title, "Parts/" + "機".repeat(124) + i + " #.STL");
+      assert.equal(h.format, "stl");
+      assert.equal(h.bytes, 85);
+      assert.equal(h.blob_sha, "b".repeat(40));
     }
     const beforeRepository = requests;
     for (const kind of ["prs", "tests"])
@@ -1843,6 +1867,62 @@ for (const part of ["1/4", "2/4", "3/4", "4/4"]) {
     assert.equal(run.stdout.trim(), "Portable local CLI passed");
   });
 }
+
+test("offline dataset coverage reports gaps without returning any data", {skip:process.platform === "win32"}, async t => {
+  const {spawnSync} = await import("node:child_process");
+  const {copyFileSync} = await import("node:fs");
+  const root = mkdtempSync(path.join(tmpdir(),"coverage-"));
+  t.after(() => rmSync(root,{recursive:true,force:true}));
+  const exe = path.join(root,"ms");
+  copyFileSync(resolveLssBinary(),exe);
+  chmodSync(exe,0o700);
+  const check = (request, rows, code) => {
+    const input = JSON.stringify(request)+"\n"+(Array.isArray(rows) ? rows.map(row=>JSON.stringify(row)).join("\n")+"\n" : rows);
+    const r = spawnSync(exe,["local","coverage"],{input,cwd:root,encoding:"utf8",timeout:6000,env:{PATH:process.env.PATH,HOME:root}});
+    assert.equal(r.status,code,r.error?.message ?? r.stdout);
+    assert.equal(r.stderr,"");
+    assert.ok(Buffer.byteLength(r.stdout)<=16384);
+    assert.doesNotMatch(r.stdout,/SENTINEL|[a-f0-9]{64}/i);
+    const out = JSON.parse(r.stdout);
+    if(code===2) assert.deepEqual(Object.keys(out),["error"]);
+    else assert.equal(out.clean,code===0);
+    return out;
+  };
+  const opts = {identity:"/data/id",group:"/data/series",split:"/p",splits:["SENTINEL-A","SENTINEL-B"],
+    required:["/data/a~1b/0","/SENTINEL"],expect:2};
+  const row = (id,series,p,label) => ({data:{id,series,"a/b":[label]},p,SENTINEL:"SENTINEL"});
+  const a = row(1,1,opts.splits[0],false);
+  const b = row("1","1",opts.splits[1],0);
+  assert.deepEqual(check(opts,[a,b],0).expected_split_counts,[1,1]);
+  const c = row(1,1,opts.splits[1],"  ");
+  const gaps = check(opts,[a,b,c,c],1);
+  assert.deepEqual(gaps.duplicate_examples,[[1,3],[1,4]]);
+  assert.deepEqual(gaps.required_missing,[2,0]);
+  assert.equal(gaps.duplicate_rows,2);
+  for(const field of ["identity","group"]) {
+    assert.equal(gaps[field].cross_split,1);
+    assert.deepEqual(gaps[field].cross_split_examples,[[1,3]]);
+  }
+  const related = row("1",1,opts.splits[1],true);
+  assert.equal(check(opts,[a,related],1).group.cross_split,1);
+  assert.equal(check(opts,[a,{...related,p:a.p}],1).expected_split_counts[1],0);
+  assert.equal(check(opts,[a,{...b,p:"unknown"}],1).unexpected_split_rows,1);
+  assert.equal(check(opts,[a,{...b,p:""}],1).split_missing,1);
+  assert.equal(check({...opts,expect:3},[a,b],1).count_mismatch,true);
+  assert.equal(check({...opts,source_partial:true},[a,b],1).source_partial,true);
+  assert.equal(check(opts,[{...a,diagnostics:[{ok:false}]},b],1).source_partial,true);
+  const bad = check(opts,[a,row(true,false,"",null)],1);
+  assert.equal(bad.identity.missing,1);
+  assert.equal(bad.group.missing,1);
+  const key = {identity:"/id"};
+  check({...key,format:"csv"},'id,label\n"A","a\nb"\nB,c\n',0);
+  check({...key,format:"tsv"},"id\tname\nA\tSENTINEL\nB\tok\n",0);
+  for(const raw of ["","[]","null",'{"id":1,"id":2}', '{"id":1}\n{"SENTINEL":', '{"id":1}\n[]']) check(key,raw,2);
+  for(const extra of [{expect:true},{bad:1},{identity:"~bad"},{required:["/x","/x"]},{split:"/s",splits:["x","x"]},
+      {splits:["x"]},{identity:"/"+"x".repeat(8192)}]) check({...key,...extra},[{id:1}],2);
+  check({...key,format:"csv"},"id,id\nA,B\n",2);
+  assert.deepEqual(readdirSync(root),["ms"]);
+});
 
 test("offline inventories never follow snapshot links or trust partial torrent listings", { skip: process.platform === "win32" }, async t => {
   const { spawnSync } = await import("node:child_process");
