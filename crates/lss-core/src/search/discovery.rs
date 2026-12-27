@@ -78,7 +78,7 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
     if catalogs::selected(&source) && !catalogs::valid(&source, query) {
         return Err(LssError::InvalidArgument {
             field: "query".into(),
-            message: "Use MMPDS, NASA and topic, RFC and number, an agent catalog with a name, prs/tests with owner/repo, or prs with owner/repo#42 and optional words."
+            message: "Use MMPDS, NASA and topic, RFC and number, an agent catalog with a name, cad with a part name, prs/tests with owner/repo, or prs with owner/repo#42 and optional words."
                 .into(),
         });
     }

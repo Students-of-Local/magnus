@@ -85,7 +85,7 @@ const sources = {
   suppliers: ["builtin:suppliers"],
   goodreads: ["builtin:goodreads"],
   prs: ["builtin:prs"], tests: ["builtin:tests"],
-  github: ["github"],
+  cad: ["builtin:cad"], github: ["github"],
   social: ["bluesky", "hn"], reddit: ["reddit"],
   papers: ["arxiv", "openalex", "pmc"],
   public_domain: ["builtin:public_domain"], clips: ["archive_video", "wikimedia_video"],
@@ -352,7 +352,7 @@ export function compactTools(server: McpServer, client: LssClient) {
         const catalog = kind && Object.hasOwn(catalogs, kind) ? catalogs[kind as keyof typeof catalogs] : undefined;
         const res = await client.search({
           query: reddit?.words ?? query, sources: selected, noCache: !!reddit || kind === "public_domain" || thread !== undefined, limit: kind === "archives" ? 12 : 5,
-          timeoutMs: fast && !kind ? 1200 : repo || catalog || kind === "goodreads" ? 10000 : undefined,
+          timeoutMs: fast && !kind ? 1200 : repo || catalog || kind === "cad" || kind === "goodreads" ? 10000 : undefined,
           ...(kind === "suppliers" && query.startsWith("fees ") ? { limit: 12 } : {}),
         });
         if (thread && (res.diagnostics.length !== 1 || res.diagnostics[0]?.source !== selected[0] || !res.diagnostics[0]?.ok))
@@ -418,15 +418,22 @@ export function compactTools(server: McpServer, client: LssClient) {
                 /[:][\/\\]|[\/\\]{2}|www\.|\S+@\S+|[?&][^\s=]+\s*=|bearer\s|(?:cookie|auth(?:orization)?|pass(?:word|wd)?|api[_-]?key|token|secret|signature|session(?:[_-]?(?:id|key|token))?|sid|credential|access[_-]?(?:token|key))\s*[:=]|(?:^|[\s,;])[a-z][a-z0-9_-]{1,63}=[^\s,;]+/i.test(v)))) continue;
           }
           const blob = h.meta?.blob_sha;
-          if (repo) {
-            const prefix = "https://github.com/" + repo + "/";
+          if (repo || kind === "cad") {
+            const prefix = "https://github.com/" + (repo ?? "FreeCAD/FreeCAD-library") + "/";
             if (h.source !== selected[0] || !h.url.startsWith(prefix)) continue;
             const suffix = h.url.slice(prefix.length);
-            if (kind === "tests") {
+            if (kind === "tests" || kind === "cad") {
               if (typeof blob !== "string" || !/^[a-f0-9]{40}$/.test(blob) || !/^blob\/[a-f0-9]{40}\/[^?#\\\s]+$/.test(suffix)
                   || new URL(h.url).href !== h.url || /%2f|%5c/i.test(suffix)
                   || /[\u0000-\u001f\u007f\\]/.test(h.title) || h.title.split("/").some(s => !s || s === "." || s === "..")) continue;
               try { if (decodeURIComponent(suffix.slice(46)) !== h.title) continue; } catch { continue; }
+              if (kind === "cad") {
+                const ext = /[^/][.](step|stp|fcstd|stl)$/i.exec(h.title)?.[1]?.toLowerCase();
+                const size = h.meta?.bytes;
+                if (h.category !== "cad_file" || !ext || ext !== h.meta?.format || h.title.trim() !== h.title ||
+                  Buffer.byteLength(h.title) > 400 || typeof size !== "number" || !Number.isSafeInteger(size) ||
+                  size <= (ext === "stl" ? 84 : 0)) continue;
+              }
             } else if (thread) {
               const [path, anchor, ...rest] = suffix.split("#");
               const parent = h.meta?.reply_to;
@@ -469,7 +476,8 @@ export function compactTools(server: McpServer, client: LssClient) {
             license: h.meta?.license, license_url: h.meta?.license_url, rights_source: h.meta?.rights_source,
             media_type: z.string().max(64).safeParse(h.meta?.media_type).data,
             rights: z.string().max(560).safeParse(h.meta?.rights).data, runtime: z.string().max(560).safeParse(h.meta?.runtime).data,
-          } : kind === "tests" ? { path: h.title, blob_sha: blob } : thread ? { number: Number(thread), reply_to: h.meta?.reply_to } : kind === "prs" ? { state: h.meta?.state, number: h.meta?.number } : kind === "us_help" ? {} : opportunity ? {
+          } : kind === "cad" ? { blob_sha: blob, format: h.meta?.format, bytes: h.meta?.bytes }
+            : kind === "tests" ? { path: h.title, blob_sha: blob } : thread ? { number: Number(thread), reply_to: h.meta?.reply_to } : kind === "prs" ? { state: h.meta?.state, number: h.meta?.number } : kind === "us_help" ? {} : opportunity ? {
             amount: z.string().max(120).safeParse(h.meta?.amount).data,
             deadline: z.string().regex(/^(?:unknown|\d{4}-\d{2}-\d{2})$/).safeParse(h.meta?.deadline).data,
             preferred_skills: z.string().max(360).safeParse(h.meta?.preferred_skills).data,
@@ -533,7 +541,7 @@ export function compactTools(server: McpServer, client: LssClient) {
             } else if (h.category !== "supplier_lead") continue;
             Object.assign(details, {handle});
           }
-          const lead = { title: thread || catalog || nist || editions || listedSite || hub || kind === "docs" || kind === "scans" || kind === "suppliers" ? h.title : short(h.title, 120),
+          const lead = { title: thread || catalog || kind === "cad" || nist || editions || listedSite || hub || kind === "docs" || kind === "scans" || kind === "suppliers" ? h.title : short(h.title, 120),
             source_check: sourceCheck.safeParse(h.meta?.source_check).data,
             originTitle: editions ? h.meta?.origin_title : undefined,
             origin: editions ? h.meta?.origin_url : undefined, url: h.url, source: h.source,
