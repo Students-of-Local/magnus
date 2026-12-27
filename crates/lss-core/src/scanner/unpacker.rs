@@ -176,12 +176,14 @@ fn unpack_zip(
     seen: &mut HashSet<String>,
 ) {
     let Some(entry_count) = crate::archive::scan_count(data, budget.limits.max_entries) else {
-        flag_zip_bomb(
-            parent_path,
-            "ZIP scan refused an invalid or over-limit directory".into(),
-            findings,
-            seen,
-        );
+        findings.push(ThreatFinding {
+            rule: "Archive.Zip.DirectoryRefused".into(),
+            category: ThreatCategory::SuspiciousBinary,
+            severity: ThreatSeverity::Critical,
+            detail: "ZIP scan refused an invalid or over-limit directory".into(),
+            offset: None,
+            container_path: Some(parent_path.into()),
+        });
         return;
     };
     let incomplete = |findings: &mut Vec<ThreatFinding>| {

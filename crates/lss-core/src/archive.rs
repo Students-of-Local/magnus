@@ -55,7 +55,7 @@ pub(crate) fn scan_count(data: &[u8], max: usize) -> Option<usize> {
 fn extra(mut bytes: &[u8]) -> Option<()> {
     while !bytes.is_empty() {
         // Size overrides and alternative Unicode names would change the interpretation.
-        need(bytes.len() >= 4 && !matches!(word(bytes, 0), 1 | 0x7075))?;
+        need(bytes.len() >= 4 && !matches!(word(bytes, 0), 1 | 0x000d | 0x7075 | 0x756e))?;
         bytes = bytes.get(4 + word(bytes, 2) as usize..)?;
     }
     Some(())
@@ -76,7 +76,11 @@ fn name(header: &[u8]) -> Option<&str> {
     let attr = long(header, 38);
     let kind = attr >> 28;
     need((kind == 0 || kind == if dir { 4 } else { 8 }) && (dir || attr & 16 == 0))?;
-    need(!matches!(header[5], 0 | 10) || attr & 0x400 == 0)?;
+    if matches!(header[5], 0 | 10) {
+        need(attr & 0x408 == 0)?;
+        // LibreOffice can omit the attributes on empty stored folders.
+        need(!dir || attr & 16 != 0 || (attr == 0 && word(header, 10) == 0))?;
+    }
     extra(header.get(46 + n..46 + n + word(header, 30) as usize)?)?;
     Some(path)
 }
@@ -86,7 +90,12 @@ fn unpack(local: &[u8], central: &[u8], path: &str, size: usize) -> Option<Vec<u
     let flags = word(local, 6);
     let method = word(local, 8);
     need(local[4..14] == central[6..16] && flags & !0x080e == 0)?;
-    need(method == 8 || (method == 0 && flags & 6 == 0))?;
+    let version = word(local, 4);
+    need(match method {
+        0 => matches!(version, 10 | 20) && flags & 6 == 0,
+        8 => version == 20,
+        _ => false,
+    })?;
     let n = word(local, 26) as usize;
     let first = 30 + n + word(local, 28) as usize;
     need(local.get(30..30 + n)? == path.as_bytes())?;
@@ -136,7 +145,7 @@ fn read(data: &[u8]) -> Option<HashMap<String, Vec<u8>>> {
         let start = long(header, 42) as usize;
         let path = name(header)?;
         let name = path.trim_end_matches('/').to_lowercase();
-        need(names.insert(name, path.ends_with('/')).is_none())?;
+        need(names.insert(name, path).is_none())?;
         let size = long(header, 24) as usize;
         need(size <= MEMBER)?;
         remaining = remaining.checked_sub(size)?;
@@ -149,9 +158,13 @@ fn read(data: &[u8]) -> Option<HashMap<String, Vec<u8>>> {
         stop = start;
     }
     need(stop == 0 && !files.is_empty())?;
-    for path in names.keys() {
-        for (i, _) in path.match_indices('/') {
-            need(names.get(&path[..i]) != Some(&false))?;
+    // Explicit and implicit parents must use one spelling everywhere.
+    let mut parents = HashMap::new();
+    for (key, path) in &names {
+        for ((i, _), (j, _)) in key.match_indices('/').zip(path.match_indices('/')) {
+            let (folded, dir) = (&key[..i], &path[..=j]);
+            need(names.get(folded).is_none_or(|name| *name == dir))?;
+            need(*parents.entry(folded).or_insert(dir) == dir)?;
         }
     }
     Some(files)
@@ -245,6 +258,25 @@ mod tests {
         d[end + 8..end + 12].copy_from_slice(&[1, 0, 1, 0]);
         assert!(scan_count(&d, 2).is_none());
         assert!(read(&package(&[("a", &vec![0; MEMBER + 1])])).is_none());
+    }
+
+    #[test]
+    fn reject_ambiguous_folders_versions_and_link_fields() {
+        assert!(read(&package(&[("a/one", b"1"), ("A/two", b"2")])).is_none());
+        assert!(read(&package(&[("İ/one", b"1"), ("İ/two", b"2")])).is_some());
+        for id in [0x000du16, 0x756e] {
+            let [lo, hi] = id.to_le_bytes();
+            assert!(extra(&[lo, hi, 0, 0]).is_none());
+        }
+        let mut d = package(&[("a", b"test")]);
+        let at = directory(&d, 1).unwrap().0;
+        d[at + 5] = 0;
+        d[at + 38] = 8;
+        assert!(read(&d).is_none());
+        d[at + 38] = 0;
+        d[4] = 45;
+        d[at + 6] = 45;
+        assert!(read(&d).is_none());
     }
 
     #[test]
