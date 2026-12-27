@@ -62,6 +62,21 @@ lss local capture form.png evidence/form --table
 
 Use the PNG for the figure, the searchable PDF or transcript for readers, and the word TSV for highlighting. Ruled tables produce CSV and JSON. Keep each provenance file with its outputs. For a new export choose a fresh destination.
 
+### Check missed headings and sideways writing
+
+When a full-page reader skips a name or reads only half a scan, keep the whole page and export extra views. Use a new folder for each export.
+
+```sh
+ms local capture letter.jpg evidence/letter --views letter
+ms local capture notebook.pdf evidence/fold --page 4 --views spread
+```
+
+For a letter, compare the full page with `page-1-top.png`, `page-1-upper.png`, `page-1-lower.png` and `page-1-bottom.png`. The outer views each cover a third and the middle two cover 60% each. For a spread, check the left and right halves in all three orientations. For example, `page-4-left-ccw.png` turns the left side counterclockwise. Each side covers 51% of the width, rounded up.
+
+Use `provenance.json` to locate each view on the original page. The box gives left, top, right and bottom in pixels after EXIF orientation and before the clockwise rotation. Right and bottom are exclusive. Overlap can repeat a line. Treat repeated text as one source and verify names against the pixels.
+
+Views run locally with Pillow and need Poppler for PDFs. Use one full page up to 16 million pixels and 16,384 per side. Each extra PNG must fit in 8 MiB. Run OCR separately on the views you choose.
+
 ## Find a moment and verify it
 
 Prepare the [optional models](local-events.md) once. Use `lss local events models` for pinned file names, URLs and checksums. Point `LSS_MODEL_DIR` at the prepared directory. Indexes contain derived data and are unencrypted.
