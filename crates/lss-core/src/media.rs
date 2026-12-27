@@ -1,5 +1,6 @@
 mod command;
 pub mod local;
+pub mod youtube_text;
 
 use command::{push_proxy, run_ffmpeg, run_ytdlp};
 
@@ -142,17 +143,11 @@ pub async fn fetch_transcript_with_query(
     }
     let mut args = Vec::new();
     push_proxy(&mut args, proxy)?;
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lss-subs-{}-{}",
-        std::process::id(),
-        started.elapsed().as_nanos()
-    ));
-    tokio::fs::create_dir_all(&tmp_dir)
-        .await
-        .map_err(|e| LssError::Io {
-            path: tmp_dir.display().to_string(),
-            message: e.to_string(),
-        })?;
+    let temp = tempfile::Builder::new()
+        .prefix("lss-subs-")
+        .tempdir()
+        .map_err(|_| malformed())?;
+    let tmp_dir = temp.path();
 
     let out_tmpl = tmp_dir.join("sub.%(ext)s").display().to_string();
     args.extend([
@@ -171,33 +166,49 @@ pub async fn fetch_transcript_with_query(
     args.push("--".to_string());
     args.push(url.trim().to_string());
 
-    let run_res = run_ytdlp(&cfg.ytdlp_bin, &args, cfg.timeout_secs.max(45)).await;
-
-    if let Err(error) = run_res {
-        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-        return Err(error);
-    }
-    let mut found_vtt: Option<String> = None;
-    if let Ok(mut entries) = tokio::fs::read_dir(&tmp_dir).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let p = entry.path();
-            if p.extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|e| matches!(e, "vtt" | "srt"))
-                && let Ok(raw) = tokio::fs::read_to_string(&p).await
-            {
-                found_vtt = Some(raw);
-                break;
+    run_ytdlp(&cfg.ytdlp_bin, &args, cfg.timeout_secs.max(45)).await?;
+    let mut found_vtt = None;
+    let mut entries = tokio::fs::read_dir(tmp_dir)
+        .await
+        .map_err(|_| malformed())?;
+    while let Some(entry) = entries.next_entry().await.map_err(|_| malformed())? {
+        if entry
+            .path()
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| matches!(e, "vtt" | "srt"))
+        {
+            use tokio::io::AsyncReadExt;
+            if !entry.file_type().await.map_err(|_| malformed())?.is_file() {
+                return Err(malformed());
             }
+            let file = tokio::fs::File::open(entry.path())
+                .await
+                .map_err(|_| malformed())?;
+            let mut text = String::new();
+            let cap = 8 << 20;
+            if file
+                .take(cap + 1)
+                .read_to_string(&mut text)
+                .await
+                .map_err(|_| malformed())? as u64
+                > cap
+            {
+                return Err(malformed());
+            }
+            found_vtt = Some(text);
+            break;
         }
     }
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 
     let raw_vtt = found_vtt.ok_or_else(|| LssError::Parse {
         source_name: "yt-dlp-subtitles".to_string(),
         message: "no subtitles or auto-captions for this language".into(),
     })?;
 
+    if matching_captions(&raw_vtt, "", 512, true, 1).is_empty() {
+        return Err(malformed());
+    }
     let cleaned = parse_vtt_to_clean_text(&raw_vtt);
     let line_count = cleaned.lines().count();
     let cues = parse_vtt_cues_matching(&raw_vtt, query);
