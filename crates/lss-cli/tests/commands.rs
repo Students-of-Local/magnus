@@ -85,8 +85,11 @@ async fn handwriting_uses_one_local_request_and_no_fallback() {
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let reader = || {
         let mut reader = Command::new(MS);
+        reader.env_clear();
+        // Windows needs the system directory to load its socket providers.
+        #[cfg(windows)]
+        reader.env("SystemRoot", std::env::var_os("SystemRoot").unwrap());
         reader
-            .env_clear()
             .env("LSS_OCR_URL", &url)
             .env("LSS_OCR_MODEL", "PaddleOCR-VL")
             .env("HTTP_PROXY", "http://127.0.0.1:1")
@@ -105,6 +108,21 @@ async fn handwriting_uses_one_local_request_and_no_fallback() {
             .unwrap();
         assert!(!out.status.success());
         assert!(!String::from_utf8_lossy(&out.stdout).contains(target));
+    }
+    for flags in [&["--proxy"][..], &["--tor"], &["--json-schema", "{}"]] {
+        let out = reader()
+            .args(["-", "--mode", "handwriting", "--json"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(!out.status.success());
+        let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            error["error"]
+                .as_str()
+                .unwrap()
+                .contains("without a schema")
+        );
     }
     let mut child = reader()
         .args(["-", "--mode", "handwriting", "--json"])

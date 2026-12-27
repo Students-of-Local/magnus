@@ -64,10 +64,18 @@ fn jpeg_size(mut data: &[u8]) -> Option<(u32, u32)> {
         let segment = rest.get(2..len)?;
         match marker {
             0xc0..=0xc2 => {
-                let [_, yh, yl, xh, xl, components, ..] = *segment else {
+                let [precision, yh, yl, xh, xl, components, ..] = *segment else {
                     return None;
                 };
-                if components == 0 || segment.len() != 6 + 3 * usize::from(components) {
+                if !(precision == 8 || (marker != 0xc0 && precision == 12))
+                    || components == 0
+                    || segment.len() != 6 + 3 * usize::from(components)
+                    || segment[6..].as_chunks::<3>().0.iter().any(|c| {
+                        !(1..=4).contains(&(c[1] >> 4))
+                            || !(1..=4).contains(&(c[1] & 15))
+                            || c[2] > 3
+                    })
+                {
                     return None;
                 }
                 return Some((
@@ -260,6 +268,20 @@ mod tests {
         for i in 0..jpg.len() {
             assert!(image_type(&jpg[..i]).is_err());
         }
+        for (field, value) in [(12, 0), (12, 16), (19, 0), (19, 0x15), (20, 4)] {
+            let mut bad = jpg;
+            bad[field] = value;
+            assert!(image_type(&bad).is_err());
+        }
+        jpg[12] = 12;
+        assert!(image_type(&jpg).is_ok());
+        jpg[9] = 0xc0;
+        assert!(image_type(&jpg).is_err());
+        jpg[12] = 8;
+        jpg[13..17].copy_from_slice(&[0x0f, 0xa0, 0x0f, 0xa0]);
+        assert!(image_type(&jpg).is_ok());
+        jpg[16] += 1;
+        assert!(image_type(&jpg).is_err());
         jpg[13] = 0xff;
         assert!(image_type(&jpg).is_err());
         assert!(image_type(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x10\0\0\0\x10\0aaaaaaaaa").is_err());
@@ -322,7 +344,23 @@ mod tests {
                     }
                     1 => return (StatusCode::BAD_GATEWAY, body).into_response(),
                     2 | 3 => body.resize(ANSWER_LIMIT + action - 2, b' '),
-                    _ => sleep(Duration::from_secs(10)).await,
+                    4 => sleep(Duration::from_secs(10)).await,
+                    _ => {
+                        let chunks = futures::stream::unfold(0, |n| async move {
+                            if n >= 12 {
+                                return None;
+                            }
+                            sleep(Duration::from_millis(160)).await;
+                            // A per-chunk timeout would let this valid answer through.
+                            let chunk = if n == 11 {
+                                r#"{"choices":[{"message":{"content":"A"},"finish_reason":"stop"}]}"#
+                            } else {
+                                " "
+                            };
+                            Some((Ok::<_, std::io::Error>(chunk), n + 1))
+                        });
+                        return axum::body::Body::from_stream(chunks).into_response();
+                    }
                 }
                 body.into_response()
             }
@@ -343,13 +381,13 @@ mod tests {
             read_page(&oversized[..PAGE_LIMIT]).unwrap().len(),
             PAGE_LIMIT
         );
-        for ok in [false, false, true, false, false] {
+        for ok in [false, false, true, false, false, false] {
             let res = timeout(Duration::from_secs(4), read(page.as_slice(), &cfg))
                 .await
                 .unwrap();
             assert_eq!(res.is_ok(), ok);
         }
-        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(calls.load(Ordering::SeqCst), 6);
         assert!(
             timeout(Duration::from_millis(50), sink.accept())
                 .await
