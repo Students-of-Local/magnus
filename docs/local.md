@@ -72,7 +72,7 @@ Only a literal HTTP origin with an explicit port on `127.0.0.1` or `[::1]` works
 
 ## Use a trusted renderer
 
-Only use `--browser` with an executable you trust and a page you are willing to load. If a launcher exits but its helper keeps writing, cancelling the read or hitting the byte or time limit stops the request's process group on Unix or job on Windows. A renderer can still run scripts and load other resources. This cleanup does not isolate hostile programs or catch workers that leave the group.
+Only use `--browser` with an executable you trust and a page you are willing to load. If a launcher exits but its helper keeps writing, cancelling the read or hitting the byte or time limit stops the request's process group on Unix or job on Windows. On Unix a group leader watches the request socket, including when the caller quits. Hosts that discard child status cannot start local renderers. A renderer can still run scripts and load other resources. This cleanup does not isolate hostile programs or catch workers that leave the group.
 
 ## Read a saved web page offline
 
