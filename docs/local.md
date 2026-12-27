@@ -157,6 +157,26 @@ Use ordinary decimal coordinates such as `48.13743`. The CLI rejects extra preci
 
 The tool never reads device location. It receives the center through standard input. Use a local client for sensitive locations. Shell history, agents and their hosts can retain requests and matching coordinates. Treat labels as untrusted data.
 
+### Index a point layer from a map
+
+Use a fresh path in a private directory for each import. Input stays local. No linked maps, styles or files are fetched.
+
+```sh
+mkdir -m 700 atlas
+ms local places index-geojson atlas/registers.db < register-coverage.geojson
+ms local places index-gpx atlas/waypoints.db < hike.gpx
+ms local places index-kml atlas/pins.db < pins.kml
+printf '%s\n' '{"latitude":10,"longitude":179.99,"radius_km":3,"query":"cafe"}' |
+  ms local places find atlas/pins.db
+```
+
+The `line` field gives the one-based feature, waypoint or placemark number in the original file. `find` and `stream` accept the same filters as a CSV index. Keep the file for dates, source details and geometry.
+
+- **GeoJSON** accepts a complete UTF-8 FeatureCollection of Points, including a complete family event or register coverage export. Use longitude, latitude and optional altitude. Use `properties.name`, `NAME` or `title` in that order, with optional `region` and `kind` or `type`. Coordinates use WGS 84. A declared CRS, duplicate keys, mixed geometry fields, nonpoints and partial result pages fail the import. For paged exports, combine all features from one verified source and query in order into a new FeatureCollection first.
+- **GPX** takes direct named waypoints with `lat` and `lon`, plus optional `type`. GPX 1.0, 1.1 and unqualified tags work. Use `trails` separately for tracks and routes.
+- **KML** takes named placemarks with one Point each. Use longitude, latitude and optional altitude as one comma-separated tuple. KML 2.2 and unqualified tags work. Separate line and polygon placemarks before import. Standard style, description, time, view and ExtendedData fields are ignored. A Point accepts only coordinates, extrude and altitudeMode. Unknown direct children of a placemark or Point fail the import. XML declarations must use UTF-8. Ordinary escapes like `&amp;` work. DTDs are rejected.
+- All three accept up to 100,000 named points and 64 levels. The name, region and kind together take up to 256 UTF-8 bytes per point. Altitude is ignored. GeoJSON accepts 16 MiB and up to 1.8 million commas and opening braces or brackets counted in the file. XML accepts 32 MiB and one million elements. A malformed final point prevents publication of the entire index. Use a private CSV for larger collections.
+
 ## Find trails near a point
 
 Import an approved GPX file with `lss local places trails walks/paths.db < my-walks.gpx`. Or try a trail that crosses the search area with both recorded points outside it.
