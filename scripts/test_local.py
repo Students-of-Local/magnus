@@ -744,7 +744,7 @@ def check_board(d, root, binary, private):
         assert run.stderr == (diagnostic if fail else b""), run
         if fail:
             assert not run.stdout
-        elif "--dataset" in options or "--html" in options or "report" in options:
+        elif "--dataset" in options or "--html" in options or "report" in options or "brief" in options:
             return run.stdout
         else:
             assert len(run.stdout) <= 32768
@@ -752,6 +752,42 @@ def check_board(d, root, binary, private):
 
     import pty
     diagnostic = b"Check board options, limits, card fields and references.\n"
+    def brief(*docs):
+        return board(b"\n".join(json.dumps(doc, indent=2).encode() for doc in docs),
+                     "brief", "--topic", "Example Works")
+
+    def post(sid, text):
+        return {"id": sid, "url": "https://x.com/sample/status/" + sid, "text": text,
+                "author_handle": "PRIVATE", "created_at": "2025-01-01"}
+
+    lead = {"post": post("1", "<script> https://x.com/example/status/2?token=PRIVATE "
+                         "(https://twitter.com/sample/status/3) https://bad.invalid/x.com/a/status/4 "
+                         "https://x.com.attacker.invalid/a/status/5 https://x.com/a/status/6/extra")}
+    thread = {"posts": [post("2", "first"), post("2", "edited")]}
+    news = {"hits": [{"title": "Bulletin", "snippet": "Example report",
+                      "url": "https://example.org/issue?token=PRIVATE#PRIVATE"}]}
+    comments = {"post": {"url": "https://reddit.com/comments/ab", "title": "Discussion", "subreddit": "demo"},
+                "comments": [{"id": "c1", "body": "Details"}]}
+    data = brief(lead, news, comments, thread, lead)
+    assert data == brief(thread, news, comments, lead) and b"PRIVATE" not in data
+    assert b"<script>" not in board(data, "show", "--html")
+    result = board(data, "show")
+    assert result["total"] == 8, result
+    cards = {i["card"]["id"]: i["card"] for i in result["items"]}
+    assert {k for k in cards if k.startswith("missing-")} == {"missing-3"}
+    summary = next(c for c in cards.values() if c["text"].startswith("<script>"))
+    assert {cards[l["to"]]["text"] for l in summary["links"] if l["rel"] == "cites"} == {
+        "Check missing X source 3", "first", "edited"}
+    assert b"unverified" in data and b"Reported 2025-01-01" in data and b"comment c1" in data
+    assert not any(c["kind"] == "evidence" for c in cards.values())
+    assert b"plain body" in brief(dict(lead, article={"plain_text": "plain body"}))
+    many = " ".join("https://x.com/sample/status/" + str(i) for i in range(2, 31))
+    limited = brief({"posts": [post("1", many)]})
+    assert b"more references" in limited and board(limited)["total"] == 17
+    for invalid in (b'{}', b'{"hits":[],"hits":[]}', b'{"posts":', b"x" * (8 << 20),
+                    b'{"posts":[]}' * 2001, b'{"hits":[{"url":"https://PRIVATE@example.org/"}]}'):
+        board(json.dumps(lead).encode() + invalid, "brief", "--topic", "test", fail=True)
+
     master, slave = pty.openpty()
     try:
         script = Path(__file__).resolve().parent / "lss-board"

@@ -339,10 +339,147 @@ def report():
     return out
 
 
+def documents():
+    # The CLI pretty-prints JSON. Decode consecutive objects without splitting lines.
+    def reject(value):
+        raise ValueError
+
+    data = sys.stdin.buffer.read((8 << 20) + 1)
+    require(len(data) <= 8 << 20)
+    text = data.decode()
+    decoder = json.JSONDecoder(object_pairs_hook=unique, parse_constant=reject)
+    space = re.compile(r"[ \r\n\t]*")
+    pos = 0
+    for _ in range(2001):
+        pos = space.match(text, pos).end()
+        if pos == len(text):
+            return
+        doc, pos = decoder.raw_decode(text, pos)
+        require(type(doc) is dict)
+        yield doc
+    raise ValueError
+
+
+STATUS = re.compile(r"(?i:https://(?:www\.)?(?:x|twitter)\.com)/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([1-9][0-9]{0,19})/?", re.ASCII)
+WEB = re.compile(r"https?://[^\s<>\"']+", re.ASCII | re.I)
+
+
+def locator(url):
+    from urllib.parse import urlsplit
+    require(type(url) is str and url.isprintable() and "\\" not in url and " " not in url)
+    parts = urlsplit(url)
+    require(parts.scheme in ("https", "http") and parts.hostname and "@" not in parts.netloc)
+    clean = parts._replace(query="", fragment="").geturl()
+    require(len(clean) <= 768)
+    return clean
+
+
+def brief_rows(doc):
+    group, = doc.keys() & {"hits", "post", "posts"}
+    rows = [doc[group]] if group == "post" else doc[group]
+    require(type(rows) is list)
+    for row in rows:
+        url = locator(row["url"])
+        if group == "hits":
+            yield "Search snippet", url, row.get("published_at"), [row["title"], row["snippet"]], None
+        elif "subreddit" in row:
+            yield "Reddit post", url, row.get("created_at"), [row["title"], row.get("selftext", "")], None
+            if group == "post":
+                comments = doc.get("comments", [])
+                require(type(comments) is list)
+                for comment in comments:
+                    cid = comment["id"]
+                    require(re.fullmatch("[A-Za-z0-9]{1,32}", cid))
+                    yield "Reddit comment", url + " comment " + cid, comment.get("created_at"), [comment["body"]], None
+        else:
+            match = STATUS.fullmatch(url)
+            require(match and row["id"] == match[1] and int(match[1]) < 1 << 64)
+            article = (doc.get("article") if group == "post" else None) or row.get("article") or {}
+            content = [row["text"], article.get("title") or "", article.get("plain_text") or article.get("preview_text") or ""]
+            yield "X post", "https://x.com/i/status/" + match[1], row.get("created_at"), content, match[1]
+
+
+def brief():
+    import hashlib
+    parser = Parser(description="Compile saved search and social JSON into unverified board leads offline.",
+                    allow_abbrev=False)
+    parser.add_argument("--topic", required=True)
+    topic = parser.parse_args(sys.argv[2:]).topic.strip()
+    require(0 < len(topic) <= 256 and topic.isprintable() and not sys.stdin.isatty())
+    question = dict(id="topic", kind="question", owner="desk", text=topic)
+    cards, supplied, references = {}, defaultdict(set), {}
+    rows = 0
+    for doc in documents():
+        for source, url, date, parts, status in brief_rows(doc):
+            rows += 1
+            require(rows <= 10000 and all(type(p) is str for p in parts))
+            labels = ["unverified"]
+            if date is not None:
+                require(type(date) is str and len(date) <= 80 and date.isprintable())
+                labels.append("Reported " + date)
+            refs = {}
+
+            def redact(m):
+                raw = m[0].rstrip(".,;!)]}")
+                clean = re.split("[?#]", raw, 1)[0]
+                found = STATUS.fullmatch(clean)
+                if (found and found[1] != status and int(found[1]) < 1 << 64
+                        and (not m.start() or m.string[m.start()-1] in " ([\n\t")):
+                    if len(refs) <= 15:
+                        refs[found[1]] = None
+                return "[link]"
+
+            text = WEB.sub(redact, " ".join(parts))
+            text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+            require(text)
+            if len(text) > 800:
+                labels.append("excerpt")
+            if len(refs) > 15:
+                labels.append("more references")
+            card = dict(kind="lead", source=source, owner="desk", locator=url,
+                        text=text[:800], labels=labels)
+            ids = list(refs)[:15]
+            key = "lead-" + hashlib.sha256(encode([card, ids])).hexdigest()[:24]
+            cards[key] = dict(card, id=key, links=[dict(rel="relates", to="topic")])
+            references[key] = ids
+            if status:
+                supplied[status].add(key)
+    require(cards)
+    supplied = {sid: sorted(keys) for sid, keys in supplied.items()}
+    for key, ids in references.items():
+        card = cards[key]
+        for sid in ids:
+            targets = supplied.get(sid)
+            if not targets:
+                task = "missing-" + sid
+                cards[task] = dict(id=task, kind="task", owner="desk", status="open",
+                                   text="Check missing X source " + sid, source="X reference",
+                                   locator="https://x.com/i/status/" + sid,
+                                   links=[dict(rel="relates", to="topic")])
+                targets = [task]
+                require(len(cards) < 20000)
+            for target in targets:
+                if len(card["links"]) == 16:
+                    if "more references" not in card["labels"]:
+                        card["labels"].append("more references")
+                    break
+                card["links"].append(dict(rel="cites", to=target))
+    require(len(cards) < 20000)
+    out = bytearray(encode(question))
+    for key in sorted(cards):
+        validate(cards[key])
+        line = encode(cards[key])
+        require(len(line) <= 8192 and len(out) + len(line) <= 8 << 20)
+        out.extend(line)
+    return out
+
+
 def run():
+    if sys.argv[1:2] == ["brief"]:
+        return brief()
     if sys.argv[1:2] == ["report"]:
         return report()
-    p = Parser(description=__doc__, epilog="Use report --help to collect hints.", allow_abbrev=False)
+    p = Parser(description=__doc__, epilog="Use brief --help for saved results or report --help for hints.", allow_abbrev=False)
     p.add_argument("view", choices=["show", "gaps"], nargs="?", default="show")
     for arg in ("kind", "owner", "label", "status", "query", "near", "backlinks"):
         p.add_argument("--" + arg)
