@@ -86,6 +86,17 @@ fn image_type(data: &[u8]) -> Result<&'static str> {
         .strip_prefix(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR")
         .filter(|p| p.len() >= 17)
     {
+        let mut crc = flate2::Crc::new();
+        crc.update(&data[12..29]);
+        if !matches!(
+            (rest[8], rest[9]),
+            (1 | 2 | 4 | 8 | 16, 0) | (8 | 16, 2 | 4 | 6) | (1 | 2 | 4 | 8, 3)
+        ) || rest[10..12] != [0, 0]
+            || rest[12] > 1
+            || rest[13..17] != crc.sum().to_be_bytes()
+        {
+            return Err(invalid("Invalid PNG image header"));
+        }
         (
             "image/png",
             u32::from_be_bytes(rest[..4].try_into().unwrap()),
@@ -130,7 +141,9 @@ fn transcript(raw: &[u8]) -> Result<String> {
     if choice["finish_reason"] != "stop"
         || !body["error"].is_null()
         || !message["refusal"].is_null()
-        || !message["tool_calls"].is_null()
+        || !message["function_call"].is_null()
+        || !(message["tool_calls"].is_null()
+            || message["tool_calls"].as_array().is_some_and(Vec::is_empty))
     {
         return Err(unavailable());
     }
@@ -144,9 +157,7 @@ fn transcript(raw: &[u8]) -> Result<String> {
     Ok(text)
 }
 
-pub async fn read(input: impl Read, cfg: &OcrConfig) -> Result<Value> {
-    let started = Instant::now();
-    let url = endpoint(cfg)?;
+fn read_page(input: impl Read) -> Result<Vec<u8>> {
     let mut image = Vec::new();
     input
         .take(PAGE_LIMIT as u64 + 1)
@@ -155,6 +166,13 @@ pub async fn read(input: impl Read, cfg: &OcrConfig) -> Result<Value> {
     if image.len() > PAGE_LIMIT {
         return Err(invalid("Page exceeds 8 MiB"));
     }
+    Ok(image)
+}
+
+pub async fn read(input: impl Read, cfg: &OcrConfig) -> Result<Value> {
+    let started = Instant::now();
+    let url = endpoint(cfg)?;
+    let image = read_page(input)?;
     let mime = image_type(&image)?;
     let sha256: String = digest(&SHA256, &image)
         .as_ref()
@@ -253,5 +271,90 @@ mod tests {
             let reply = json!({"choices":[{"finish_reason":reason,"message":{"content":text}}]});
             assert!(transcript(reply.to_string().as_bytes()).is_err());
         }
+    }
+
+    #[test]
+    fn never_interprets_tool_requests_as_transcription() {
+        for (calls, accept) in [
+            (Value::Null, true),
+            (json!([]), true),
+            (json!([{}]), false),
+            (json!({}), false),
+            (json!(false), false),
+        ] {
+            let message = json!({"content":"Ellen", "tool_calls": calls});
+            let reply = json!({"choices":[{"finish_reason":"stop", "message": message}]});
+            assert_eq!(transcript(reply.to_string().as_bytes()).is_ok(), accept);
+        }
+    }
+
+    #[tokio::test]
+    async fn enforces_page_and_response_limits_without_following_redirects() {
+        use axum::{Router, http::StatusCode, response::IntoResponse, routing::post};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use tokio::{
+            net::TcpListener,
+            time::{sleep, timeout},
+        };
+        let sink = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dest = format!("http://{}/capture", sink.local_addr().unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = OcrConfig {
+            base_url: Some(format!("http://{}", listener.local_addr().unwrap())),
+            timeout_secs: 1,
+            ..Default::default()
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let step = calls.clone();
+        let handler = move || {
+            let action = step.fetch_add(1, Ordering::SeqCst);
+            let dest = dest.clone();
+            async move {
+                let mut body =
+                    br#"{"choices":[{"message":{"content":"A"},"finish_reason":"stop"}]}"#.to_vec();
+                match action {
+                    0 => {
+                        return (StatusCode::TEMPORARY_REDIRECT, [("location", dest)])
+                            .into_response();
+                    }
+                    1 => return (StatusCode::BAD_GATEWAY, body).into_response(),
+                    2 | 3 => body.resize(ANSWER_LIMIT + action - 2, b' '),
+                    _ => sleep(Duration::from_secs(10)).await,
+                }
+                body.into_response()
+            }
+        };
+        let app = Router::new().route("/v1/chat/completions", post(handler));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let page=base64::engine::general_purpose::STANDARD.decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+        ).unwrap();
+        let mut invalid = page.clone();
+        invalid[24..33].fill(0);
+        assert!(read(invalid.as_slice(), &cfg).await.is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let mut oversized = page.clone();
+        oversized.resize(PAGE_LIMIT + 1, 0);
+        assert!(read_page(oversized.as_slice()).is_err());
+        assert_eq!(
+            read_page(&oversized[..PAGE_LIMIT]).unwrap().len(),
+            PAGE_LIMIT
+        );
+        for ok in [false, false, true, false, false] {
+            let res = timeout(Duration::from_secs(4), read(page.as_slice(), &cfg))
+                .await
+                .unwrap();
+            assert_eq!(res.is_ok(), ok);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert!(
+            timeout(Duration::from_millis(50), sink.accept())
+                .await
+                .is_err()
+        );
+        server.abort();
     }
 }
