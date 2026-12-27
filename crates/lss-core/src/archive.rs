@@ -19,52 +19,121 @@ fn need(valid: bool) -> Option<()> {
     valid.then_some(())
 }
 
-// Read only the fixed end record and bounded central headers. Check the byte
-// count independently of the member count before any library builds a ZIP index.
-fn directory(data: &[u8], max: usize) -> Option<(usize, Vec<&[u8]>)> {
+#[derive(Debug)]
+pub(crate) enum Refusal {
+    Count(usize),
+    Invalid,
+}
+
+// Ignore signatures too short to fit their end record and comment. Refuse
+// conflicting records instead of letting the scanner choose another layout.
+pub(crate) fn directory(
+    data: &[u8],
+    max: usize,
+) -> std::result::Result<(usize, Vec<&[u8]>), Refusal> {
+    use Refusal::Invalid;
     let tail = &data[data.len().saturating_sub(65557)..];
-    let at = tail.windows(4).rposition(|b| b == b"PK\x05\x06")?;
-    let end = tail.get(at..at + 22)?;
+    let mut candidates = tail
+        .windows(22)
+        .enumerate()
+        .rev()
+        .filter(|(_, h)| h.starts_with(b"PK\x05\x06"));
+    let (at, end) = candidates
+        .find(|(i, h)| i + 22 + word(h, 20) as usize <= tail.len())
+        .ok_or(Invalid)?;
+    let framed = |i: usize, h: &[u8]| {
+        i + 22 + word(h, 20) as usize == tail.len()
+            && long(h, 4) == 0
+            && long(h, 16) as u64 + long(h, 12) as u64 == (data.len() - tail.len() + i) as u64
+    };
+    if !framed(at, end) || candidates.any(|(i, h)| framed(i, h)) {
+        return Err(Invalid);
+    }
     let start = long(end, 16) as usize;
     let len = long(end, 12) as usize;
     let count = word(end, 10) as usize;
-    need(at + 22 + word(end, 20) as usize == tail.len() && long(end, 4) == 0)?;
-    need(count > 0 && count == word(end, 8) as usize && count <= max.min(1024) && len <= 4 << 20)?;
-    let mut central = data.get(start..start.checked_add(len)?)?;
-    need(data.len() - start - len == tail.len() - at)?;
-    need(len >= 46 && !central[len - 20..].starts_with(b"PK\x06\x07"))?;
+    if count == 0 || count != word(end, 8) as usize || count * 46 > len {
+        return Err(Invalid);
+    }
+    if count > max {
+        return Err(Refusal::Count(count));
+    }
+    if len > 4 << 20 {
+        return Err(Invalid);
+    }
+    let mut central = &data[start..start + len];
+    if central[len - 20..].starts_with(b"PK\x06\x07") {
+        return Err(Invalid);
+    }
     let mut headers = Vec::with_capacity(count);
     for _ in 0..count {
-        need(central.len() >= 46 && central.starts_with(b"PK\x01\x02") && word(central, 34) == 0)?;
+        if central.len() < 46 || !central.starts_with(b"PK\x01\x02") || word(central, 34) != 0 {
+            return Err(Invalid);
+        }
         let span = 46
             + word(central, 28) as usize
             + word(central, 30) as usize
             + word(central, 32) as usize;
-        let (header, rest) = central.split_at_checked(span)?;
+        let (header, rest) = central.split_at_checked(span).ok_or(Invalid)?;
         headers.push(header);
         central = rest;
     }
-    need(central.is_empty())?;
-    Some((start, headers))
-}
-
-pub(crate) fn scan_count(data: &[u8], max: usize) -> Option<usize> {
-    directory(data, max).map(|(_, headers)| headers.len())
-}
-
-fn extra(mut bytes: &[u8]) -> Option<()> {
-    while !bytes.is_empty() {
-        // Size overrides and alternative Unicode names would change the interpretation.
-        need(bytes.len() >= 4 && !matches!(word(bytes, 0), 1 | 0x000d | 0x7075 | 0x756e))?;
-        bytes = bytes.get(4 + word(bytes, 2) as usize..)?;
+    if !central.is_empty() {
+        return Err(Invalid);
     }
-    Some(())
+    Ok((start, headers))
+}
+
+// Only fields with known payload layouts. Info-ZIP's central UT flags
+// describe the local record, but only the modification time is repeated.
+fn extra(mut bytes: &[u8], central: bool) -> Option<Option<u32>> {
+    let mut seen = Vec::new();
+    let mut modified = None;
+    while !bytes.is_empty() {
+        let header = bytes.get(..4)?;
+        let id = word(header, 0);
+        let (body, next) = bytes[4..].split_at_checked(word(header, 2) as usize)?;
+        need(!seen.contains(&id))?;
+        seen.push(id);
+        match id {
+            0x5455 => {
+                let (&flags, times) = body.split_first()?;
+                let n = if central {
+                    (flags & 1) as usize
+                } else {
+                    flags.count_ones() as usize
+                };
+                need(flags < 8 && times.len() == 4 * n)?;
+                if flags & 1 != 0 {
+                    modified = Some(long(times, 0));
+                }
+            }
+            0x7875 => {
+                let mut ids = body.strip_prefix(&[1])?;
+                for _ in 0..2 {
+                    let (&n, rest) = ids.split_first()?;
+                    need((1..=8).contains(&n))?;
+                    ids = rest.get(n as usize..)?;
+                }
+                need(ids.is_empty())?;
+            }
+            // ECMA-376 Part 2 growth hint. The initial padding can differ from the space left.
+            0xa220 => need(
+                body.len() >= 4 && word(body, 0) == 0xa028 && body[4..].iter().all(|b| *b == 0),
+            )?,
+            0x000a => need(body.len() == 32 && body.starts_with(&[0, 0, 0, 0, 1, 0, 24, 0]))?,
+            _ => return None,
+        }
+        bytes = next;
+    }
+    Some(modified)
 }
 
 fn name(header: &[u8]) -> Option<&str> {
     let n = word(header, 28) as usize;
     let path = str::from_utf8(header.get(46..46 + n)?).ok()?;
     need(n <= 1024 && !path.contains(['\\', ':']) && !path.chars().any(char::is_control))?;
+    need(path.is_ascii() || word(header, 8) & 0x800 != 0)?;
     let dir = path.ends_with('/');
     let parts = path.strip_suffix('/').unwrap_or(path).split('/');
     need(
@@ -81,7 +150,6 @@ fn name(header: &[u8]) -> Option<&str> {
         // LibreOffice can omit the attributes on empty stored folders.
         need(!dir || attr & 16 != 0 || (attr == 0 && word(header, 10) == 0))?;
     }
-    extra(header.get(46 + n..46 + n + word(header, 30) as usize)?)?;
     Some(path)
 }
 
@@ -99,7 +167,12 @@ fn unpack(local: &[u8], central: &[u8], path: &str, size: usize) -> Option<Vec<u
     let n = word(local, 26) as usize;
     let first = 30 + n + word(local, 28) as usize;
     need(local.get(30..30 + n)? == path.as_bytes())?;
-    extra(local.get(30 + n..first)?)?;
+    let local_time = extra(local.get(30 + n..first)?, false)?;
+    let saved_time = extra(
+        central.get(46 + n..46 + n + word(central, 30) as usize)?,
+        true,
+    )?;
+    need(local_time == saved_time)?;
     let (packed, descriptor) = local
         .get(first..)?
         .split_at_checked(long(central, 20) as usize)?;
@@ -136,7 +209,7 @@ fn unpack(local: &[u8], central: &[u8], path: &str, size: usize) -> Option<Vec<u
 }
 
 fn read(data: &[u8]) -> Option<HashMap<String, Vec<u8>>> {
-    let (mut stop, mut headers) = directory(data, 1024)?;
+    let (mut stop, mut headers) = directory(data, 1024).ok()?;
     headers.sort_unstable_by_key(|h| long(h, 42));
     let mut remaining = TOTAL;
     let mut files = HashMap::new();
@@ -243,7 +316,7 @@ mod tests {
         let end = d.len() - 6;
         d[end..end + 4].copy_from_slice(&((at + 1) as u32).to_le_bytes());
         d.insert(at, 0);
-        assert!(directory(&d, 1).is_some() && read(&d).is_none());
+        assert!(directory(&d, 1).is_ok() && read(&d).is_none());
     }
 
     #[test]
@@ -253,10 +326,10 @@ mod tests {
             assert!(read(&d).is_none());
         }
         let mut d = package(&[("a", b""), ("b", b"")]);
-        assert!(read(&d).is_some() && scan_count(&d, 1).is_none());
+        assert!(read(&d).is_some() && directory(&d, 1).is_err());
         let end = d.len() - 22;
         d[end + 8..end + 12].copy_from_slice(&[1, 0, 1, 0]);
-        assert!(scan_count(&d, 2).is_none());
+        assert!(directory(&d, 2).is_err());
         assert!(read(&package(&[("a", &vec![0; MEMBER + 1])])).is_none());
     }
 
@@ -266,7 +339,7 @@ mod tests {
         assert!(read(&package(&[("İ/one", b"1"), ("İ/two", b"2")])).is_some());
         for id in [0x000du16, 0x756e] {
             let [lo, hi] = id.to_le_bytes();
-            assert!(extra(&[lo, hi, 0, 0]).is_none());
+            assert!(extra(&[lo, hi, 0, 0], false).is_none());
         }
         let mut d = package(&[("a", b"test")]);
         let at = directory(&d, 1).unwrap().0;
@@ -289,5 +362,109 @@ mod tests {
         assert!(report.findings.iter().any(|f| f.container_path.as_deref()
             == Some("sample.docx!nested.zip")
             && f.severity == crate::scanner::ThreatSeverity::Critical));
+    }
+    fn many(n: usize) -> Vec<u8> {
+        let names: Vec<_> = (0..n).map(|i| i.to_string()).collect();
+        package(
+            &names
+                .iter()
+                .map(|s| (s.as_str(), &b"x"[..]))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn reserve_folders_and_nested_directories_before_decoding() {
+        use crate::scanner::{
+            ThreatCategory, ThreatSeverity, UnpackLimits, unpacker::unpack_recursive,
+        };
+        let scan = |bytes: &[u8], max_entries| {
+            let mut findings = vec![];
+            let limits = UnpackLimits {
+                max_entries,
+                ..Default::default()
+            };
+            let files = unpack_recursive(
+                bytes,
+                "book",
+                limits,
+                &mut findings,
+                &mut Default::default(),
+            );
+            (files.len(), findings)
+        };
+        let nested = package(&[("a.zip", &many(2))]);
+        let (count, findings) = scan(&nested, 2);
+        assert_eq!(count, 1);
+        assert_eq!(findings[0].container_path.as_deref(), Some("book!a.zip"));
+        assert_eq!(scan(&nested, 3).0, 3);
+        let later = package(&[("a.zip", &many(1)), ("b", b"other")]);
+        assert_eq!(scan(&later, 2).0, 2);
+        assert!(!scan(&later, 2).1.is_empty());
+        let only_dir = package(&[("d/", b"")]);
+        assert_eq!(scan(&package(&[("a.zip", &only_dir)]), 1).1.len(), 1);
+        assert_eq!(scan(&many(1000), 1000).0, 1000);
+        let (count, findings) = scan(&many(1001), 1000);
+        assert_eq!(count, 0);
+        assert_eq!(findings[0].rule, "Archive.ZipBomb.ExcessiveRatio");
+        assert_eq!(findings[0].severity, ThreatSeverity::Critical);
+        assert_eq!(findings[0].category, ThreatCategory::ZipBomb);
+        let large = many(1025);
+        assert_eq!(scan(&large, 2000).0, 1025);
+        assert!(read(&large).is_none());
+    }
+
+    #[test]
+    fn true_directory_byte_boundary_and_comments() {
+        let raw = many(65);
+        let (at, records) = directory(&raw, 65).unwrap();
+        for size in [4194304usize, 4194305] {
+            let mut d = raw[..at].to_vec();
+            let mut pad = size - (raw.len() - 22 - at);
+            for r in &records {
+                let n = pad.min(65535);
+                let pos = d.len();
+                d.extend_from_slice(r);
+                d[pos + 32..pos + 34].copy_from_slice(&(n as u16).to_le_bytes());
+                d.resize(d.len() + n, b'x');
+                pad -= n;
+            }
+            assert_eq!(d.len() - at, size);
+            d.extend_from_slice(&raw[raw.len() - 22..]);
+            let end = d.len() - 22;
+            d[end + 12..end + 16].copy_from_slice(&(size as u32).to_le_bytes());
+            assert_eq!(read(&d).is_some(), size == 4194304);
+        }
+        let mut d = package(&[("file", b"ok")]);
+        let len = d.len() - 2;
+        d[len] = 4;
+        d.extend_from_slice(b"PK\x05\x06");
+        assert!(read(&d).is_some());
+        d[len] = 3;
+        assert!(read(&d).is_none());
+        d[len] = 36;
+        d.extend_from_slice(&[b'A'; 32]);
+        assert!(read(&d).is_some());
+    }
+
+    #[test]
+    fn malformed_timestamp_in_a_later_member_refuses_an_early_paragraph() {
+        assert_eq!(
+            extra(b"UT\x09\0\x03\x07\0\0\0\0\0\0\0", false),
+            Some(Some(7))
+        );
+        assert_eq!(extra(b"UT\x05\0\x03\x07\0\0\0", true), Some(Some(7)));
+        assert_eq!(extra(b"UT\x05\0\x03\x07\0\0\0", false), None);
+        assert_eq!(extra(b"\x20\xa2\x05\0\x28\xa0\x20\0\0", false), Some(None));
+        assert_eq!(extra(b"\x20\xa2\x05\0\x28\xa0\x20\0X", false), None);
+        let mut d = package(&[("word/document.xml", b"early"), ("b", b"x")]);
+        let (at, headers) = directory(&d, 2).unwrap();
+        let local = long(headers[1], 42) as usize;
+        let i = local + 30 + word(&d, local + 26) as usize;
+        let end = d.len() - 6;
+        d[local + 28..local + 30].copy_from_slice(&5u16.to_le_bytes());
+        d[end..end + 4].copy_from_slice(&((at + 5) as u32).to_le_bytes());
+        d.splice(i..i, *b"UT\x01\x00\x01");
+        assert!(read(&d).is_none());
     }
 }

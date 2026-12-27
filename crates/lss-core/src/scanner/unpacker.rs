@@ -175,17 +175,35 @@ fn unpack_zip(
     findings: &mut Vec<ThreatFinding>,
     seen: &mut HashSet<String>,
 ) {
-    let Some(entry_count) = crate::archive::scan_count(data, budget.limits.max_entries) else {
-        findings.push(ThreatFinding {
-            rule: "Archive.Zip.DirectoryRefused".into(),
-            category: ThreatCategory::SuspiciousBinary,
-            severity: ThreatSeverity::Critical,
-            detail: "ZIP scan refused an invalid or over-limit directory".into(),
-            offset: None,
-            container_path: Some(parent_path.into()),
-        });
-        return;
+    use crate::archive::{Refusal, directory};
+    let remaining = budget
+        .limits
+        .max_entries
+        .saturating_sub(budget.entries_seen);
+    let entry_count = match directory(data, remaining) {
+        Ok((_, headers)) => headers.len(),
+        Err(Refusal::Count(count)) => {
+            return flag_zip_bomb(
+                parent_path,
+                format!("ZIP directory needs {count} entries with {remaining} left"),
+                findings,
+                seen,
+            );
+        }
+        Err(Refusal::Invalid) => {
+            findings.push(ThreatFinding {
+                rule: "Archive.Zip.DirectoryRefused".into(),
+                category: ThreatCategory::SuspiciousBinary,
+                severity: ThreatSeverity::Critical,
+                detail: "ZIP scan refused an invalid or over-limit directory".into(),
+                offset: None,
+                container_path: Some(parent_path.into()),
+            });
+            return;
+        }
     };
+    // Reserve siblings, folders and even unreadable entries before any recursion.
+    budget.entries_seen += entry_count;
     let incomplete = |findings: &mut Vec<ThreatFinding>| {
         findings.push(ThreatFinding {
             rule: "Archive.Zip.Incomplete".into(),
@@ -282,9 +300,8 @@ fn unpack_zip(
             });
         }
 
-        if !budget.record_entry(bytes.len()) {
-            return incomplete(findings);
-        }
+        // The entry is reserved and bytes were capped at remaining_bytes().
+        budget.total_unpacked += bytes.len();
         unpack_inner(&bytes, &child_path, depth + 1, budget, out, findings, seen);
         out.push(ExtractedPayload {
             virtual_path: child_path,
