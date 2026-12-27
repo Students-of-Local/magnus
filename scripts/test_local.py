@@ -962,6 +962,15 @@ def check_mesh(d, root, binary, private):
     assert mesh(raw, "--box", 2, 2, 0, 2, 2, 0)["hits"] == [hit]
     assert not mesh(raw, "--box", 3, 3, -1, 4, 4, 1)["matched"]
     assert not mesh(raw, "--box", -1e9, -1e9, "1e-1", 1e9, 1e9, 1e9)["matched"]
+    import itertools
+    for vertices, box in [
+        (((-4, 3, -4), (-2, 4, -4), (2, -6, 0)), (-2, -3, -2, -1, -1, 0)),
+        (((-11, -54, 9), (4, 21, -6), (6, 31, -8)), (0, 1, -2, 0, 1, -2)),
+    ]:
+        data = bytearray(bytes(80)+struct.pack("<I", 6))
+        for points in itertools.permutations(vertices):
+            data.extend(struct.pack("<12fH", 0, 0, 1, *sum(points, ()), 0))
+        assert mesh(data, "--box", *box)["matched"] == 6
     for bad in (raw[:-1], raw+b"X", b"solid\n", header+record(0)+record(float("nan")),
                 header+record(0)+record(2e9), header+record(0)+record(float("inf"))):
         mesh(bad, "--face", 1, fail=True)
@@ -989,7 +998,8 @@ def check_mesh(d, root, binary, private):
     mesh(broken+b"\nsolid A\n"+face, "--recover-labels", fail=True)
     assert mesh(text.replace(b"vertex 4", b"vertex 1e9"))["faces"] == 2
     assert mesh(b" "*4094+b"\r\n"+text)["faces"] == 2
-    for bad in (text[:-3], text.replace(b"vertex 4", b"vertex 1000000001"),
+    for bad in (text[:-3], text.replace(b"vertex 4", b"vertex 1000000000.00000001"),
+                text.replace(b"vertex 4", b"vertex 1e-400"),
                 text.replace(b"4 0 0", b"4 0 0 garbage"), b" "*4095+b"\r\n"+text,
                 b"solid \xff\n"+face+b"endsolid", b"solid "+b"x"*513+b"\n"+face+b"endsolid"):
         mesh(bad, fail=True)

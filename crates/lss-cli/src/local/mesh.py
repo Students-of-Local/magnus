@@ -2,7 +2,7 @@
 import hashlib
 import io
 import json
-import math
+from decimal import Decimal
 import re
 import struct
 import sys
@@ -21,7 +21,8 @@ def require(ok):
 def number(token):
     require(NUMBER.fullmatch(token))
     value = float(token)
-    require(math.isfinite(value) and abs(value) <= 1e9)
+    exact = Decimal(token.decode())
+    require(exact.copy_abs() <= 1_000_000_000 and (value or not exact))
     return value
 
 
@@ -48,26 +49,34 @@ def options(args):
 
 
 def intersects(vertices, box):
-    # Clip the whole polygon to each closed half-space. An edge can cross
-    # the box even if every original vertex is outside.
-    for i, bound in enumerate(box):
-        axis = i % 3
-        clipped = []
-        a = vertices[-1]
-        inside = a[axis] >= bound if i < 3 else a[axis] <= bound
-        for b in vertices:
-            keep = b[axis] >= bound if i < 3 else b[axis] <= bound
-            if inside != keep:
-                t = (bound - a[axis]) / (b[axis] - a[axis])
-                clipped.append(tuple(bound if k == axis else x + t * (y - x)
-                                     for k, (x, y) in enumerate(zip(a, b))))
-            if keep:
-                clipped.append(b)
-            a, inside = b, keep
-        if not clipped:
+    # The box axes need no arithmetic. They eliminate most distant facets.
+    for i, (a, b, c) in enumerate(zip(*vertices)):
+        if max(a, b, c) < box[i] or min(a, b, c) > box[i+3]:
             return False
-        vertices = clipped
-    return True
+    if all(box[i] <= v <= box[i+3] for i, v in enumerate(vertices[0])):
+        return True
+
+    # Represent all decoded floats at a common power of two. Exact projection
+    # keeps contact inclusive, even for degenerate faces or reversed winding.
+    ratios = [v.as_integer_ratio() for point in (*vertices, box) for v in point]
+    scale = max(d for _, d in ratios)
+    values = [n * (scale // d) for n, d in ratios]
+    low, high = values[9:12], values[12:]
+    points = [tuple(2*v-a-b for v, a, b in zip(values[i:i+3], low, high)) for i in (0, 3, 6)]
+    width = tuple(b-a for a, b in zip(low, high))
+
+    def separated(x, y, z):
+        radius = abs(x)*width[0] + abs(y)*width[1] + abs(z)*width[2]
+        p, q, r = (x*a + y*b + z*c for a, b, c in points)
+        return min(p, q, r) > radius or max(p, q, r) < -radius
+
+    # Remaining axes are the nine edge/box cross products and the normal.
+    edges = [tuple(x-y for x, y in zip(p, points[i-1])) for i, p in enumerate(points)]
+    for x, y, z in edges:
+        if separated(0, z, -y) or separated(-z, 0, x) or separated(y, -x, 0):
+            return False
+    (x, y, z), (a, b, c) = edges[:2]
+    return not separated(y*c-z*b, z*a-x*c, x*b-y*a)
 
 
 def binary_records(data, end):

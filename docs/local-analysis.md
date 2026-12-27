@@ -122,7 +122,7 @@ ms local mesh stl --face 7 < part.stl
 ms local mesh stl --at 384 < part.stl
 ~~~
 
-With no filter you get the first eight facets. Choose one filter. `--face` counts from 1 across all solids. `--at` finds the record containing a decimal byte offset from 0. `--box` takes minimum x, y, z then maximum x, y, z in stored coordinates. Clipping includes contact and crossings with all three vertices outside. Floating point rounding can affect near-contact results. STL supplies no standard unit. Check the evidence before using it for measurements or manufacturing.
+With no filter you get the first eight facets. Choose one filter. `--face` counts from 1 across all solids. `--at` finds the record containing a decimal byte offset from 0. `--box` takes minimum x, y, z then maximum x, y, z in stored coordinates. The intersection test includes edge contact and crossings even with all three vertices outside. Projections use exact integers after decoding binary floats or converting decimal text to double precision. STL supplies no standard unit. Check the evidence before using it for measurements or manufacturing.
 
 Each hit has the original normal, vertices, solid number, byte offset and length. Text ranges run from the beginning of the facet line through the endfacet line including indentation and line endings. A binary hit is exactly 50 bytes with the final two bytes reported as an unsigned attribute. Binary size takes priority over header text. A single trailing LF or CRLF is counted separately. Use the SHA-256 to confirm every page came from the same file. Continue with `--after` and the returned `next` while `more` is true. The total `matched` includes earlier pages.
 
