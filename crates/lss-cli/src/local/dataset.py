@@ -135,7 +135,7 @@ class Input:
         self.size = 0
         return header, rows
 
-    def records(self, args):
+    def records(self, args, *, objects=False):
         if args.format in ("csv", "tsv"):
             header, rows = self.reader(args.format)
             for row in rows:
@@ -150,6 +150,8 @@ class Input:
         for text in documents:
             self.size = 0
             doc = decoder.decode(text)
+            if objects:
+                require(isinstance(doc, dict), "Supply one object per line.")
             if isinstance(doc, dict):
                 self.partial |= incomplete(doc)
             elif isinstance(doc, list):
@@ -379,8 +381,148 @@ def table():
     sys.stdout.buffer.write(output)
 
 
+COVERAGE_HELP = """Pipe a JSON line followed by JSONL objects, CSV or TSV.
+{"identity":"/id","split":"/split","group":"/series","required":["/label"]}
+Use format "csv" or "tsv" for a table with a header. Add expect for distinct
+identities, splits for expected partition names, source_partial for a receipt.
+Exit 0 passed configured checks, 1 found gaps, 2 rejected the input."""
+
+
+def present(value):
+    if isinstance(value, str):
+        return bool(value.strip())
+    return value is not None and value != [] and value != {}
+
+
+def field(row, path):
+    try:
+        return select(row, path)
+    except Invalid:
+        return None
+
+
+class Occurrences:
+    """One entry per distinct key. Remember the first valid split, not every pair."""
+    def __init__(self):
+        self.seen = {}
+        self.missing = self.repeats = self.overlap = 0
+        self.conflicts = []
+        self.duplicates = []
+
+    def add(self, value, part, row):
+        if type(value) not in (str, int) or not present(value):
+            self.missing += 1
+            return
+        key = hashlib.sha256(encode(value)).digest()
+        first = self.seen.get(key)
+        if first is None:
+            self.seen[key] = [row, part, row]
+            return
+        self.repeats += 1
+        if len(self.duplicates) < 5:
+            self.duplicates.append([first[0], row])
+        if part is None or first[1] == -1:
+            return
+        if first[1] is None:
+            first[1:] = [part, row]
+        elif part != first[1]:
+            self.overlap += 1
+            first[1] = -1
+            if len(self.conflicts) < 5:
+                self.conflicts.append([first[2], row])
+
+    def summary(self):
+        return dict(distinct=len(self.seen), missing=self.missing, cross_split=self.overlap,
+                    cross_split_examples=self.conflicts)
+
+
+def coverage():
+    if sys.argv[1:] == ["--help"]:
+        print(COVERAGE_HELP)
+        return
+    bad = "Check ms local coverage --help and supply a valid request."
+    require(len(sys.argv) == 1 and not sys.stdin.isatty() and sys.version_info >= (3, 11), bad)
+    if os.name == "posix":
+        require(os.get_blocking(sys.stdin.fileno()), "Supply a blocking input stream.")
+    line = sys.stdin.buffer.readline(8193)
+    require(len(line) <= 8192 and line.endswith(b"\n"), bad)
+    req = json.loads(line.decode(), object_pairs_hook=unique, parse_constant=number)
+    keys = {"identity", "split", "group", "required", "splits", "expect", "format", "source_partial"}
+    require(isinstance(req, dict) and "identity" in req and req.keys() <= keys, bad)
+    encode(req)  # Reject unmatched Unicode surrogates.
+    fmt = req.get("format", "jsonl")
+    require(fmt in ("csv", "tsv", "jsonl"), bad)
+    partial = req.get("source_partial", False)
+    expect = req.get("expect")
+    require(type(partial) is bool and ("expect" not in req or
+            (type(expect) is int and 1 <= expect <= 250000)), bad)
+    for key, limit in [("splits", 64), ("required", 12)]:
+        if key in req:
+            items = req[key]
+            require(isinstance(items, list) and 1 <= len(items) <= limit and
+                    all(isinstance(x, str) and x.strip() for x in items) and len(set(items)) == len(items), bad)
+    require("split" in req or not {"group", "splits"} & req.keys(), bad)
+    paths = {}
+    for key in ("identity", "split", "group"):
+        if key in req:
+            require(isinstance(req[key], str), bad)
+            paths[key] = pointer(req[key])
+    required = [pointer(x) for x in req.get("required", [])]
+    missing = [0] * len(required)
+    expected = req.get("splits", [])
+    partitions = {key: i for i, key in enumerate(expected)}
+    counts = [0] * len(expected)
+    identities, groups = Occurrences(), Occurrences()
+    source = Input()
+    rows = unknown = unassigned = 0
+    for rows, row in enumerate(source.records(argparse.Namespace(format=fmt, rows=None), objects=True), 1):
+        require(rows <= 250000, "Split input at 250000 records.")
+        if fmt == "jsonl":
+            encode(row)
+            partial |= row.get("partial") is True
+        part = None
+        if "split" in paths:
+            value = field(row, paths["split"])
+            if not isinstance(value, str) or not value.strip():
+                unassigned += 1
+            else:
+                require(len(value.encode()) <= 512, "Partition name too long.")
+                part = partitions.setdefault(value, len(partitions))
+                require(len(partitions) <= 1024, "Too many partitions.")
+                if part < len(expected):
+                    counts[part] += 1
+                elif expected:
+                    unknown += 1
+        identities.add(field(row, paths["identity"]), part, rows)
+        if "group" in paths:
+            groups.add(field(row, paths["group"]), part, rows)
+        for i, path in enumerate(required):
+            if not present(field(row, path)):
+                missing[i] += 1
+    require(rows, "Supply at least one record.")
+    mismatch = expect is not None and expect != len(identities.seen)
+    clean = not (source.partial or partial or identities.missing or identities.repeats or mismatch
+                 or groups.missing or groups.overlap or unassigned or unknown or 0 in counts or any(missing))
+    result = dict(clean=clean, rows=rows, source_partial=source.partial or partial,
+                  identity=identities.summary(), count_mismatch=mismatch,
+                  duplicate_rows=identities.repeats, duplicate_examples=identities.duplicates,
+                  required_missing=missing)
+    if "split" in paths:
+        result.update(split_missing=unassigned, unexpected_split_rows=unknown,
+                      expected_split_counts=counts, observed_splits=sum(bool(x) for x in counts)
+                      + len(partitions) - len(expected))
+    if "group" in paths:
+        result["group"] = groups.summary()
+    output = encode(result) + b"\n"
+    require(len(output) <= MAX_REPLY, "Coverage report exceeds the output limit.")
+    sys.stdout.buffer.write(output)
+    sys.exit(0 if clean else 1)
+
+
 try:
-    if sys.argv[0] == "lss local table":
+    if sys.argv[0] == "lss local coverage":
+        coverage()
+    elif sys.argv[0] == "lss local table":
         table()
     else:
         print(json.dumps(collect(arguments())))

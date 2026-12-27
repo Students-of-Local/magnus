@@ -72,10 +72,11 @@ Check the exit status and the printed receipt before using the file. A failed pr
 | Goal | Guides |
 | --- | --- |
 | Find the original | [Institutions](#find-a-publisher-or-institution) · [Papers](#find-a-particular-arxiv-paper-or-pdf) · [Scans](#find-the-page-that-mentions-a-name) · [Archives](#find-an-internet-archive-record-or-an-earlier-page) · [Citations](#check-what-research-actually-read) |
+| Find components | [CAD files](#find-a-cad-part-by-number) · [Standards](#check-standards-and-review-agent-resources) |
 | Investigate software | [API definitions](#find-the-definition-of-an-api-symbol) · [Pull requests and tests](#find-pull-requests-and-tests-in-a-public-github-repository) · [Models and datasets](#trace-a-hugging-face-repository-to-a-paper-and-back) |
 | Find practical help | [Public services](#find-public-services-in-english-or-spanish) · [Funding and jobs](#find-funding-jobs-and-free-courses) · [Public records](#look-up-a-public-record) · [Prices](#look-up-us-monthly-prices-and-indicators) |
 | Search your own material | [CSV and TSV](docs/datasets.md#search-an-export-without-an-index) · [Files](#find-files-on-this-machine) · [Notes and family trees](#build-a-private-file-from-notes-tables-and-family-trees) · [Sessions and traces](docs/local.md#search-sessions-and-compare-experiment-runs) |
-| Reuse a result | [Build a dataset](docs/datasets.md) · [Footage and rights](#find-footage-and-check-reuse-claims) · [Book figures](#find-a-picture-or-a-detail-in-a-book) · [Scans and clips](docs/local.md#give-an-agent-a-file-to-hand-back) |
+| Reuse a result | [Build a dataset](docs/datasets.md) · [Check gaps and split overlap](docs/datasets.md#check-dataset-gaps-offline) · [Footage and rights](#find-footage-and-check-reuse-claims) · [Book figures](#find-a-picture-or-a-detail-in-a-book) · [Scans and clips](docs/local.md#give-an-agent-a-file-to-hand-back) |
 | Control disclosure | [Private search](#private-search-for-people-and-agents) · [Offline evidence](#search-saved-evidence-offline) · [Check a link](#check-a-suspicious-link-offline) |
 
 ## Choose a starting point
@@ -239,6 +240,17 @@ lss search --sources builtin:workflows "rust"
 - MMPDS, MMPDS-01 and MIL-HDBK-5 lead to [publisher announcements](https://www.mmpds.org/news/), newest first. The original 2003 handbook is historical. Check the edition and amendments required for your project.
 - Start with NASA and add words or a document number. Results come from [NASA's technical standards table](https://standards.nasa.gov/all-standards), sorted by document date. Look for changes and revalidation separately. Check the linked record before relying on a revision.
 - Use an RFC number to check [RFC Editor](https://www.rfc-editor.org/) status. Follow each replacement by number until you reach the relevant specifications. Updates can amend a document without replacing it.
+
+### Find a CAD part by number
+
+```sh
+ms search --sources builtin:cad --timeout-ms 10000 --json "608ZZ bearing ext:step"
+ms search --sources builtin:cad --timeout-ms 10000 --json "NEMA17"
+```
+
+Compact agents can use `{"kind":"cad","query":"608ZZ bearing ext:step"}`. The search backend requests the default revision and public file list from the [FreeCAD parts library](https://github.com/FreeCAD/FreeCAD-library). Your words stay on that backend. It checks filenames first, then folders. `M3` can match `M3x12` but skips `M30`. Pin the format with `ext:step`, `ext:stp`, `ext:fcstd` or `ext:stl`. Otherwise each path stem returns one file in that order of preference.
+
+Cite the revision link, path, blob ID and size. The search skips empty files and STL listings of 84 bytes or less. It cannot tell whether a larger file is usable, safe, accurately dimensioned or suitable for simulation. Check the original author and [attribution terms](https://github.com/FreeCAD/FreeCAD-library#license) before reuse.
 
 ### Find pull requests and tests in a public GitHub repository
 
