@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Config, NetworkConfig, QdrantConfig};
 use crate::error::{LssError, Result};
-use crate::http::{complete, service_client, service_json};
+use crate::http::{service_body, service_client, service_json};
 use crate::ingest::{IngestOptions, ingest_target};
 use crate::proxy::ProxyPool;
 use crate::security::{UNTRUSTED_DATA_NOTICE, sanitize_external_text};
@@ -68,7 +68,7 @@ pub async fn check_qdrant_health(cfg: &QdrantConfig) -> bool {
             req = req.header("api-key", key);
         }
         if let Ok(resp) = req.send().await
-            && complete(&resp)
+            && service_body(resp, net.max_body_bytes).await.is_some()
         {
             return true;
         }
@@ -161,7 +161,7 @@ pub async fn index_target_into_qdrant(
     struct Update {
         status: String,
     }
-    let update: Update = qdrant_result(resp, cfg.network.max_body_bytes).await?;
+    let Object(update): Object<Update> = qdrant_result(resp, cfg.network.max_body_bytes).await?;
     if update.status != "completed" {
         return Err(unconfirmed());
     }
@@ -341,6 +341,30 @@ fn unconfirmed() -> LssError {
     }
 }
 
+// Derived structs also accept positional JSON arrays. Require named fields
+// without losing duplicate-field checks by collecting into a generic Value.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+        struct Fields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        de.deserialize_map(Fields(std::marker::PhantomData))
+    }
+}
+
 async fn qdrant_result<T: serde::de::DeserializeOwned>(
     resp: reqwest::Response,
     cap: usize,
@@ -353,7 +377,7 @@ async fn qdrant_result<T: serde::de::DeserializeOwned>(
     if resp.status() != reqwest::StatusCode::OK {
         return Err(unconfirmed());
     }
-    let reply: Reply<T> = service_json(resp, "qdrant", cap).await?;
+    let Object(reply): Object<Reply<T>> = service_json(resp, "qdrant", cap).await?;
     if reply.status != "ok" {
         return Err(unconfirmed());
     }
@@ -380,7 +404,9 @@ async fn ensure_collection(
             check = check.header("api-key", key);
         }
         let response = check.send().await.map_err(|_| unconfirmed())?;
-        qdrant_result::<Collection>(response, cap).await
+        qdrant_result::<Object<Collection>>(response, cap)
+            .await
+            .map(|Object(value)| value)
     };
     if exists().await?.exists {
         return Ok(());
@@ -464,9 +490,6 @@ async fn fetch_embeddings_batch(
         req = req.bearer_auth(key);
     }
     let resp = req.send().await.ok()?;
-    if !complete(&resp) {
-        return None;
-    }
     let val: Value = service_json(resp, "embeddings", cap).await.ok()?;
     let arr = val.get("data")?.as_array()?;
     let mut out = Vec::with_capacity(arr.len());

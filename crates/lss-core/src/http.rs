@@ -235,34 +235,38 @@ pub(crate) fn service_client(net: &NetworkConfig) -> Result<Client> {
     pooled(&service, None, net.private_mode, true)
 }
 
-pub(crate) fn complete(response: &reqwest::Response) -> bool {
-    response.status().is_success()
-        && response.status() != reqwest::StatusCode::PARTIAL_CONTENT
-        && !response
+pub(crate) async fn service_body(mut response: reqwest::Response, cap: usize) -> Option<Vec<u8>> {
+    if !response.status().is_success()
+        || response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+        || response
             .headers()
             .contains_key(reqwest::header::CONTENT_RANGE)
-}
-
-pub(crate) async fn service_json<T: serde::de::DeserializeOwned>(
-    mut response: reqwest::Response,
-    provider: &str,
-    cap: usize,
-) -> Result<T> {
-    let fail = || LssError::Upstream {
-        provider: provider.into(),
-        message: "Service response was incomplete, invalid or too large".into(),
-    };
-    if !complete(&response) || response.content_length().is_some_and(|n| n > cap as u64) {
-        return Err(fail());
+        || response.content_length().is_some_and(|n| n > cap as u64)
+    {
+        return None;
     }
     let mut bytes = Vec::new();
-    while let Some(part) = response.chunk().await.map_err(|_| fail())? {
+    while let Some(part) = response.chunk().await.ok()? {
         if part.len() > cap - bytes.len() {
-            return Err(fail());
+            return None;
         }
         bytes.extend_from_slice(&part);
     }
-    serde_json::from_slice(&bytes).map_err(|_| fail())
+    Some(bytes)
+}
+
+pub(crate) async fn service_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    provider: &str,
+    cap: usize,
+) -> Result<T> {
+    service_body(response, cap)
+        .await
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| LssError::Upstream {
+            provider: provider.into(),
+            message: "Service response was incomplete, invalid or too large".into(),
+        })
 }
 
 fn pooled(

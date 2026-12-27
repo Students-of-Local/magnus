@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{LiquidConfig, NetworkConfig};
 use crate::error::{LssError, Result};
-use crate::http::{complete, service_client, service_json};
+use crate::http::{service_body, service_client, service_json};
 use crate::types::SearchHit;
 
 /// Question definition for Liquid AI's `d1-Omni-2B` / `d1-2B` `/v1/systemone` API.
@@ -98,10 +98,15 @@ pub async fn check_health(cfg: &LiquidConfig) -> bool {
         return false;
     };
     let health_url = format!("{}/health", cfg.base_url.trim_end_matches('/'));
-    matches!(
-        client.get(&health_url).timeout(Duration::from_secs(3)).send().await,
-        Ok(r) if complete(&r)
-    )
+    match client
+        .get(&health_url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    {
+        Ok(response) => service_body(response, net.max_body_bytes).await.is_some(),
+        Err(_) => false,
+    }
 }
 
 /// Call Liquid AI's `/v1/systemone` endpoint with text/JSON state, images, audio, or video files.

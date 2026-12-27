@@ -351,6 +351,33 @@ async fn liquid_d1_systemone_multimodal_and_rerank() {
 }
 
 #[tokio::test]
+async fn health_checks_reject_a_truncated_success_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", socket.local_addr().unwrap());
+    let job = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            assert!(stream.read(&mut [0; 4096]).await.unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nx")
+                .await
+                .unwrap();
+        }
+    });
+    let mut cfg = Config::default();
+    cfg.qdrant.url = Some(base.clone());
+    cfg.liquid.base_url = base;
+    let vectors = lss_core::vector::check_qdrant_health(&cfg.qdrant).await;
+    let decisions = liquid::check_health(&cfg.liquid).await;
+    assert_eq!((vectors, decisions), (false, false));
+    tokio::time::timeout(std::time::Duration::from_secs(3), job)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn indexing_stops_at_the_first_unconfirmed_operation() {
     use std::sync::{Arc, Mutex};
     let absent = r#"{"status":"ok","result":{"exists":false}}"#;
@@ -362,6 +389,22 @@ async fn indexing_stops_at_the_first_unconfirmed_operation() {
     std::fs::write(&path, "a document for the collection").unwrap();
     for (responses, ok) in [
         (vec![absent, created, done], true),
+        (vec![r#"{"status":"ok","result":[false]}"#], false),
+        (vec![r#"["ok",{"exists":false}]"#], false),
+        (
+            vec![r#"{"status":"ok","result":{"exists":true,"exists":false}}"#],
+            false,
+        ),
+        (vec![absent, r#"["ok",true]"#], false),
+        (
+            vec![absent, "conflict", r#"{"status":"ok","result":[true]}"#],
+            false,
+        ),
+        (
+            vec![present, r#"{"status":"ok","result":["completed"]}"#],
+            false,
+        ),
+        (vec![present, r#"["ok",{"status":"completed"}]"#], false),
         (vec![absent, "conflict", present, done], true),
         (vec![absent, "conflict", absent], false),
         (vec![absent, "conflict", "{}"], false),
