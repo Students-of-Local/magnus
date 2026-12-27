@@ -49,6 +49,7 @@ For public terms, start with a short compact `search` request. Choose the smalle
 | Approved public Reddit search | `{"kind":"reddit","query":"r/rust async traits"}` |
 | Original paper | `{"kind":"papers","query":"compute optimal language models"}` |
 | New biomedical work | `{"kind":"recent","query":"retinal imaging"}` |
+| CAD part | `{"kind":"cad","query":"608ZZ bearing ext:step"}`. Cite the pinned listing and check the author, license and actual dimensions. |
 | Repository history | `{"kind":"prs","query":"rust-lang/rust borrow checker"}` |
 | PR comment or review | `{"kind":"prs","query":"rust-lang/rust#167914 slice/mod.rs 1003"}`. GitHub sees the public PR coordinates. Terms match locally. Follow comment links and check failures. |
 | Dataset | `{"kind":"hf_datasets","query":"common voice"}` |

@@ -1,4 +1,5 @@
 //! Publisher catalogs. Fetch metadata from fixed origins and match names locally.
+mod cad;
 mod repository;
 mod thread;
 use super::{FetchedBody, LssError, NaiveDate, Result, SearchHit, Value, hit, json};
@@ -8,10 +9,12 @@ const STANDARDS: &str = "builtin:standards";
 const MMPDS: &str = "https://www.mmpds.org/news/";
 const NASA: &str = "https://standards.nasa.gov/all-standards";
 const MIRROR: &str = "https://everyspec.com/FAA/FAA-General/DOT-FAA-AR-MMPDS-01-JAN2003_24102/";
-const REPOS: [(&str, &str); 3] = [
+pub(in crate::search) const CAD: &str = "builtin:cad";
+const REPOS: [(&str, &str); 4] = [
     ("builtin:skills", "openai/skills"),
     ("builtin:tools", "modelcontextprotocol/servers"),
     ("builtin:workflows", "actions/starter-workflows"),
+    (CAD, "FreeCAD/FreeCAD-library"),
 ];
 
 pub(in crate::search) fn selected(source: &str) -> bool {
@@ -46,6 +49,11 @@ fn reference(q: &str) -> Option<String> {
 }
 
 pub(super) fn valid(source: &str, q: &str) -> bool {
+    if source == CAD {
+        return q.len() <= 160
+            && (1..=16).contains(&words(q).len())
+            && !q.chars().any(char::is_control);
+    }
     thread::query(source, q).is_some()
         || repository::query(source, q).is_some()
         || (source == STANDARDS && reference(q).is_some())
@@ -319,19 +327,42 @@ fn files(source: &str, repo: &str, commit: &str, tree: &Value, q: &str) -> Optio
     eligible.then(|| found.into_iter().map(|(_, h)| h).collect())
 }
 
-pub(in crate::search) async fn search<F: Future<Output = Result<FetchedBody>>>(
+pub(in crate::search) fn body_limit(source: &str, url: &str, configured: usize) -> usize {
+    if source == CAD && url.contains("/git/trees/") {
+        configured.min(4 * 1024 * 1024)
+    } else {
+        configured.min(2_000_000)
+    }
+}
+
+#[cfg(test)]
+async fn search<F: Future<Output = Result<FetchedBody>>>(
     source: &str,
     q: &str,
     limit: usize,
+    fetch: impl Fn(String) -> F,
+) -> Result<Vec<SearchHit>> {
+    search_filtered(source, q, limit, None, fetch).await
+}
+
+pub(in crate::search) async fn search_filtered<F: Future<Output = Result<FetchedBody>>>(
+    source: &str,
+    q: &str,
+    limit: usize,
+    filetype: Option<&str>,
     fetch: impl Fn(String) -> F,
 ) -> Result<Vec<SearchHit>> {
     let invalid = || LssError::Upstream {
         provider: source.into(),
         message: "Catalog unavailable or inconsistent.".into(),
     };
+    if source == CAD && !valid(source, q) {
+        return Err(invalid());
+    }
     let get = async |url: &str| {
         let b = fetch(url.into()).await.map_err(|_| invalid())?;
-        if b.status != 200 || b.final_url != url || b.bytes.len() > 2_000_000 {
+        let max = body_limit(source, url, usize::MAX);
+        if b.status != 200 || b.final_url != url || b.bytes.len() > max {
             return Err(invalid());
         }
         String::from_utf8(b.bytes).map_err(|_| invalid())
@@ -362,13 +393,10 @@ pub(in crate::search) async fn search<F: Future<Output = Result<FetchedBody>>>(
         .or_else(|| REPOS.iter().find(|(s, _)| source == *s).map(|(_, r)| *r))
     {
         let api = format!("https://api.github.com/repos/{repo}");
-        let branch = if repo_query.is_some() {
-            ""
-        } else {
-            "sha=main&"
-        };
+        let default_branch = repo_query.is_some() || source == CAD;
+        let branch = if default_branch { "" } else { "sha=main&" };
         let head = data(&format!("{api}/commits?{branch}per_page=1")).await?;
-        if repo_query.is_some() && !head.as_array().is_some_and(|a| a.len() == 1) {
+        if default_branch && !head.as_array().is_some_and(|a| a.len() == 1) {
             return Err(invalid());
         }
         let commit = sha(&head[0]["sha"]).ok_or_else(invalid)?;
@@ -379,6 +407,8 @@ pub(in crate::search) async fn search<F: Future<Output = Result<FetchedBody>>>(
         }
         if let Some((_, terms)) = repo_query {
             repository::tests(repo, commit, &tree, terms)
+        } else if source == CAD {
+            cad::parts(repo, commit, &tree, q, filetype, limit)
         } else {
             files(source, repo, commit, &tree, q)
         }

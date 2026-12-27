@@ -368,7 +368,10 @@ fn inferred_lookups(
 }
 
 fn reference_limits(source: &str, network: &mut crate::config::NetworkConfig) {
-    let cap = if source == discovery::phase::SOURCE || discovery::terms::selected(source) {
+    let cap = if source == discovery::catalogs::CAD {
+        // The catalog also applies its tighter cap before each request.
+        network.max_body_bytes
+    } else if source == discovery::phase::SOURCE || discovery::terms::selected(source) {
         1_000_000
     } else if discovery::catalogs::selected(source)
         || discovery::opportunities::selected(source)
@@ -720,9 +723,11 @@ pub async fn meta_search(
                             crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
                         }).await
                     }
-                    _ if catalog => discovery::catalogs::search(&src_name,&q,per_source,|url|{
-                        let (client,net)=(&c,&cfg_clone.network);
-                        async move {crate::http::fetch_bounded_with_transport(client,&url,net,None,via_tor_flag,priv_flag).await}
+                    _ if catalog => discovery::catalogs::search_filtered(&src_name,&q,per_source,filters.filetype.as_deref(),|url|{
+                        let client = &c;
+                        let mut net = cfg_clone.network.clone();
+                        net.max_body_bytes = discovery::catalogs::body_limit(&src_name, &url, net.max_body_bytes);
+                        async move {crate::http::fetch_bounded_with_transport(client,&url,&net,None,via_tor_flag,priv_flag).await}
                     }).await,
                     _ if discovery => discovery::search_with_index(index_budget,&src_name,&q,per_source,async |url|{
                         crate::http::fetch_bounded_with_transport(&c,&url,webbook.unwrap_or(&cfg_clone.network),None,via_tor_flag,priv_flag).await
