@@ -86,10 +86,7 @@ pub async fn index_target_into_qdrant(
     ingest_opts: &IngestOptions,
 ) -> Result<IndexResult> {
     let started = Instant::now();
-    let base = require_qdrant_url(&cfg.qdrant)?;
-    let collection = collection_override
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&cfg.qdrant.collection);
+    let (base, collection) = collection_route(&cfg.qdrant, collection_override)?;
 
     let mut full_ingest = ingest_opts.clone();
     full_ingest.top_chunks = 256;
@@ -118,6 +115,7 @@ pub async fn index_target_into_qdrant(
         collection,
         cfg.qdrant.api_key.as_deref(),
         dense_dim,
+        cfg.network.max_body_bytes,
     )
     .await?;
 
@@ -159,12 +157,13 @@ pub async fn index_target_into_qdrant(
         provider: "qdrant".to_string(),
         message: "failed to upsert points into Qdrant".into(),
     })?;
-    if !complete(&resp) {
-        let status = resp.status();
-        return Err(LssError::Upstream {
-            provider: "qdrant".to_string(),
-            message: format!("Qdrant upsert HTTP {status}"),
-        });
+    #[derive(Deserialize)]
+    struct Update {
+        status: String,
+    }
+    let update: Update = qdrant_result(resp, cfg.network.max_body_bytes).await?;
+    if update.status != "completed" {
+        return Err(unconfirmed());
     }
 
     Ok(IndexResult {
@@ -190,10 +189,7 @@ pub async fn recall_from_qdrant(
     cfg: &Config,
 ) -> Result<RecallResult> {
     let started = Instant::now();
-    let base = require_qdrant_url(&cfg.qdrant)?;
-    let collection = collection_override
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&cfg.qdrant.collection);
+    let (base, collection) = collection_route(&cfg.qdrant, collection_override)?;
 
     let client = service_client(&cfg.network)?;
 
@@ -250,14 +246,12 @@ pub async fn recall_from_qdrant(
         provider: "qdrant".to_string(),
         message: "Qdrant query failed".into(),
     })?;
-    let val = service_json(resp, "qdrant", cfg.network.max_body_bytes).await?;
-
-    let points = val
-        .get("result")
-        .and_then(|r| r.get("points").or(Some(r)))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let result: Value = qdrant_result(resp, cfg.network.max_body_bytes).await?;
+    let points = result
+        .get("points")
+        .unwrap_or(&result)
+        .as_array()
+        .ok_or_else(unconfirmed)?;
 
     let mut hits = Vec::new();
     for pt in points {
@@ -307,6 +301,28 @@ pub async fn recall_from_qdrant(
     })
 }
 
+fn collection_route<'a>(
+    cfg: &'a QdrantConfig,
+    name: Option<&'a str>,
+) -> Result<(&'a str, &'a str)> {
+    let base = require_qdrant_url(cfg)?;
+    let name = name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&cfg.collection);
+    // The same collection must receive the probe and write, including wait=true.
+    if base.contains(['?', '#'])
+        || name.trim() != name
+        || matches!(name, "" | "." | "..")
+        || name.contains(['/', '\\', '?', '#', '%'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(LssError::Config(
+            "Expected a Qdrant base URL and one collection name".into(),
+        ));
+    }
+    Ok((base, name))
+}
+
 fn require_qdrant_url(cfg: &QdrantConfig) -> Result<&str> {
     cfg.url
         .as_deref()
@@ -318,28 +334,56 @@ fn require_qdrant_url(cfg: &QdrantConfig) -> Result<&str> {
         ))
 }
 
+fn unconfirmed() -> LssError {
+    LssError::Upstream {
+        provider: "qdrant".into(),
+        message: "Qdrant did not confirm the requested operation".into(),
+    }
+}
+
+async fn qdrant_result<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    cap: usize,
+) -> Result<T> {
+    #[derive(Deserialize)]
+    struct Reply<T> {
+        status: String,
+        result: T,
+    }
+    if resp.status() != reqwest::StatusCode::OK {
+        return Err(unconfirmed());
+    }
+    let reply: Reply<T> = service_json(resp, "qdrant", cap).await?;
+    if reply.status != "ok" {
+        return Err(unconfirmed());
+    }
+    Ok(reply.result)
+}
+
 async fn ensure_collection(
     client: &Client,
     base: &str,
     collection: &str,
     api_key: Option<&str>,
     dense_dim: Option<usize>,
+    cap: usize,
 ) -> Result<()> {
+    #[derive(Deserialize)]
+    struct Collection {
+        exists: bool,
+    }
+
     let url = format!("{base}/collections/{collection}");
-    let mut check = client.get(&url);
-    if let Some(key) = api_key.filter(|s| !s.is_empty()) {
-        check = check.header("api-key", key);
-    }
-    let unavailable = || LssError::Upstream {
-        provider: "qdrant".into(),
-        message: "Collection check failed".into(),
+    let exists = || async {
+        let mut check = client.get(format!("{url}/exists"));
+        if let Some(key) = api_key.filter(|s| !s.is_empty()) {
+            check = check.header("api-key", key);
+        }
+        let response = check.send().await.map_err(|_| unconfirmed())?;
+        qdrant_result::<Collection>(response, cap).await
     };
-    let response = check.send().await.map_err(|_| unavailable())?;
-    if complete(&response) {
+    if exists().await?.exists {
         return Ok(());
-    }
-    if response.status() != reqwest::StatusCode::NOT_FOUND {
-        return Err(unavailable());
     }
 
     let mut body = json!({
@@ -362,17 +406,14 @@ async fn ensure_collection(
     if let Some(key) = api_key.filter(|s| !s.is_empty()) {
         create = create.header("api-key", key);
     }
-    let resp = create.send().await.map_err(|_| LssError::Upstream {
-        provider: "qdrant".to_string(),
-        message: "failed to create Qdrant collection".into(),
-    })?;
-    if !complete(&resp) {
-        return Err(LssError::Upstream {
-            provider: "qdrant".to_string(),
-            message: format!("Qdrant create collection HTTP {}", resp.status()),
-        });
-    }
-    Ok(())
+    let resp = create.send().await.map_err(|_| unconfirmed())?;
+    // Another writer may have created it after our first read. Recheck once.
+    let confirmed = if resp.status() == reqwest::StatusCode::CONFLICT {
+        exists().await?.exists
+    } else {
+        qdrant_result::<bool>(resp, cap).await?
+    };
+    confirmed.then_some(()).ok_or_else(unconfirmed)
 }
 
 async fn embeddings(
@@ -426,7 +467,7 @@ async fn fetch_embeddings_batch(
     if !complete(&resp) {
         return None;
     }
-    let val = service_json(resp, "embeddings", cap).await.ok()?;
+    let val: Value = service_json(resp, "embeddings", cap).await.ok()?;
     let arr = val.get("data")?.as_array()?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {

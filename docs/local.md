@@ -57,7 +57,7 @@ Pipe 1 to 12 records as one UTF-8 JSON object, up to 256 KiB and 16 container le
 
 ## Keep service requests on the selected route
 
-Configured renderers, the decision model, Qdrant and its embedding service connect directly. They ignore environment proxies and refuse redirects. Ordinary web proxy settings are separate. Choose a trusted endpoint before sending pages, files or queries. When you configure embeddings, a failed embedding call stops indexing or recall. Leave the embedding URL unset for sparse search only. Qdrant collection creation requires a missing collection response.
+Configured renderers, the decision model, Qdrant and its embedding service connect directly. They ignore environment proxies and refuse redirects. Ordinary web proxy settings are separate. Choose a trusted endpoint before sending pages, files or queries. When you configure embeddings, a failed embedding call stops indexing or recall. Leave the embedding URL unset for sparse search only. Use a base URL without query or fragment and a single collection name without path or escape syntax. Indexing needs the Qdrant `/collections/{name}/exists` endpoint. Only an explicit `exists: false` can begin creation. A 404 or invalid reply stops the request. An upsert must report `completed` before Magnus reports success. If the reply was lost, check the collection before retrying because a write may already have occurred.
 
 ## Read a handwritten page with a local vision model
 
