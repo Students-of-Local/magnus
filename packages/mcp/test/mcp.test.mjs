@@ -2567,3 +2567,37 @@ test("compact Reddit search scopes public leads and reports incomplete coverage"
   response = { hits: [], diagnostics: [{source,ok:false,error:"PRIVATE timeout"}] };
   assert.deepEqual((await run("r/rust timeout", true)).failed, [source]);
 });
+
+test("scrape passes private routing and requires archive opt-in on both transports", async (t) => {
+  const server = http.createServer(async (req, res) => {
+    let data = "";
+    for await (const chunk of req) data += chunk;
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ route: req.url, body: JSON.parse(data) }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const daemon = new LssClient({ serverUrl: "http://127.0.0.1:" + server.address().port, env: { LSS_SERVER_TOKEN: "" } });
+  const cli = new LssClient();
+  cli.execJson = async (args) => args;
+  const url = "https://example.org/atlas";
+  for (const options of [{}, {fallbackArchive: false}, {fallbackArchive: true},
+    {privateMode: true}, {tor: true}, {tor: true, fallbackArchive: true},
+    {privateMode: true, fallbackArchive: true}, {useBrowser: true},
+    {useBrowser: "false", fallbackArchive: "false"}]) {
+    const wantArchive = options.fallbackArchive === true && !options.privateMode && !options.tor;
+    const { route, body } = await daemon.scrape({ url, ...options });
+    assert.equal(route, "/v1/scrape");
+    const args = await cli.scrape({ url, ...options });
+    for (const [field, flag, enabled] of [
+      ["private_mode", "--private", !!options.privateMode],
+      ["use_tor", "--tor", !!options.tor],
+      ["use_browser", "--browser", options.useBrowser === true],
+      ["fallback_archive", "--archive-on-failure", wantArchive],
+    ]) {
+      assert.equal(body[field], enabled, field);
+      assert.equal(args.includes(flag), enabled, flag);
+    }
+    assert.equal(args.includes("--no-archive"), !wantArchive);
+  }
+});

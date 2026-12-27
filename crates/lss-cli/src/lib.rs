@@ -221,6 +221,10 @@ Use lss local events models to see the offline model files and their checksums."
         urls: Vec<String>,
         #[arg(long)]
         browser: bool,
+        /// Allow Wayback recovery if a public fetch fails. Shares the URL with the archive.
+        #[arg(long, conflicts_with = "no_archive")]
+        archive_on_failure: bool,
+        /// Disable Wayback recovery (the default). Retained for existing callers.
         #[arg(long)]
         no_archive: bool,
         #[arg(long)]
@@ -590,6 +594,31 @@ fn require_x_route(required: bool, proxy: Option<&str>) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[test]
+fn archive_recovery_requires_an_explicit_choice() {
+    let parse = |flags: &[&str]| {
+        Cli::try_parse_from(
+            ["lss", "scrape", "https://example.org/"]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+    };
+    for (flags, enabled) in [
+        (&[][..], false),
+        (&["--no-archive"][..], false),
+        (&["--archive-on-failure"][..], true),
+    ] {
+        let Commands::Scrape {
+            archive_on_failure, ..
+        } = parse(flags).unwrap().command
+        else {
+            panic!()
+        };
+        assert_eq!(archive_on_failure, enabled);
+    }
+    assert!(parse(&["--archive-on-failure", "--no-archive"]).is_err());
 }
 
 #[cfg(test)]
@@ -1439,6 +1468,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Scrape {
             urls,
             browser,
+            archive_on_failure,
             no_archive,
             proxy,
             max_chars,
@@ -1447,7 +1477,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let opts = ScrapeOptions {
                 use_browser: browser,
-                fallback_archive: !(no_archive || global_private || global_tor),
+                fallback_archive: archive_on_failure && !no_archive,
                 use_proxy: proxy,
                 private_mode: global_private,
                 use_tor: global_tor,

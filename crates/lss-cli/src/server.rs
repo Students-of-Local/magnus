@@ -434,7 +434,7 @@ struct ScrapeBody {
     url: String,
     #[serde(default)]
     use_browser: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     fallback_archive: bool,
     #[serde(default)]
     use_proxy: bool,
@@ -446,6 +446,18 @@ struct ScrapeBody {
     max_markdown_chars: usize,
     #[serde(default)]
     include_raw_html: bool,
+}
+
+#[test]
+fn daemon_requires_explicit_archive_choice() {
+    for field in [None, Some(false), Some(true)] {
+        let mut request = json!({"url":"https://example.org/"});
+        if let Some(value) = field {
+            request["fallback_archive"] = json!(value);
+        }
+        let body = serde_json::from_value::<ScrapeBody>(request).unwrap();
+        assert_eq!(body.fallback_archive, field == Some(true));
+    }
 }
 
 fn default_md_chars() -> usize {
