@@ -30,6 +30,7 @@ def fold(s):
 
 def entries(raw):
     files, bounds = directory(raw)
+    require(min(bounds) == 0)
     seen, parents = {}, set()
     for f in files:
         name = f.filename
@@ -44,7 +45,7 @@ def entries(raw):
             require(seen.get(parent, True))
             parents.add(parent)
         require(stat.S_IFMT(f.external_attr >> 16) in (0, stat.S_IFDIR if f.is_dir() else stat.S_IFREG))
-        data = payload(raw, f, bounds[f.header_offset])
+        data = payload(raw, f, bounds[f.header_offset], strict=True)
         if f.is_dir():
             require(not f.file_size and not f.CRC)
         else:
@@ -67,16 +68,22 @@ def passage(data, query):
                     folded = fold(text)
                     at = folded.find(query)
                     if at >= 0:
-                        # A single letter such as ß can expand during matching.
+                        # Map both edges back through case folding, including partial expansions.
+                        end = at+len(query)
                         if len(folded) != len(text):
                             pos = 0
                             for i, char in enumerate(text):
-                                pos += len(char.casefold())
-                                if pos > at:
+                                width = len(char.casefold())
+                                if pos <= at < pos+width:
                                     at = i
+                                pos += width
+                                if pos >= end:
+                                    end = i+1
                                     break
-                        start = max(0, at-64)
+                        start = max(0, at-64, min(at, end-256))
                         match = dict(line=n, excerpt=text[start:start+256])
+                        if end-at > 256:
+                            match["match_clipped"] = True
     except UnicodeError:
         return None, "encoding"
     except ValueError:

@@ -40,7 +40,15 @@ def directory(raw):
     return files, bounds
 
 
-def payload(raw, item, stop):
+def standard_extra(data):
+    at = 0
+    while at < len(data):
+        key, length = struct.unpack_from("<HH", data, at)
+        at += length+4
+        require(at <= len(data) and key not in (1, 0x7075))
+
+
+def payload(raw, item, stop, *, strict=False):
     # Check the local header even for a name-only result. Do not open the member.
     at = item.header_offset
     magic, flags, method, crc, packed, size, n, extra = struct.unpack_from("<4s2xHH4xIIIHH", raw, at)
@@ -54,12 +62,19 @@ def payload(raw, item, stop):
     require(name == item.filename)
     first = at+30+n+extra
     last = first+item.compress_size
+    desc = b""
     if flags & 8:
         desc = struct.pack("<III", *expected)
         if raw[last:last+12] != desc:
             desc = b"PK\x07\x08" + desc
         require(last+len(desc) <= stop and raw[last:last+len(desc)] == desc)
     require(last <= stop)
+    if strict:
+        require(item.is_dir() or not item.external_attr & 0x10)
+        require(item.create_system not in (0, 10) or not item.external_attr & 0x408)
+        standard_extra(raw[first-extra:first])
+        standard_extra(item.extra)
+        require(last+len(desc) == stop)
     return memoryview(raw)[first:last]
 
 

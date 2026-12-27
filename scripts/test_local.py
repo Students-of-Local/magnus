@@ -346,96 +346,6 @@ def check_family_pages(d, root, binary, private):
     readings("Café", pack(proof, sample, crop), fail=True)
     readings("a"*257, both, fail=True)
 
-    def archive_bytes(entries, method=zipfile.ZIP_DEFLATED, pipe=False):
-        class Stream(io.BytesIO):
-            def seek(self,*args):
-                raise io.UnsupportedOperation
-        buf = Stream() if pipe else io.BytesIO()
-        with zipfile.ZipFile(buf, "w", method) as z:
-            for name, data in entries:
-                z.writestr(name, data)
-        return buf.getvalue()
-
-    def archive(data, term="Vila", *args, fail=False):
-        before = set(root.rglob("*"))
-        p = subprocess.run([binary, "local", "archive", term, *args], input=data, cwd=root,
-                           env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable),
-                           capture_output=True, timeout=12)
-        assert set(root.rglob("*")) == before
-        assert bool(p.returncode) == fail and not p.stderr and b"PRIVATE" not in p.stdout, p
-        assert len(p.stdout) <= 32768
-        obj = json.loads(p.stdout)
-        if fail:
-            assert list(obj) == ["error"]
-        else:
-            assert obj["sha256"] == hashlib.sha256(data).hexdigest() and obj["safety_notice"]
-            return obj
-
-    records = [("folder/", b""), ("folder/list.csv", "source,place\n1,Vila\n2,東京\n"),
-               ("Tree.ged", ged.replace("Ávila","Lopes").encode("utf-16")), ("Vila.xyz", b"\x00\x93"),
-               ("notes", "Gedcom\nCafe\u0301 1228\nVi\nla"), ("later.txt", "x"*64000+" vila")]
-    for pipe in (True,False):
-        data = archive_bytes(records,pipe=pipe)
-        report = archive(data, "vila", "--limit","1")
-        assert report["matched"] == 4 and report["files"] == 5 and report["searched"] == 4
-        assert report["partial"] and report["next"] == 1 and report["hits"][0]["line"] == 2
-        tail = archive(data,"Vila","--after","1")
-        assert not tail["more"] and [r["member"] for r in tail["hits"]] == [2,3,5]
-        assert tail["hits"][0]["line"] == 6 and tail["hits"][1]["name_match"]
-        assert tail["hits"][-1]["excerpt"].endswith(" vila")
-        assert archive(data, "CAFÉ")["hits"][0]["line"] == 2
-        assert archive(data, "東京")["hits"][0]["line"] == 3
-        names = archive(data, "Vila","--names-only")
-        assert names["matched"] == 1 and not names["partial"] and "sha256" not in names["hits"][0]
-    for gap in ("\u00a0", "\u202f", "\u3000"):
-        record = "0 HEAD\n0 @I1@ INDI\n1 RESI\n2 PLAC Vila\n2 DATE ABT"+gap+"1798\n0 TRLR\n"
-        data = archive_bytes([("gedcom.ged", record)])
-        assert archive(data, "Vila")["hits"][0]["line"] == 4
-        assert archive(data, "abt 1798")["hits"][0]["line"] == 5
-    data = archive_bytes([("史料　Straße.txt", "ß"*512+" Straße")])
-    item, = archive(data, "STRASSE")["hits"]
-    assert item["name_match"] and item["excerpt"].endswith(" Straße")
-    assert archive(data, "史料 Straße", "--names-only")["matched"] == 1
-    broken = archive_bytes([("x", "found\nother"+"\u0300"*65)])
-    for word in ("found", "absent"):
-        assert archive(broken, word)["skipped"] == {"normalization":1}
-    assert archive(archive_bytes([("x", "a"*65537)]))["skipped"] == {"line_limit":1}
-    assert archive(archive_bytes([("x", "Vila\nbad\u202e")]))["skipped"] == {"control":1}
-    for method in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED):
-        buf = bytearray(archive_bytes([("vila1",b"first"),("vila2",b"last text")], method))
-        buf[buf.rindex(b"PK\x03\x04")+35] ^= 1
-        assert archive(buf,"vila","--names-only")["matched"] == 2
-        archive(buf,"vila","--limit","1",fail=True)
-    link = zipfile.ZipInfo("alias")
-    link.external_attr = 0o120777 << 16
-    for name in ("../PRIVATE", "/PRIVATE", "C:/PRIVATE", "A\\B", "x/./z", "x//z",
-                 "a\u202eb", "x"*1025, "x"*40000, "a/"*64+"x", link):
-        archive(archive_bytes([(name,b"Vila")]),"Vila","--names-only",fail=True)
-    for x,y in [("X","x"), ("Café","Cafe\u0301"), ("ab","ab/c"), ("ab/c","ab")]:
-        archive(archive_bytes([(x,b""),(y,b"")]),fail=True)
-    assert archive(archive_bytes([("a/"*63+"x",b"Vila")]))["matched"] == 1
-    data = archive_bytes([(f"{n:02}"+'"'*1022,'"'*64+"Vila") for n in range(28)])
-    first = archive(data,"Vila","--limit","50")
-    assert first["more"] and first["hits"] and first["matched"] == 28
-    assert archive(data,"Vila","--after",str(first["next"]))["hits"][0]["member"] == first["next"]+1
-    archive(data, "x"*129,fail=True)
-    archive(data[:-3],fail=True)
-    archive(data+b"PRIVATE",fail=True)
-    # A forged count must fail before ZipFile allocates per-entry objects.
-    import runpy
-    from unittest.mock import patch
-    tools = runpy.run_path(str(Path(__file__).resolve().parents[1]/"crates/lss-cli/src/local/zip_input.py"))
-    forged = bytearray(archive_bytes([(str(i),b"") for i in range(4097)]))
-    forged[-14:-10] = b"\x01\x00"*2
-    with patch.object(zipfile, "ZipFile", side_effect=AssertionError("opened oversized directory")):
-        try:
-            tools["directory"](forged)
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("inconsistent ZIP count accepted")
-    archive(forged, fail=True)
-
     def genealogy(request, records, fail=False, mode=()):
         data = request if isinstance(request, bytes) else json.dumps(request).encode()
         p = subprocess.run([binary, "local", "genealogy", *mode],
@@ -1018,6 +928,129 @@ def check_board(d, root, binary, private):
           "--source", "\U00010000"*512, "--owner", '"'*200, fail=True)
 
 
+def check_archive(d, root, binary, private):
+    import io, zipfile
+    ged = "0 HEAD\n1 CHAR UTF-16\n0 @I1@ INDI\n1 NAME Zoë /Lopes/\n1 BIRT\n2 PLAC Vila\n0 TRLR\n"
+    def archive_bytes(entries, method=zipfile.ZIP_DEFLATED, pipe=False):
+        class Stream(io.BytesIO):
+            def seek(self,*args):
+                raise io.UnsupportedOperation
+        buf = Stream() if pipe else io.BytesIO()
+        with zipfile.ZipFile(buf, "w", method) as z:
+            for name, data in entries:
+                z.writestr(name, data)
+        return buf.getvalue()
+
+    def archive(data, term="Vila", *args, fail=False):
+        before = set(root.rglob("*"))
+        p = subprocess.run([binary, "local", "archive", term, *args], input=data, cwd=root,
+                           env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable),
+                           capture_output=True, timeout=12)
+        assert set(root.rglob("*")) == before
+        assert bool(p.returncode) == fail and not p.stderr and b"PRIVATE" not in p.stdout, p
+        assert len(p.stdout) <= 32768
+        obj = json.loads(p.stdout)
+        if fail:
+            assert list(obj) == ["error"]
+        else:
+            assert obj["sha256"] == hashlib.sha256(data).hexdigest() and obj["safety_notice"]
+            return obj
+
+    records = [("folder/", b""), ("folder/list.csv", "source,place\n1,Vila\n2,東京\n"),
+               ("Tree.ged", ged.encode("utf-16")), ("Vila.xyz", b"\x00\x93"),
+               ("notes", "Gedcom\nCafe\u0301 1228\nVi\nla"), ("later.txt", "x"*64000+" vila")]
+    for pipe in (True,False):
+        data = archive_bytes(records,pipe=pipe)
+        report = archive(data, "vila", "--limit","1")
+        assert report["matched"] == 4 and report["files"] == 5 and report["searched"] == 4
+        assert report["partial"] and report["next"] == 1 and report["hits"][0]["line"] == 2
+        tail = archive(data,"Vila","--after","1")
+        assert not tail["more"] and [r["member"] for r in tail["hits"]] == [2,3,5]
+        assert tail["hits"][0]["line"] == 6 and tail["hits"][1]["name_match"]
+        assert tail["hits"][-1]["excerpt"].endswith(" vila")
+        assert archive(data, "CAFÉ")["hits"][0]["line"] == 2
+        assert archive(data, "東京")["hits"][0]["line"] == 3
+        names = archive(data, "Vila","--names-only")
+        assert names["matched"] == 1 and not names["partial"] and "sha256" not in names["hits"][0]
+    for gap in ("\u00a0", "\u202f", "\u3000"):
+        record = "0 HEAD\n0 @I1@ INDI\n1 RESI\n2 PLAC Vila\n2 DATE ABT"+gap+"1798\n0 TRLR\n"
+        data = archive_bytes([("gedcom.ged", record)])
+        assert archive(data, "Vila")["hits"][0]["line"] == 4
+        assert archive(data, "abt 1798")["hits"][0]["line"] == 5
+    data = archive_bytes([("史料　Straße.txt", "ß"*512+" Straße")])
+    item, = archive(data, "STRASSE")["hits"]
+    assert item["name_match"] and item["excerpt"].endswith(" Straße")
+    assert archive(data, "史料 Straße", "--names-only")["matched"] == 1
+    broken = archive_bytes([("x", "found\nother"+"\u0300"*65)])
+    for word in ("found", "absent"):
+        assert archive(broken, word)["skipped"] == {"normalization":1}
+    assert archive(archive_bytes([("x", "a"*65537)]))["skipped"] == {"line_limit":1}
+    assert archive(archive_bytes([("x", "Vila\nbad\u202e")]))["skipped"] == {"control":1}
+    for method in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED):
+        buf = bytearray(archive_bytes([("vila1",b"first"),("vila2",b"last text")], method))
+        buf[buf.rindex(b"PK\x03\x04")+35] ^= 1
+        assert archive(buf,"vila","--names-only")["matched"] == 2
+        archive(buf,"vila","--limit","1",fail=True)
+    link = zipfile.ZipInfo("alias")
+    link.external_attr = 0o120777 << 16
+    for name in ("../PRIVATE", "/PRIVATE", "C:/PRIVATE", "A\\B", "x/./z", "x//z",
+                 "a\u202eb", "x"*1025, "x"*40000, "a/"*64+"x", link):
+        archive(archive_bytes([(name,b"Vila")]),"Vila","--names-only",fail=True)
+    for x,y in [("X","x"), ("Café","Cafe\u0301"), ("ab","ab/c"), ("ab/c","ab")]:
+        archive(archive_bytes([(x,b""),(y,b"")]),fail=True)
+    assert archive(archive_bytes([("a/"*63+"x",b"Vila")]))["matched"] == 1
+    data = archive_bytes([(f"{n:02}"+'"'*1022,'"'*64+"Vila") for n in range(28)])
+    first = archive(data,"Vila","--limit","50")
+    assert first["more"] and first["hits"] and first["matched"] == 28
+    assert archive(data,"Vila","--after",str(first["next"]))["hits"][0]["member"] == first["next"]+1
+    archive(data, "x"*129,fail=True)
+    archive(data[:-3],fail=True)
+    archive(data+b"PRIVATE",fail=True)
+    for q, word in [("각"*128, "각"*128), ("ß"*128, "ss"*128), ("ﬃ"*128, "ffi"*128)]:
+        hit, = archive(archive_bytes([("text","1\r2\r\n3\n"+"x"*100+word)]),q)["hits"]
+        assert hit["line"] == 4
+        if q.startswith("ﬃ"):
+            assert hit["match_clipped"] and hit["excerpt"] == word[:256]
+        else:
+            assert q.casefold() in hit["excerpt"].casefold() and "match_clipped" not in hit
+    assert archive(archive_bytes([("text","Vila\u2028end")]))["skipped"] == {"control":1}
+    # Reject unaccounted bytes and contradictory interpretations before any results.
+    import struct
+    dirflag = zipfile.ZipInfo("Vila")
+    dirflag.external_attr = 16
+    odd = [archive_bytes([(dirflag, b"")])]
+    for key in (1, 0x7075, 0x5554):
+        info = zipfile.ZipInfo("Vila")
+        info.extra = struct.pack("<HH", key, 0)
+        z = bytearray(archive_bytes([(info, b"")]))
+        struct.pack_into("<H", z, 34, 0x7075 if key == 0x5554 else 0x5554)
+        odd.append(z)
+    z = archive_bytes([("Vila", b"")])
+    index = z.index(b"PK\x01\x02")
+    for i in (0, index):
+        gap = bytearray(z[:i]+b"X"+z[i:])
+        struct.pack_into("<I", gap, len(gap)-6, index+1)
+        struct.pack_into("<I", gap, index+43, int(i == 0))
+        odd.append(gap)
+    for item in odd:
+        archive(item, fail=True)
+        archive(item, "Vila", "--names-only", fail=True)
+    # A forged count must fail before ZipFile allocates per-entry objects.
+    import runpy
+    from unittest.mock import patch
+    tools = runpy.run_path(str(Path(__file__).resolve().parents[1]/"crates/lss-cli/src/local/zip_input.py"))
+    forged = bytearray(archive_bytes([(str(i),b"") for i in range(4097)]))
+    forged[-14:-10] = b"\x01\x00"*2
+    with patch.object(zipfile, "ZipFile", side_effect=AssertionError("opened oversized directory")):
+        try:
+            tools["directory"](forged)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("inconsistent ZIP count accepted")
+    archive(forged, fail=True)
+
+
 def check_mesh(d, root, binary, private):
     import struct
 
@@ -1124,7 +1157,7 @@ def run(check):
 # finish cleanup before reporting a failure from any of the workers.
 with ThreadPoolExecutor(max_workers=3) as pool:
     checks = (check_family_pages, check_places, check_board,
-              check_records, check_files, check_collection, check_mesh)
+              check_records, check_files, check_collection, check_mesh, check_archive)
     # Keep a single list so a new check also runs in the copied CLI tests.
     if sys.argv[2:]:
         if sys.argv[2:] not in (["1/2"], ["2/2"]):
