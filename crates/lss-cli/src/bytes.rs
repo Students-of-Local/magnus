@@ -210,7 +210,13 @@ pub fn run(args: &Args, input: impl Read) -> Result<Value> {
                 bytes.extend_from_slice(&buf[pos..end]);
             }
         } else {
+            // Sparse images can contain gigabytes of one repeated byte. A
+            // single comparison covers all needles, including the saved tail.
+            let fill = buf[1..used] == buf[..used - 1];
             for search in &mut searches {
+                if fill && !search.matches_fill(buf[0]) {
+                    continue;
+                }
                 search.scan(&buf[..used], base, tail, limit);
             }
             tail = used.min(keep);
@@ -383,5 +389,27 @@ mod tests {
         assert_eq!(run(&args, prefix).unwrap()["size"], BLOCK);
         args.expect = Some(page["sha256"].as_str().unwrap().to_owned());
         assert!(run(&args, prefix).is_err());
+    }
+
+    #[test]
+    fn uniform_blocks_include_the_previous_tail_and_the_first_different_byte() {
+        let args = Args {
+            encoding: Encoding::Batch,
+            value: None,
+            from: None,
+            to: None,
+            limit: Some(1),
+            length: None,
+            expect: None,
+        };
+        let mut file=br#"[{"encoding":"hex","value":"ffff00"},{"encoding":"hex","value":"00"},{"encoding":"hex","value":"0000ff"}]
+"#.to_vec();
+        file.extend(vec![255; BLOCK]);
+        file.extend(vec![0; 2 * BLOCK]);
+        file.push(255);
+        let found = run(&args, file.as_slice()).unwrap();
+        assert_eq!(found["results"][0]["offsets"], json!([BLOCK - 2]));
+        assert_eq!(found["results"][1]["offsets"], json!([BLOCK]));
+        assert_eq!(found["results"][2]["offsets"], json!([3 * BLOCK - 2]));
     }
 }

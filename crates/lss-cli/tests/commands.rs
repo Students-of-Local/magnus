@@ -282,7 +282,7 @@ fn fields_preserve_byte_order_and_exact_integer_strings() {
         &[
             "bytes",
             "fields",
-            "2:i64le,0:u16be,0:u16le:4:8,0:i8,2:u64le:0:64,0:u16be",
+            "2:i64le,0:u16be,0:u16le:4:8,0:i8,2:u64le:0:64,0:u16be,0:u16be:4:8",
         ],
         &data,
         0,
@@ -290,9 +290,20 @@ fn fields_preserve_byte_order_and_exact_integer_strings() {
     let rows = found["fields"].as_array().unwrap();
     assert_eq!(rows[0]["value"], "-9223372036854775808");
     assert_eq!(rows[1], rows[5]);
+    for (width, status) in [(4093, 0), (4094, 1)] {
+        let spec = format!("{}:u8", "0".repeat(width));
+        assert_eq!(
+            same_json(&["bytes", "fields", &spec], &data, status)
+                .get("fields")
+                .is_some(),
+            status == 0
+        );
+    }
     assert_eq!(rows[1]["value"], "33279");
     assert_eq!(rows[2]["hex"], "81ff");
     assert_eq!(rows[2]["value"], "248");
+    assert_eq!(rows[6]["value"], "31");
+    assert_eq!(rows[6]["hex"], "81ff");
     assert_eq!(rows[2]["lsb"], 4);
     assert_eq!(rows[2]["width"], 8);
     assert_eq!(rows[3]["value"], "-127");
@@ -325,6 +336,7 @@ fn fields_return_signed_zero_and_preserve_nan_payloads() {
         0,
     );
     let rows = result["fields"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
     for (row, n) in rows.iter().zip(["-inf", "inf", "NaN", "-0.0", "1.5"]) {
         assert_eq!(row["value"], n);
     }

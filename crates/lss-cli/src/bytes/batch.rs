@@ -72,6 +72,10 @@ impl Search {
         self.finder.needle().len() - 1
     }
 
+    pub(super) fn matches_fill(&self, byte: u8) -> bool {
+        self.finder.needle().iter().all(|&x| x == byte)
+    }
+
     pub(super) fn scan(&mut self, data: &[u8], base: u64, tail: usize, limit: usize) {
         if self.offsets.len() > limit {
             return;
