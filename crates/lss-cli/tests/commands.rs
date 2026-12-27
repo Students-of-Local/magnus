@@ -384,3 +384,106 @@ fn fields_fail_without_decoded_prefixes() {
             .is_none()
     );
 }
+
+#[test]
+fn bytes_batch_matches_single_searches_through_a_shared_boundary() {
+    let block = 256 * 1024;
+    let mut data = vec![b'x'; block + 16];
+    data[..3].copy_from_slice(b"\n\0x");
+    data[block - 4..block + 3].copy_from_slice(b"abababa");
+    let header = json!([
+        {"encoding":"utf8","value":"aba"},
+        {"encoding":"utf8","value":"a"},
+        {"encoding":"utf8","value":"abababa"},
+        {"encoding":"utf8","value":"aba","from":block-3,"to":block+1},
+        {"encoding":"utf16le","value":"\n"},
+        {"encoding":"utf8","value":"aba"}
+    ]);
+    let mut batch = format!("{header}\r\n").into_bytes();
+    batch.extend_from_slice(&data);
+    let out = same_json(&["bytes", "batch", "--limit", "2"], &batch, 0);
+    assert_eq!(out["size"], data.len());
+    assert_eq!(out["results"].as_array().unwrap().len(), 6);
+    assert_eq!(out["results"][0]["next_from"], block - 1);
+    assert_eq!(out["results"][3]["offsets"], json!([block - 2]));
+    assert_eq!(out["results"][4]["offsets"], json!([0]));
+    for (part, q) in out["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(header.as_array().unwrap())
+    {
+        let mut single = vec![
+            "bytes",
+            q["encoding"].as_str().unwrap(),
+            q["value"].as_str().unwrap(),
+            "--limit",
+            "2",
+        ];
+        let from = q["from"].to_string();
+        let to = q["to"].to_string();
+        if q.get("from").is_some() {
+            single.extend(["--from", &from, "--to", &to]);
+        }
+        let answer = same_json(&single, &data, 0);
+        assert_eq!(answer["sha256"], out["sha256"]);
+        for field in ["width", "offsets", "more", "next_from"] {
+            assert_eq!(part.get(field), answer.get(field));
+        }
+    }
+}
+
+#[test]
+fn bytes_batch_limits_input_and_never_returns_partial_results() {
+    let q = r#"{"encoding":"hex","value":"61"}"#;
+    let rows = |n| format!("[{}]\naaaaaaaaaaaaaaaaa", vec![q; n].join(","));
+    let out = same_json(&["bytes", "batch", "--limit", "16"], rows(64).as_bytes(), 0);
+    assert_eq!(out["results"].as_array().unwrap().len(), 64);
+    assert!(
+        out["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["next_from"] == 16)
+    );
+    let line = format!("[{q}]");
+    assert_eq!(
+        same_json(&["bytes", "batch"], format!("{line:65535}\n").as_bytes(), 0)["size"],
+        0
+    );
+    for bad in [
+        rows(0),
+        rows(65),
+        format!("{line:65535} \n"),
+        line,
+        format!("[{q},[\"hex\",\"61\",0,1]]\na"),
+        format!("[{q},{{\"encoding\":\"utf8\",\"value\":\"PRIVATE\",\"to\":2}}]\na"),
+    ] {
+        let result = same_json(&["bytes", "batch"], bad.as_bytes(), 1);
+        assert!(result.get("results").is_none() && !result.to_string().contains("PRIVATE"));
+    }
+    for extra in [
+        r#","to":null"#,
+        r#","from":-1"#,
+        r#","from":1,"to":1"#,
+        r#","flags":0"#,
+        r#","value":"62""#,
+    ] {
+        let line = format!("[{}{extra}}}]\naa", &q[..q.len() - 1]);
+        assert_eq!(
+            same_json(&["bytes", "batch"], line.as_bytes(), 1)["ok"],
+            false
+        );
+    }
+    for args in [
+        ["--from", "0"],
+        ["--to", "8"],
+        ["--limit", "17"],
+        ["--length", "1"],
+    ] {
+        assert_eq!(
+            same_json(&["bytes", "batch", args[0], args[1]], rows(1).as_bytes(), 1)["ok"],
+            false
+        );
+    }
+}

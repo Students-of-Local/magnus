@@ -78,3 +78,18 @@ Supply up to 64 comma-separated `OFFSET:TYPE` requests without spaces, up to 409
 - Use `u8` or `i8` for a single byte. For unsigned or signed two's complement integers use `u16`, `i16`, `u32`, `i32`, `u64` or `i64` with a required `le` or `be` suffix. Use `f32le`, `f32be`, `f64le` or `f64be` for IEEE 754.
 - Unsigned fields can add `:LSB:WIDTH`. Bit 0 is the least significant bit of the decoded integer in either byte order. The selection must fit entirely in that field and include at least one bit.
 - Read `value` as a string. This preserves large integers in JavaScript. Floats use decimal strings, including signed zero, or `NaN`, `inf` and `-inf`. Use the original hex to distinguish NaN encodings. Interpretations depend on the chosen layout.
+
+## Search for several values in one pass
+
+Send one JSON array line, then the original binary stream. This example uses a public file marker and a label. An agent handling private values can write the header directly to the child's stdin to keep search text out of process arguments.
+
+```sh
+{
+  printf '%s\n' '[{"encoding":"hex","value":"67 6c 54 46","to":4},{"encoding":"utf8","value":"wheel"}]'
+  cat model.glb
+} | ms bytes batch --limit 2
+```
+
+- Use 1 to 64 rows, each with a search `encoding`, a string `value` and optional integer offsets `from` (inclusive) and `to` (exclusive). Use the lower-case encoding names from `ms bytes --help`. The header, including LF or CRLF, must fit in 65,536 bytes.
+- The size, hash and zero-based offsets cover only the bytes after the header. `results` follows request order, even for duplicates. The same limit applies separately to each row (default 4, maximum 16). Keep the same `to` and use that row's `next_from` as its next `from` when `more` is true.
+- Supply `--expect SHA256` for a known file or a second page. A clean end of input counts as complete unless the hash or an explicit range detects truncation. A bad row or read error fails the whole request.
