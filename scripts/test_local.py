@@ -409,6 +409,20 @@ def check_family_pages(d, root, binary, private):
     archive(data, "x"*129,fail=True)
     archive(data[:-3],fail=True)
     archive(data+b"PRIVATE",fail=True)
+    # A forged count must fail before ZipFile allocates per-entry objects.
+    import runpy
+    from unittest.mock import patch
+    tools = runpy.run_path(str(Path(__file__).resolve().parents[1]/"crates/lss-cli/src/local/zip_input.py"))
+    forged = bytearray(archive_bytes([(str(i),b"") for i in range(4097)]))
+    forged[-14:-10] = b"\x01\x00"*2
+    with patch.object(zipfile, "ZipFile", side_effect=AssertionError("opened oversized directory")):
+        try:
+            tools["directory"](forged)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("inconsistent ZIP count accepted")
+    archive(forged, fail=True)
 
     def genealogy(request, records, fail=False, mode=()):
         data = request if isinstance(request, bytes) else json.dumps(request).encode()

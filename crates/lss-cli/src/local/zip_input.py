@@ -19,6 +19,14 @@ def directory(raw):
     disk, start, here, count, size, offset, comment = struct.unpack_from("<4H2IH", raw, pos+4)
     require(pos+22+comment == len(raw) and disk == start == 0 and 0 < here == count <= 4096)
     require(offset+size == pos and size <= 1024**2 and raw[pos-20:pos-16] != b"PK\x06\x07")
+    # ZipFile reads by byte length even when the declared count is too small.
+    at = offset
+    for _ in range(count):
+        require(at+46 <= pos and raw[at:at+4] == b"PK\x01\x02")
+        n, extra, note, disk = struct.unpack_from("<4H", raw, at+28)
+        require(disk == 0)
+        at += 46+n+extra+note
+    require(at == pos)
     with zipfile.ZipFile(io.BytesIO(raw)) as archive:
         files = archive.infolist()
     require(len(files) == count)
