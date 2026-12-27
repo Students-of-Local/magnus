@@ -82,6 +82,121 @@ def check_files(d, root, binary, private):
                                        env=dict(os.environ, LSS_MEDIA_PYTHON=sys.executable))
     assert "yamnet.onnx" in json.loads(trailing)
     assert call("inspect", "python", private)["result"]["issues"][0]["reason"] == "syntax"
+    import io, zipfile
+    def tree(data, *args, fail=False):
+        p = subprocess.run([binary, "local", "tree", *args], input=data, cwd=root,
+                           env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable),
+                           capture_output=True, timeout=10)
+        assert bool(p.returncode) == fail and not p.stderr and b"PRIVATE" not in p.stdout, p
+        assert len(p.stdout) <= 32768
+        obj = json.loads(p.stdout)
+        if fail:
+            assert list(obj) == ["error"]
+        else:
+            assert obj["sha256"] == hashlib.sha256(data).hexdigest() and obj["safety_notice"]
+            return obj
+
+    def gedzip(data, *extras):
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("gedcom.ged", data)
+            for name in extras:
+                archive.writestr(name, "PRIVATE")
+        return buf.getvalue()
+
+    ged = """0 HEAD
+1 CHAR UTF-8
+0 @I1@ INDI
+1 NAME Zoë /Ávila/
+1 BIRT
+2 PLAC Vila
+3 MAP
+4 LATI N41.2
+4 LONG W8.1
+2 DATE ABT 1798
+1 DEAT
+2 PLAC Village
+3 MAP
+4 LATI S30
+4 LONG E170
+1 FAMS @F1@
+1 NOTE dock
+2 CONC yard
+2 CONT On board
+1 SOUR @S1@
+0 @I2@ INDI
+1 NAME Zoë /Avila/
+1 FAMS @F2@
+0 @F1@ FAM
+1 WIFE @I1@
+1 MARR
+2 PLAC Village
+3 MAP
+4 LONG W01
+2 DATE 1811
+0 @S1@ SOUR
+1 TITL Parish ledger
+0 TRLR
+"""
+    raw = ged.encode()
+    for data in (raw, ged.replace("UTF-8", "UNICODE").encode("utf-16"), gedzip(raw, "media/file.jpg")):
+        first = tree(data, "zoe avila", "--limit", "1")
+        assert first["matched"] == 2 and first["next"] == 4 and first["more"]
+        assert first["hits"][0]["text"] == "Zoë /Ávila/" and first["hits"][0]["record"] == "@I1@"
+        assert tree(data, "zoe", "--after", "4")["hits"][0]["record"] == "@I2@"
+    assert tree(raw, "dockyard on")["hits"][0]["lines"] == [17, 19]
+    assert not tree(raw, "ava")["hits"]
+    refs = tree(raw, "--record", "@I1@")["hits"]
+    assert [h["target"] for h in refs if h.get("resolved")] == ["@F1@", "@S1@"]
+    assert not tree(raw, "--record", "@I2@", "F2")["hits"][0]["resolved"]
+    assert tree(raw, "--record", "@S1@", "ledger")["hits"][0]["path"] == "SOUR.TITL"
+    geo = tree(raw, "--map")
+    assert geo["unmapped"] == 1 and geo["matched"] == 2 and geo["type"] == "FeatureCollection"
+    a, b = geo["features"]
+    assert a["geometry"]["coordinates"] == [-8.1, 41.2] and b["geometry"]["coordinates"] == [170, -30]
+    assert a["properties"]["date"] == "ABT 1798" and "date" not in b["properties"]
+    assert a["properties"]["kind"] == "BIRT" and a["properties"]["line"] == 6
+    assert tree(raw, "Village", "--map")["features"] == [b]
+    conflict = raw.replace(b"4 LATI N41.2", b"4 LATI N41.2\n4 LATI N42")
+    assert tree(conflict, "--map")["unmapped"] == 2
+    variant = tree(raw.replace(b"Vila", b"Village"), "Village", "--map")
+    assert len(variant["features"]) == 2 and variant["unmapped"] == 1
+    assert tree(raw.replace(b"N41.2", b"N90.00000000000000001"), "--map")["unmapped"] == 2
+    assert tree(raw.replace(b" /", b"\xc2\xa0/"), "zoe avila")["matched"] == 2
+    tree(raw, "/ \u0301", fail=True)
+    coverage = raw.replace(b"0 TRLR", (b"1 DATA\n2 EVEN BIRT, DEAT\n3 DATE FROM 1701 TO 1800\n"
+        b"3 PLAC Rivertown\n4 MAP\n5 LONG W8.2\n5 LATI N23\n2 EVEN MARR\n3 DATE 1899\n0 TRLR"))
+    source, = tree(coverage, "--source-map")["features"]
+    assert source["properties"] == dict(record="@S1@", name="Rivertown", line=36,
+        kind="source", latitude_text="N23", longitude_text="W8.2", record_line=31, date="FROM 1701 TO 1800", event_types="BIRT, DEAT")
+    assert tree(coverage, "--map")["features"] == [a, b]
+    tree(coverage, "--source-map", "--map", fail=True)
+    for bad in (raw[:-7], raw+b"0 TRLR\n", raw.replace(b"@I2@", b"@I1@"),
+                raw.replace(b"1 TITL", b"4 TITL"), raw.replace(b"UTF-8", b"ANSEL"),
+                raw.replace(b"ledger", b"PRIVATE\x00"), raw.replace(b"ledger", b"\xff"),
+                gedzip(raw, "GEDCOM.GED"), gedzip(raw, "./gedcom.ged"), gedzip(raw)[:-1],
+                gedzip(b"x"*(32*1024**2+1))):
+        tree(bad, "avila", "--limit", "1", fail=True)
+    tree(raw, fail=True)
+    tree(raw, "--record", "PRIVATE", fail=True)
+    for pos, bit in ((6, 1), (8, 8), (14, 1), (18, 1), (22, 1)):
+        corrupt = bytearray(gedzip(raw))
+        corrupt[pos] ^= bit
+        tree(corrupt, "Zoë", fail=True)
+    assert tree(raw.replace(b"Parish ", "Parish\u2009".encode()), "parish ledger")["matched"] == 1
+    for event in (b"SOUR", b"_ARCHIVE", b"MARR"):
+        assert tree(raw.replace(b"BIRT", event), "--map")["features"] == [b]
+    precise = raw.replace(b"N41.2", b"N40.123456789012345").replace(b"W8.1", b"W75.123456789012345")
+    point = tree(precise, "--map")["features"][0]
+    assert point["properties"]["latitude_text"] == "N40.123456789012345"
+    assert point["geometry"]["coordinates"] == [-75.123456789012345, 40.123456789012345]
+    long = b'1 NOTE here '+b'"'*3745+b'\n2 CONC '+b'"'*3750+b'\n'
+    block = b'0 HEAD\n0 @I1@ INDI\n'+long*3+b'0 TRLR\n'
+    hit = tree(block, "here")
+    assert hit["matched"] == 3 and hit["more"] and hit["next"] == 5
+    assert tree(block, "here", "--after", "5")["hits"][0]["lines"] == [7, 8]
+    tree(block.replace(b"here", b"here "), "here", fail=True)
+
     def genealogy(request, records, fail=False, mode=()):
         data = request if isinstance(request, bytes) else json.dumps(request).encode()
         p = subprocess.run([binary, "local", "genealogy", *mode],
