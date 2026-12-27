@@ -171,7 +171,9 @@ def words(s):
     if s.isascii():
         return " " + " ".join(re.findall(r"[a-z0-9]+", s.lower())) + " "
     out = [" "]
-    for c in unicodedata.normalize("NFKD", s.casefold()):
+    # Match the place index even when decomposition exposes a capital letter.
+    text = unicodedata.normalize("NFKD", s).casefold()
+    for c in unicodedata.normalize("NFD", text):
         if c.isalnum():
             out.append(c)
         elif unicodedata.category(c).startswith("M"):

@@ -401,12 +401,14 @@ def check_files(d, root, binary, private):
             "1 CENS\n2 PLAC No map\n1 RESI\n2 PLAC Conflict\n3 MAP\n4 LATI S9\n4 LATI N9\n4 LONG W10\n"
             "0 @F1@ FAM\n1 MARR\n2 DATE 1794\n2 PLAC Café Pier\n3 MAP\n4 LATI N10\n4 LONG W179.99\n"
             "1 EVEN\n2 PLAC Café Pier\n3 MAP\n4 LATI N10\n4 LONG W179.99\n"
-            "1 DIV\n2 PLAC Bank\n3 MAP\n4 LATI N10.0000001\n4 LONG W179.99\n"
+            "1 DIV\n2 PLAC 𝐁ank\n3 MAP\n4 LATI N10.0000001\n4 LONG W179.99\n"
             "0 @S1@ SOUR\n1 DATA\n2 EVEN MARR\n3 DATE FROM 1771 TO 1822\n3 PLAC Parish\n4 MAP\n"
             "5 LATI N10\n5 LONG W179.99\n0 TRLR\n")
     blob = home.encode()
     lines = [n for n, line in enumerate(home.splitlines(), 1) if line.endswith("Café Pier")]
     assert tree(blob, "--map", "--limit", "50")["more"]
+    assert tree(blob, "--map", "bank")["features"][0]["properties"]["name"] == "𝐁ank"
+    assert tree(blob, "--map", "𝐈nland")["matched"] == 51
     coastal = b'{"latitude":10,"longitude":179.99,"radius_km":3}'
     exact = b'{"latitude":10,"longitude":-179.99,"radius_km":0}'
     for n, data in enumerate([blob, home.encode("utf-16"), gedzip(blob, "media/never-open")]):
@@ -421,7 +423,9 @@ def check_files(d, root, binary, private):
         assert all(h["name"] == "Café Pier" and h["region"] == "" for h in hits)
         assert len(places("find", coastal, db)["hits"]) == 3
         bank, = places("find", exact.replace(b":10,", b":10.0000001,"), db)["hits"]
-        assert bank["name"] == "Bank"
+        assert bank["name"] == "𝐁ank"
+        nearby, = places("find", coastal[:-1]+b',"query":"bank"}', db)["hits"]
+        assert nearby["line"] == bank["line"] and nearby["name"] == bank["name"]
         places("find", exact.replace(b":10,", b":10.0000000000000001,"), db, fail=True)
         page = tree(data, "--map", "--after", str(hits[0]["line"]-1), "--limit", "1")
         prop = page["features"][0]["properties"]
