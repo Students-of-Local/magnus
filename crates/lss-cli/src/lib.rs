@@ -55,7 +55,7 @@ struct Cli {
 
     /// Fail-closed private mode across search/scrape/crawl/archive/research:
     /// requires Tor SOCKS5h or a verified proxy, disables disk cache, strips tracking params, and sends DNT/Sec-GPC
-    #[arg(long = "private", global = true)]
+    #[arg(long = "private", alias = "site-private-v1", global = true)]
     private_mode: bool,
 
     /// Route requests over Tor SOCKS5h (127.0.0.1:9050/9150, DNS-leak-safe, enables .onion, implies --private)
@@ -68,6 +68,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Advertise private map and crawl support before receiving a site name.
+    #[command(hide = true)]
+    SiteRoute,
     /// Search raw stdin for exact bytes or read a verified slice. Always offline.
     Bytes(bytes::Args),
     /// Read static UTF-8 HTML from stdin offline. No browser, scripts or network access.
@@ -1111,6 +1114,9 @@ pub fn start(name: &'static str) {
                 }
                 Err(e) => e.exit(),
             };
+            if let Commands::SiteRoute = cli.command {
+                return json_exit(Ok(json!({"private_sites": 1})));
+            }
             if let Commands::Page(args) = &cli.command {
                 return json_exit(page::run(args, std::io::stdin().lock()));
             }
@@ -1247,6 +1253,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Commands::CheckSource
+        | Commands::SiteRoute
         | Commands::Page(_)
         | Commands::Bytes(_)
         | Commands::Files { .. }

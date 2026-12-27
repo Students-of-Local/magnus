@@ -57,6 +57,24 @@ fn same_json(args: &[&str], input: &[u8], code: i32) -> Value {
 }
 
 #[test]
+fn route_capability_needs_no_site_or_config() {
+    assert_eq!(
+        same_json(&["--json", "--config", "absent.toml", "site-route"], b"", 0),
+        json!({"private_sites": 1})
+    );
+    for command in ["map", "crawl"] {
+        for binary in [LSS, MS] {
+            let out = invoke(
+                binary,
+                &[command, "--site-private-v1", "--tor", "--help"],
+                b"",
+            );
+            assert!(out.status.success());
+        }
+    }
+}
+
+#[test]
 fn file_search_and_piped_batch_match() {
     let single = same_json(&["files", "src/bin", "ms.rs", "--json"], b"", 0);
     assert_eq!(single["paths"], json!(["ms.rs"]));

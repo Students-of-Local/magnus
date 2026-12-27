@@ -2624,7 +2624,7 @@ test("private site discovery preserves the route and never resends a rejected re
   const env = { LSS_SERVER_URL: serverUrl, LSS_SERVER_TOKEN: "" };
   const daemon = new LssClient({ serverUrl, env });
   const cli = new LssClient();
-  cli.execJson = async args => args;
+  cli.execJson = async args => args[0] === "site-route" ? { private_sites: 1 } : args;
   const mcp = new Client({ name: "site-route", version: "1" });
   t.after(() => mcp.close());
   await mcp.connect(new StdioClientTransport({ command: process.execPath, args: [cliEntry], env }));
@@ -2640,14 +2640,25 @@ test("private site discovery preserves the route and never resends a rejected re
       const [endpoint, body] = calls.pop();
       assert.equal(endpoint, path);
       assert.equal(body.url, url);
+      assert.equal(args.includes("--site-private-v1"), !!(opts.privateMode || opts.tor));
       for (const [key, field, flag] of [
         ["privateMode", "private_mode", "--private"],
         ["tor", "use_tor", "--tor"],
         ["useProxy", "use_proxy", "--proxy"],
       ]) {
-        assert.equal(args.includes(flag), !!opts[key]);
+        if (key !== "privateMode") assert.equal(args.includes(flag), !!opts[key]);
         assert.equal(body[field], !!opts[key]);
       }
+    }
+    for (const opts of [{ privateMode: true }, { tor: true }]) {
+      const legacy = new LssClient();
+      const seen = [];
+      legacy.execJson = async args => { seen.push(args); return { private_sites: "1" }; };
+      await assert.rejects(read(legacy, opts), { code: "site_route_unsupported" });
+      assert.deepEqual(seen, [["site-route"]]);
+      legacy.execJson = async args => { seen.push(args); throw new Error("unknown command"); };
+      await assert.rejects(read(legacy, opts), { code: "site_route_unsupported" });
+      assert.deepEqual(seen, [["site-route"], ["site-route"]]);
     }
     for (status of [404, 307, 308]) {
       await assert.rejects(read(daemon, { tor: true }));

@@ -87,7 +87,7 @@ function siteRoute(mode: "map" | "crawl", route: SiteRoute) {
   // handle the private endpoint. Never retry that 404 on the public route.
   const { privateMode = false, tor = false, useProxy = false } = route;
   const flags = [];
-  if (privateMode) flags.push("--private");
+  if (privateMode || tor) flags.push("--site-private-v1");
   if (tor) flags.push("--tor");
   if (useProxy) flags.push("--proxy");
   return {
@@ -499,6 +499,18 @@ export class LssClient {
     return this.execJson<ScrapeResult>(args);
   }
 
+  private async siteCli<T>(args: string[], route: ReturnType<typeof siteRoute>): Promise<T> {
+    if (route.fields.private_mode || route.fields.use_tor) {
+      // Older binaries parse the global flags but can resolve sites locally.
+      // Probe without a URL. The versioned flag also fails on a binary swap.
+      const support = await this.execJson<{ private_sites?: number }>(["site-route"]).catch(() => null);
+      if (support?.private_sites !== 1) {
+        throw new LssClientError("site_route_unsupported", "Upgrade the CLI for private site discovery.");
+      }
+    }
+    return this.execJson<T>([...args, ...route.flags]);
+  }
+
   async crawl(params: SiteRoute & {
     url: string;
     depth?: number;
@@ -527,8 +539,7 @@ export class LssClient {
     ];
     if (params.include) args.push("--include", params.include);
     if (params.exclude) args.push("--exclude", params.exclude);
-    args.push(...route.flags);
-    return this.execJson<CrawlResponse>(args);
+    return this.siteCli<CrawlResponse>(args, route);
   }
 
   async map(url: string, limit = 100, options: SiteRoute = {}): Promise<MapResponse> {
@@ -536,7 +547,7 @@ export class LssClient {
     if (this.serverUrl) {
       return this.postHttp<MapResponse>(route.endpoint, { url, limit, ...route.fields });
     }
-    return this.execJson<MapResponse>(["map", url, "--limit", String(limit), ...route.flags]);
+    return this.siteCli<MapResponse>(["map", url, "--limit", String(limit)], route);
   }
 
   async xSearch(

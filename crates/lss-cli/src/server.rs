@@ -1046,3 +1046,25 @@ async fn unsupported_ocr_modes_fail_before_file_access() {
         assert!(!error.to_string().contains("private-page"));
     }
 }
+
+#[test]
+fn site_requests_cannot_weaken_the_endpoint_or_daemon_policy() {
+    let cfg = Config::default();
+    let mut state = AppState {
+        proxies: ProxyPool::new(cfg.proxy.clone(), cfg.network.clone()),
+        cfg: Arc::new(cfg),
+        force_tor: true,
+        auth_token: None,
+    };
+    let input = json!({"url": "https://manual.example", "use_tor": false, "private_mode": false});
+    let map: MapBody = serde_json::from_value(input.clone()).unwrap();
+    let crawl: CrawlBody = serde_json::from_value(input).unwrap();
+    for route in [&map.route, &crawl.route] {
+        state.force_tor = true;
+        assert!(route.options(&state, false).use_tor);
+        state.force_tor = false;
+        assert!(route.options(&state, true).private_mode);
+        let public = route.options(&state, false);
+        assert!(!public.private_mode && !public.use_tor);
+    }
+}
