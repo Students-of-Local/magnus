@@ -92,8 +92,9 @@ def youtube(page, roles, threads, warnings):
             warnings.add("pagination")
     if "pageInfo" in data:
         info = data["pageInfo"]
-        count(info["resultsPerPage"])
-        if count(info["totalResults"]) > len(items):
+        total = count(info["totalResults"])
+        require(len(items) <= min(total, count(info["resultsPerPage"])))
+        if total > len(items):
             warnings.add("pagination")
 
     def comment(item, parent=None):
@@ -162,6 +163,28 @@ def records(page, roles, threads, warnings):
         warnings.add("thread_notes")
 
 
+def check_parents(seen):
+    # Referenced parents can be outside the sample, but cannot span posts.
+    posts, edges = {}, {}
+    for (kind, cid), (scope, _) in seen.items():
+        if kind != "reddit-comment":
+            continue
+        pid, parent = scope
+        require(posts.setdefault(cid, pid) == pid)
+        if parent and parent.startswith("t1_"):
+            key = parent[3:]
+            require(posts.setdefault(key, pid) == pid)
+            edges[cid] = key
+    # Pop each edge once, including in long chains that would exceed recursion depth.
+    while edges:
+        child, current = edges.popitem()
+        path = {child}
+        while current in edges:
+            path.add(current)
+            current = edges.pop(current)
+        require(current not in path)
+
+
 def analyze():
     require(sys.argv[1:] in ([], ["--export"]))
     export = len(sys.argv) > 1
@@ -198,6 +221,8 @@ def analyze():
                         matches.append(dict(text=field, source=kind))
                     break
     require(pages)
+    require(len(set(threads.values())) == len(threads))
+    check_parents(seen)
     result = dict(sample=True, pages=pages, records=rows, distinct_records=len(seen),
                   matched=hits, example_positions=examples, warnings=sorted(warnings))
     if export:

@@ -2265,6 +2265,40 @@ test("offline mentions verifies scopes before exporting any text", async t => {
   const phrases = Array.from({length:12},(_,i)=>"a".repeat(i+1));
   assert.equal(run([video(repeated,"")],0,[],{phrases}).matched,0);
   assert.equal(run([video(repeated+" aa","")],0,[],{phrases}).matched,1);
+  const child = (post,id,parent) => ({post:{id:post,title:"other",num_comments:2},
+    comments:[{id,body:"C++",parent_id:"t1_"+parent}]});
+  const absent = child("p1","r1","parent");
+  const elsewhere = child("p2","parent","other");
+  const also = child("p2","r2","parent");
+  const cycle = child("p1","parent","r1");
+  const otherThread = structuredClone(thread);
+  otherThread.response.items[0].id="other";
+  for (const [a,b] of [[absent,elsewhere],[absent,also],[absent,cycle],[thread,otherThread]]) {
+    run([search,a,b],2);
+    run([search,b,a],2);
+  }
+  assert.equal(run([absent]).matched,1);
+  assert.equal(run([absent,child("p1","parent","other")]).matched,2);
+  const info = (totalResults, resultsPerPage) => {
+    const page=video("C++","");
+    page.response.pageInfo={totalResults,resultsPerPage};
+    return page;
+  };
+  run([search,info(0,1)],2);
+  run([search,info(1,0)],2);
+  assert.deepEqual(run([info(2,1)]).warnings,["pagination"]);
+  const small= n => ({post:{id:"p",title:"C++",num_comments:0},comments:Array(n).fill({id:"c",body:"x"})});
+  assert.equal(run([small(19999)],0,[]).records,20000);
+  run([small(20000)],2,[]);
+  const many=n=>({...small(0),comments:Array.from({length:n},(_,i)=>({id:"r"+i,body:"C++"}))});
+  assert.equal(run([many(9999)],0,[]).matched,10000);
+  run([many(10000)],2,[]);
+  const pad=n=>JSON.stringify(search).padEnd(n," ");
+  const pages=Array(7).fill(pad(1048575));
+  const bytes=1048576-Buffer.byteLength(JSON.stringify(query))-1;
+  assert.equal(run([...pages,pad(bytes)],0,[]).pages,8);
+  run([...pages,pad(bytes+1)],2);
+  assert.equal(run(Array(512).fill(search),0,[]).pages,512);
   run(Array(513).fill(search),2);
   run(Array.from({length:34},(_,i)=>replies("c1",v,"r"+i,"C++ "+"x".repeat(65000))),2);
   assert.deepEqual(readdirSync(root),[binary]);
