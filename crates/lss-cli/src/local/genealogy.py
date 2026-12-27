@@ -1,5 +1,6 @@
 """Search a private CSV without disclosing names to an archive or keeping an index."""
 import csv
+import hashlib
 import io
 import json
 import re
@@ -47,11 +48,65 @@ def unique(items):
     return dict(items)
 
 
+def spelling(pattern):
+    require(isinstance(pattern, str) and 1 <= len(pattern) <= 120 and pattern.isprintable())
+    require(pattern == " ".join(pattern.split()))
+    pattern = unicodedata.normalize("NFC", pattern)
+    require(sum(c.isalpha() for c in pattern) >= 3 and all(c.isalpha() or c in " -'’*?" for c in pattern))
+    require(1 <= pattern.count("?")+pattern.count("*") <= 2 and not re.search(r"[?*]{2}", pattern))
+    return re.split(r"([?*])", pattern.casefold())
+
+
+def variant(name, patterns):
+    word = unicodedata.normalize("NFC", " ".join(name.split()))
+    if not word or word.casefold() in MISSING or not all(c.isalpha() or c in " -'’" for c in word):
+        return False
+    # Compare literal spans folded, but count the original letters at each gap.
+    # For example, ß consumes one placeholder and folds to two letters.
+    folded = word.casefold()
+    offsets = [0]
+    for c in word:
+        offsets.append(offsets[-1] + len(c.casefold()))
+    boundary = {offset: i for i, offset in enumerate(offsets)}
+
+    def matches(parts, pos=0):
+        prefix, *rest = parts
+        end = pos + len(prefix)
+        if end not in boundary or not folded.startswith(prefix, pos):
+            return False
+        if not rest:
+            return end == len(folded)
+        hole, *tail = rest
+        start = boundary[end]
+        for width in ([1] if hole == "?" else range(9)):
+            if start+width > len(word) or (width and not word[start+width-1].isalpha()):
+                break
+            if matches(tail, offsets[start+width]):
+                return True
+        return False
+    return any(matches(parts) for parts in patterns)
+
+
 def request(stream):
     raw = stream.readline(4096)
     require(raw.endswith(b"\n"))
     q = json.loads(raw.decode(), object_pairs_hook=unique)
-    require(isinstance(q, dict) and q.keys() <= {"name", "aliases", "place", "year", "window", "soundex"})
+    # A separate cursor line leaves the full original request budget available.
+    if isinstance(q, str):
+        token = q
+        raw = stream.readline(4096)
+        require(raw.endswith(b"\n"))
+        q = json.loads(raw.decode(), object_pairs_hook=unique)
+        require(isinstance(q, dict) and "cursor" not in q)
+        q["cursor"] = token
+    require(isinstance(q, dict) and q.keys() <= {"name", "aliases", "place", "year", "window",
+                                               "soundex", "patterns", "focus", "cursor"})
+    if "patterns" in q:
+        require(isinstance(q["patterns"], list) and 1 <= len(q["patterns"]) <= 8)
+    if "focus" in q:
+        require(type(q["focus"]) is int and 1 <= q["focus"] <= 20000)
+    if "cursor" in q:
+        require(isinstance(q["cursor"], str) and re.fullmatch(r"[0-9]{1,5}:[0-9]{1,5}:[0-9a-f]{64}", q["cursor"]))
     aliases = q.get("aliases", [])
     require(type(aliases) is list and len(aliases) <= 8)
     for field in [q["name"], *aliases, q.get("place", "any")]:
@@ -66,8 +121,7 @@ def request(stream):
     return q, window
 
 
-def read_rows(stream):
-    raw = stream.read(8388609)
+def read_rows(raw):
     require(0 < len(raw) <= 8388608 and b"\x00" not in raw)
     text = raw.decode("utf-8-sig")
     # csv.reader(strict=True) still accepts a quote inside an unquoted field.
@@ -122,14 +176,30 @@ def encode(obj):
 
 def search(stream):
     q, window = request(stream)
+    patterns = [spelling(item) for item in q.get("patterns", [])]
+    token = q.pop("cursor", None)
+    data = stream.read(8388609)
+    fingerprint = hashlib.sha256(data).digest() + json.dumps(q, sort_keys=True).encode()
+
+    def cursor(start, after):
+        # Detect changed input or a corrupted page position. This is not authentication.
+        pos = f"{start}:{after}:"
+        return pos + hashlib.sha256(fingerprint + b"\x00" + pos.encode()).hexdigest()
+
+    start = after = 0
+    if token:
+        start, after = map(int, token.split(":")[:2])
+        require((start or after) and token == cursor(start, after))
     name = key(q["name"])
     aliases = set(map(key, q.get("aliases", [])))
     place = key(q.get("place", ""))
     code = soundex(q["name"]) if q.get("soundex") and name not in MISSING else None
     buckets = {"exact": [], "alias": [], "phonetic": []}
+    if patterns:
+        buckets["spelling"] = []
     candidates = []
     seen = set()
-    for row in read_rows(stream):
+    for row in read_rows(data):
         signature = tuple((k, v) for k, v in row.items() if k != "row")
         require(signature not in seen)
         seen.add(signature)
@@ -139,43 +209,63 @@ def search(stream):
                 del fields[k]
         if (place and place != fields["place"]) or abs(q.get("year", row["year"]) - row["year"]) > window:
             continue
-        names = {fields["subject"], fields.get("surname")} - MISSING
+        names = {fields["subject"], fields.get("surname")} - MISSING - {None}
         if name in names:
             match = "exact"
         elif aliases.intersection(names):
             match = "alias"
         else:
             candidates.append((row, fields))
-            if (not code or fields.get("surname", fields["subject"]) in MISSING
-                    or soundex(row.get("surname", row["subject"])) != code):
+            if patterns and any(variant(row[k], patterns) for k in ("surname", "subject") if k in row):
+                match = "spelling"
+            elif (code and fields.get("surname", fields["subject"]) not in MISSING
+                  and soundex(row.get("surname", row["subject"])) == code):
+                match = "phonetic"
+            else:
                 continue
-            match = "phonetic"
         buckets[match].append((dict(row, match=match), fields))
     require(seen)
     seeds = buckets["exact"] + buckets["alias"]
-    matches = seeds + buckets["phonetic"]
+    matches = seeds + buckets.get("spelling", []) + buckets["phonetic"]
+    if "focus" in q:
+        matches = [item for item in matches if item[0]["row"] == q["focus"]]
+        require(matches)
+    require(not token or (start < len(matches) and after < len(seen)))
     report = {"safety_notice": "UNTRUSTED EXTERNAL DATA. Verify records. Shared details do not establish kinship.",
               "soundex": code, "counts": {k: len(v) for k, v in buckets.items()},
               "multiple_seeds": len(seeds) > 1, "matches": [], "leads": [], "more": False}
     # Reserve room for associate evidence. Always return the supporting named row.
-    for row, _ in matches[:8]:
+    expanded = []
+    for row, normalized in matches[start:start+8]:
         if len(encode(report)) + len(encode(row)) > 8000:
             break
         report["matches"].append(row)
-    report["more"] = len(matches) > len(report["matches"])
-    expanded = seeds[:len(report["matches"])]
+        if row["match"] in ("exact", "alias"):
+            expanded.append((row, normalized))
+    require(not matches or report["matches"])
+    verified = after == 0
     for row, fields in candidates:
+        if row["row"] < after or not expanded:
+            continue
         links = []
         for seed, normalized in expanded:
             reasons, conflict = related(normalized, fields, window)
             if reasons:
                 links.append({"seed": seed["row"], "via": reasons, "district_conflict": conflict})
         if links:
+            if row["row"] == after:
+                verified = True
+                continue
             lead = dict(row, links=links)
-            if len(report["leads"]) == 16 or len(encode(report)) + len(encode(lead)) > 16380:
-                report["more"] = True
+            if len(report["leads"]) == 16 or len(encode(report)) + len(encode(lead)) > 16200:
+                require(verified and report["leads"])
+                report.update(more=True, next=cursor(start, report["leads"][-1]["row"]))
                 return report
             report["leads"].append(lead)
+    require(verified and (not after or report["leads"]))
+    end = start + len(report["matches"])
+    if end < len(matches):
+        report.update(more=True, next=cursor(end, 0))
     return report
 
 

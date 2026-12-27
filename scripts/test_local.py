@@ -315,6 +315,62 @@ def check_files(d, root, binary, private):
     assert genealogy(q, aliases+"Éva,1920,A,8,Oak,1\n")["more"]
     big = other + "".join(f"Éva,1920,A,{i},{'字'*160},{'字'*160}\n" for i in range(8))
     assert genealogy(q, big)["more"]
+    def pages(query, rows):
+        page = genealogy(query, rows)
+        seen = set()
+        yield page
+        while page["more"]:
+            assert page["next"] not in seen and len(seen) < 40
+            seen.add(page["next"])
+            page = genealogy(dict(query, cursor=page["next"]), rows)
+            yield page
+        assert "next" not in page
+
+    persons = other+"".join(f"Éva,1920,A,source{i},Oak,{i}\n" for i in range(1, 15))
+    namesakes = persons+"Two,1920,A,book1,Oak,2\nFourteen,1920,A,book2,Oak,14\n"
+    a, b = pages(q, namesakes)
+    assert [r["row"] for r in a["matches"]+b["matches"]] == list(range(1, 15))
+    assert [p["leads"][0]["links"][0]["seed"] for p in (a,b)] == [2,14]
+    f = genealogy(dict(q, focus=14), namesakes)
+    assert f["multiple_seeds"] and f["counts"]["exact"] == 14 and len(f["matches"]) == 1
+    assert f["leads"] == b["leads"] and not f["more"]
+    prefix = json.dumps(a["next"]).encode()+b"\n"+json.dumps(q).encode().ljust(4095)
+    assert genealogy(prefix, namesakes) == b
+    for focus in [0, 15, True, None, "1", 20001]:
+        genealogy(dict(q, focus=focus), namesakes, fail=True)
+    changed = dict(q, cursor=a["next"])
+    genealogy(changed, namesakes.replace("book2", "book3"), fail=True)
+    genealogy(dict(changed, year=1910), namesakes, fail=True)
+    genealogy(dict(changed, cursor="9"+a["next"][1:]), namesakes, fail=True)
+    genealogy(dict(changed, cursor=None), namesakes, fail=True)
+    genealogy(q, namesakes+"bad,PRIVATE\n", fail=True)
+    for x in [[], ["Év?"], [" *ler"], ["Smi.*"], ["a[bc]?"], ["John**"], ["Foo*?x"],
+              ["Sm?t?e?"], ["Sm?th"]*9, ["a"*120+"?"], [2], None, ["Smith"]]:
+        genealogy(dict(q, patterns=x), namesakes, fail=True)
+    variants = other+"".join(f"{n},1920,A,p{i},Elm,1\n" for i,n in enumerate(
+        ["Smith","Smyth","Smithe","Smiðh","Sm1th","Sm²th","Éleve","Smithson","Unknown","Smy th"]))
+    typed = dict(name="Smith", aliases=["Smithe"], soundex=True, patterns=["Sm?th", "Smi?h", "Él*ve", "unk*wn"])
+    result = genealogy(typed, variants)
+    assert [(r["row"],r["match"]) for r in result["matches"]][:5] == [
+        (1,"exact"), (3,"alias"), (2,"spelling"), (4,"spelling"), (7,"spelling")]
+    assert result["counts"]["spelling"] == 3
+    assert not genealogy(dict(typed, focus=4), variants)["leads"]
+    assert not genealogy(dict(name="Zed",patterns=["abc*x"]), other+"abc123x,1920,A,p,Oak,1\n")["matches"]
+    for pattern, value, expected in [("Stra?e","Straße",True), ("Strass?","Straße",True),
+            ("İst*","İstanbul",True), ("A?bc","a\u0345bc",False), ("Gro?e","Grosse",False),
+            ("f?é*e","Free\u0301e",False), ("A?b*c","azbdc",True), ("Stra*e","Stra123e",False),
+            ("abc*x","abcabcdefghx", True), ("abc*x","abcabcdefghix",False)]:
+        response = genealogy({"name":"Zed","patterns":[pattern]}, other+f"{value},1920,A,X,Elm,1\n")
+        assert bool(response["matches"]) == expected, pattern
+    genealogy(dict(q,patterns=["ﬃ*"]), namesakes, fail=True)
+    genealogy(dict(q,patterns=["ßa*"]), namesakes, fail=True)
+    crowded = other+"".join(f"Éva,1920,A,{i},Oak,1\n" for i in range(10))
+    crowded += "".join(f"R{i},1920,A,doc{i},Oak,1\n" for i in range(40))
+    links = [(r["row"],l["seed"]) for page in pages(q,crowded) for r in page["leads"] for l in r["links"]]
+    assert sorted(links) == [(i,j) for i in range(11,51) for j in range(1,11)]
+    assert [r["row"] for page in pages(q,big) for r in page["matches"]] == list(range(1,9))
+    assert genealogy(dict(q,focus=20000),dense)["matches"][0]["row"] == 20000
+
     def places(op, data, db, fail=False):
         p = subprocess.run([binary, "local", "places", op, db], input=data, cwd=root,
                            env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable),
