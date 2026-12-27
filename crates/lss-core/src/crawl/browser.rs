@@ -399,6 +399,9 @@ async fn fetch_via_headless_chromium(
         // Chromium accepts socks5:// (and routes DNS through socks5 by default when proxy-server is socks5://).
         let normalized = proxy.replacen("socks5h://", "socks5://", 1);
         cmd.arg(format!("--proxy-server={normalized}"));
+        // Chromium otherwise connects directly to loopback for both
+        // the navigation and any subresources, even with a manual proxy.
+        cmd.arg("--proxy-bypass-list=<-loopback>");
     }
     cmd.arg(target_url);
     renderer_process(
@@ -600,6 +603,29 @@ mod tests {
         );
 
         for browserless in [false, true] {
+            let cfg = BrowserConfig {
+                browserless_url: browserless.then(|| base.clone()),
+                browserless_token: Some("token-value".into()),
+                renderer_url: Some(base.clone()),
+                auto_detect_local: false,
+                ..Default::default()
+            };
+            let proxy = Some("http://127.0.0.1:1");
+            assert!(
+                tokio::time::timeout(
+                    Duration::from_secs(2),
+                    fetch_via_browser_escalation_with_transport(target, &cfg, &net, proxy, false)
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .is_none()
+            );
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), recorder.accept())
+                    .await
+                    .is_err()
+            );
             for (expected, reply) in [
                 (Some("abcd"), b"203 Non-Authoritative Information\r\nContent-Length: 4\r\n\r\nabcd".to_vec()),
                 (None, b"200 OK\r\nContent-Length: 1\r\n\r\n\xff".to_vec()),
@@ -651,11 +677,7 @@ mod tests {
                         .unwrap();
                 };
                 let reader = async {
-                    if browserless {
-                        fetch_via_browserless(target, &base, Some("token-value"), &net).await
-                    } else {
-                        fetch_via_custom_renderer(target, &base, &net).await
-                    }
+                    fetch_via_browser_escalation(target, &cfg, &net).await.map(|page|page.unwrap().0)
                 };
                 let ((), result) = tokio::time::timeout(Duration::from_secs(4), async {
                     tokio::join!(service, reader)
@@ -752,6 +774,10 @@ mod tests {
             );
             assert_eq!(
                 html.contains("--proxy-server=socks5://127.0.0.1:1234"),
+                proxy.is_some()
+            );
+            assert_eq!(
+                html.contains("--proxy-bypass-list=<-loopback>"),
                 proxy.is_some()
             );
             return;
