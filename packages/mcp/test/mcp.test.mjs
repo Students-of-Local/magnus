@@ -2603,6 +2603,8 @@ test("scrape passes private routing and requires archive opt-in on both transpor
 });
 
 test("private site discovery preserves the route and never resends a rejected request", async (t) => {
+  const probe = new LssClient({ configPath: path.join(here, "absent.toml") });
+  assert.deepEqual(await probe.execJson(["site-route"]), { private_sites: 1 });
   const calls = [];
   const url = "https://manual.example/edition";
   let status = 200;

@@ -1033,6 +1033,21 @@ fn is_command(name: &str, mut args: impl Iterator<Item = std::ffi::OsString>) ->
 }
 
 #[test]
+fn private_site_protocol_works_with_both_program_names() {
+    for name in ["lss", "ms"] {
+        let probe = Cli::try_parse_from([name, "--json", "site-route"]).unwrap();
+        assert!(probe.json && matches!(probe.command, Commands::SiteRoute));
+        for action in ["map", "crawl"] {
+            let flags = [name, action, "https://manual.example", "--site-private-v1"];
+            let cli = Cli::try_parse_from(flags).unwrap();
+            assert!(cli.private_mode && !cli.use_tor);
+            let cli = Cli::try_parse_from(flags.into_iter().chain(["--tor"])).unwrap();
+            assert!(cli.private_mode && cli.use_tor);
+        }
+    }
+}
+
+#[test]
 fn files_requires_exactly_one_query_source() {
     for args in ["files . --batch", "files . word", "files . -- --batch"] {
         assert!(Cli::try_parse_from(["lss"].into_iter().chain(args.split_whitespace())).is_ok());
