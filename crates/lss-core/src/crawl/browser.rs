@@ -163,7 +163,7 @@ fn find_in_path(bin: &str) -> Option<String> {
 
 /// Try the configured service or CLI, then local rendering and the HTTP renderer.
 /// Never attempts to solve CAPTCHAs or anti-bot challenges.
-/// In `private_mode`, refuses to launch a direct-IP browser tier unless `proxy_url` is supplied.
+/// Rendering is an explicit public operation. Private reads stay in the native client.
 pub async fn fetch_via_browser_escalation(
     url: &str,
     browser_cfg: &BrowserConfig,
@@ -179,30 +179,47 @@ pub async fn fetch_via_browser_escalation_with_transport(
     proxy_url: Option<&str>,
     private_mode: bool,
 ) -> Result<Option<(String, String)>> {
-    if private_mode && proxy_url.is_none() {
-        // Never leak the user's real IP via a browser escalation in private mode.
-        return Ok(None);
+    // A browser or service can make additional connections outside the
+    // caller's transport. This check also covers direct library callers.
+    if private_mode || net.private_mode {
+        return Err(LssError::Config(
+            "rendering is unavailable on private routes. Remove --browser to read the page with native HTTP".into(),
+        ));
     }
-
-    // Tier 1: Browserless v2 `/content`
-    if let Some(base) = browser_cfg
-        .browserless_url
-        .as_deref()
-        .filter(|s| !s.is_empty())
+    let direct = proxy_url.is_none();
+    if let Some(raw) = proxy_url {
+        // The only proxy-capable tier is local Chromium, whose command
+        // line is visible to other processes. Never put credentials there.
+        let valid = url::Url::parse(raw).is_ok_and(|u| {
+            matches!(u.scheme(), "http" | "https" | "socks5" | "socks5h")
+                && raw
+                    .strip_prefix(u.scheme())
+                    .is_some_and(|rest| rest.starts_with("://") && !rest.starts_with(":///"))
+                && u.host().is_some()
+                && u.username().is_empty()
+                && u.password().is_none()
+                && matches!(u.path(), "" | "/")
+                && u.query().is_none()
+                && u.fragment().is_none()
+        });
+        if !valid || raw.contains(['@', ';', ',', '\\']) || raw.chars().any(char::is_whitespace) {
+            return Err(LssError::Config(
+                "local rendering requires a single proxy without credentials".into(),
+            ));
+        }
+    }
+    if direct
+        && let Some(base) = browser_cfg
+            .browserless_url
+            .as_deref()
+            .filter(|s| !s.is_empty())
     {
-        let html = fetch_via_browserless(
-            url,
-            base,
-            browser_cfg.browserless_token.as_deref(),
-            proxy_url,
-            net,
-        )
-        .await?;
+        let html =
+            fetch_via_browserless(url, base, browser_cfg.browserless_token.as_deref(), net).await?;
         return Ok(Some((html, "browserless_cdp".to_string())));
     }
 
     // The CLI and HTTP renderer cannot enforce a requested proxy.
-    let direct = !private_mode && proxy_url.is_none();
     if direct
         && let Some(bin) = browser_cfg
             .local_studio_browser_bin
@@ -246,24 +263,17 @@ async fn fetch_via_browserless(
     target_url: &str,
     browserless_base: &str,
     token: Option<&str>,
-    proxy_url: Option<&str>,
     net: &NetworkConfig,
 ) -> Result<String> {
     let mut local_net = net.clone();
     local_net.allow_private_urls = true;
+    local_net.max_redirects = 0;
     let client = build_client(&local_net, None)?;
 
     let mut endpoint = format!("{}/content", browserless_base.trim_end_matches('/'));
-    let mut q_params = Vec::new();
     if let Some(tok) = token.filter(|s| !s.is_empty()) {
-        q_params.push(format!("token={}", urlencoding_component(tok)));
-    }
-    if let Some(proxy) = proxy_url.filter(|s| !s.is_empty()) {
-        q_params.push(format!("--proxy-server={}", urlencoding_component(proxy)));
-    }
-    if !q_params.is_empty() {
-        endpoint.push('?');
-        endpoint.push_str(&q_params.join("&"));
+        endpoint.push_str("?token=");
+        endpoint.push_str(&urlencoding_component(tok));
     }
 
     let payload = json!({
@@ -275,28 +285,54 @@ async fn fetch_via_browserless(
         }
     });
 
-    let resp = client
+    let request = client
         .post(&endpoint)
         .json(&payload)
-        .timeout(Duration::from_secs(net.timeout_secs.max(15) + 5))
+        .timeout(Duration::from_secs(
+            net.timeout_secs.max(15).saturating_add(5),
+        ));
+    renderer_body(request, "browserless", net.max_body_bytes).await
+}
+
+// Keep request URLs, query tokens and response fragments out of errors.
+// Check the decoded stream even for compressed bodies without a length.
+async fn renderer_body(
+    request: reqwest::RequestBuilder,
+    provider: &str,
+    limit: usize,
+) -> Result<String> {
+    let fail = |message: &str| LssError::Upstream {
+        provider: provider.into(),
+        message: message.into(),
+    };
+    let mut resp = request
         .send()
         .await
-        .map_err(|e| LssError::Upstream {
-            provider: "browserless".to_string(),
-            message: format!("failed to call Browserless /content: {e}"),
-        })?;
-
-    if !resp.status().is_success() {
-        return Err(LssError::Upstream {
-            provider: "browserless".to_string(),
-            message: format!("Browserless returned HTTP {}", resp.status()),
-        });
+        .map_err(|_| fail("renderer request failed"))?;
+    if resp.status() != reqwest::StatusCode::OK
+        || resp.headers().contains_key(reqwest::header::CONTENT_RANGE)
+    {
+        return Err(fail(&format!(
+            "renderer did not return a complete page (HTTP {})",
+            resp.status().as_u16()
+        )));
     }
-
-    resp.text().await.map_err(|e| LssError::Upstream {
-        provider: "browserless".to_string(),
-        message: format!("failed to read Browserless response: {e}"),
-    })
+    let large = || fail("renderer response exceeds the page byte limit");
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(large());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| fail("incomplete renderer response"))?
+    {
+        if chunk.len() > limit - bytes.len() {
+            return Err(large());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|_| fail("invalid UTF-8 in renderer response"))
 }
 
 async fn fetch_via_headless_chromium(
@@ -394,6 +430,7 @@ async fn fetch_via_custom_renderer(
 ) -> Result<String> {
     let mut local_net = net.clone();
     local_net.allow_private_urls = true;
+    local_net.max_redirects = 0;
     let client = build_client(&local_net, None)?;
 
     let encoded = urlencoding_component(target_url);
@@ -405,25 +442,10 @@ async fn fetch_via_custom_renderer(
         format!("{renderer_base}?url={encoded}")
     };
 
-    let resp = client
+    let request = client
         .get(&endpoint)
-        .timeout(Duration::from_secs(net.timeout_secs.max(15)))
-        .send()
-        .await
-        .map_err(|e| LssError::Upstream {
-            provider: "custom_renderer".to_string(),
-            message: format!("failed to call renderer: {e}"),
-        })?;
-    if !resp.status().is_success() {
-        return Err(LssError::Upstream {
-            provider: "custom_renderer".to_string(),
-            message: format!("renderer returned HTTP {}", resp.status()),
-        });
-    }
-    resp.text().await.map_err(|e| LssError::Upstream {
-        provider: "custom_renderer".to_string(),
-        message: e.to_string(),
-    })
+        .timeout(Duration::from_secs(net.timeout_secs.max(15)));
+    renderer_body(request, "custom_renderer", net.max_body_bytes).await
 }
 
 async fn fetch_via_local_studio_use(
@@ -459,7 +481,7 @@ async fn fetch_via_local_studio_use(
     }
     let child = command.kill_on_drop(true)
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(|e| LssError::ToolMissing {
             tool: bin.to_string(),
@@ -481,10 +503,9 @@ async fn fetch_via_local_studio_use(
     })?;
 
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(LssError::Upstream {
             provider: "local-studio-use".to_string(),
-            message: format!("{base} exited {}: {}", output.status, stderr.trim()),
+            message: format!("{base} exited {}", output.status),
         });
     }
 
@@ -494,6 +515,155 @@ async fn fetch_via_local_studio_use(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn renderer_http_refuses_disclosure_redirects_and_partial_bodies() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+        let bad = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink = bad.local_addr().unwrap();
+        let target = "https://example.org/?target-value";
+        let net = NetworkConfig {
+            max_body_bytes: 4,
+            timeout_secs: 1,
+            ..Default::default()
+        };
+        let recorder = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", recorder.local_addr().unwrap());
+        let cfg = BrowserConfig {
+            browserless_url: Some(base.clone()),
+            auto_detect_local: false,
+            ..Default::default()
+        };
+        for (private, proxy) in [
+            (true, None),
+            (true, Some("socks5h://127.0.0.1:9050")),
+            (false, Some("http://example:proxy-value@127.0.0.1:1")),
+        ] {
+            let error =
+                fetch_via_browser_escalation_with_transport(target, &cfg, &net, proxy, private)
+                    .await
+                    .unwrap_err();
+            assert!(!error.to_string().contains("value"));
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), recorder.accept())
+                .await
+                .is_err()
+        );
+
+        for browserless in [false, true] {
+            for (expected, reply) in [
+                (
+                    Some("abcd"),
+                    "200 OK\r\nContent-Length: 4\r\n\r\nabcd".to_string(),
+                ),
+                (None, "200 OK\r\nContent-Length: 5\r\n\r\nabcde".to_string()),
+                (
+                    Some("abcd"),
+                    "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n"
+                        .to_string(),
+                ),
+                (
+                    None,
+                    "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n"
+                        .to_string(),
+                ),
+                (None, "200 OK\r\nContent-Length: 4\r\n\r\nab".to_string()),
+                (
+                    None,
+                    "206 Partial Content\r\nContent-Length: 2\r\n\r\nab".to_string(),
+                ),
+                (
+                    None,
+                    format!(
+                        "307 Redirect\r\nLocation: http://{sink}/elsewhere\r\nContent-Length: 0\r\n\r\n"
+                    ),
+                ),
+            ] {
+                let service = async {
+                    let (stream, _) = recorder.accept().await.unwrap();
+                    let mut conn = BufReader::new(stream);
+                    let mut length = 0;
+                    loop {
+                        let mut line = String::new();
+                        assert!(conn.read_line(&mut line).await.unwrap() > 0);
+                        if line == "\r\n" {
+                            break;
+                        }
+                        if let Some(v) = line.to_lowercase().strip_prefix("content-length: ") {
+                            length = v.trim().parse::<usize>().unwrap();
+                        }
+                    }
+                    conn.read_exact(&mut vec![0; length]).await.unwrap();
+                    conn.write_all(format!("HTTP/1.1 {reply}").as_bytes())
+                        .await
+                        .unwrap();
+                };
+                let reader = async {
+                    if browserless {
+                        fetch_via_browserless(target, &base, Some("token-value"), &net).await
+                    } else {
+                        fetch_via_custom_renderer(target, &base, &net).await
+                    }
+                };
+                let ((), result) = tokio::time::timeout(Duration::from_secs(4), async {
+                    tokio::join!(service, reader)
+                })
+                .await
+                .unwrap();
+                match expected {
+                    Some(text) => assert_eq!(result.unwrap(), text),
+                    None => assert!(!format!("{:?}", result.unwrap_err()).contains("value")),
+                }
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), bad.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn private_library_calls_never_launch_a_renderer() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("local-render");
+        std::fs::write(&bin, "#!/bin/sh\nprintf x >> \"$0.calls\"\necho rendered\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = BrowserConfig {
+            local_studio_browser_bin: Some(bin.display().to_string()),
+            auto_detect_local: false,
+            ..Default::default()
+        };
+        let url = "https://example.org/";
+        let net = NetworkConfig::default();
+        let private_net = NetworkConfig {
+            private_mode: true,
+            ..Default::default()
+        };
+        for (n, proxy, private) in [
+            (&net, None, true),
+            (&net, Some("socks5h://127.0.0.1:9050"), true),
+            (&private_net, None, false),
+        ] {
+            assert!(
+                fetch_via_browser_escalation_with_transport(url, &cfg, n, proxy, private)
+                    .await
+                    .is_err()
+            );
+        }
+        assert!(!bin.with_extension("calls").exists());
+        assert!(
+            fetch_via_browser_escalation(url, &cfg, &net)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(std::fs::read(bin.with_extension("calls")).unwrap(), b"x");
+    }
 
     #[cfg(unix)]
     #[tokio::test]
