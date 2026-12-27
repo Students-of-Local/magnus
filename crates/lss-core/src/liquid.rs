@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{LiquidConfig, NetworkConfig};
 use crate::error::{LssError, Result};
-use crate::http::build_client;
+use crate::http::{complete, service_client, service_json};
 use crate::types::SearchHit;
 
 /// Question definition for Liquid AI's `d1-Omni-2B` / `d1-2B` `/v1/systemone` API.
@@ -94,13 +94,13 @@ pub async fn check_health(cfg: &LiquidConfig) -> bool {
         timeout_secs: 3,
         ..Default::default()
     };
-    let Ok(client) = build_client(&net, None) else {
+    let Ok(client) = service_client(&net) else {
         return false;
     };
     let health_url = format!("{}/health", cfg.base_url.trim_end_matches('/'));
     matches!(
         client.get(&health_url).timeout(Duration::from_secs(3)).send().await,
-        Ok(r) if r.status().is_success()
+        Ok(r) if complete(&r)
     )
 }
 
@@ -112,7 +112,7 @@ pub async fn decide(req: &DecisionRequest, cfg: &LiquidConfig) -> Result<Decisio
         timeout_secs: cfg.timeout_secs.max(10),
         ..Default::default()
     };
-    let client = build_client(&net, None)?;
+    let client = service_client(&net)?;
 
     let endpoint = format!("{}/v1/systemone", cfg.base_url.trim_end_matches('/'));
     let mut builder = client
@@ -123,30 +123,11 @@ pub async fn decide(req: &DecisionRequest, cfg: &LiquidConfig) -> Result<Decisio
         builder = builder.bearer_auth(key);
     }
 
-    let resp = builder.send().await.map_err(|e| LssError::Upstream {
-        provider: "liquid_d1".to_string(),
-        message: format!(
-            "could not reach Liquid d1 at {endpoint}: {e}. Start locally with: llama-server -hf {} -b 8192 -ub 8192",
-            cfg.model
-        ),
+    let resp = builder.send().await.map_err(|_| LssError::Upstream {
+        provider: "liquid_d1".into(),
+        message: "Check the configured decision service".into(),
     })?;
-
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(LssError::Upstream {
-            provider: "liquid_d1".to_string(),
-            message: format!(
-                "HTTP {status} from {endpoint}: {}",
-                body.chars().take(300).collect::<String>()
-            ),
-        });
-    }
-
-    let raw: Value = resp.json().await.map_err(|e| LssError::Parse {
-        source_name: "liquid_d1".to_string(),
-        message: e.to_string(),
-    })?;
+    let raw = service_json(resp, "liquid_d1", net.max_body_bytes).await?;
 
     Ok(DecisionResponse {
         model: cfg.model.clone(),

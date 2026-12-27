@@ -351,6 +351,160 @@ async fn liquid_d1_systemone_multimodal_and_rerank() {
 }
 
 #[tokio::test]
+async fn configured_services_ignore_proxy_environment_and_do_not_replay_redirects() {
+    use lss_core::{crawl::browser::fetch_via_browser_escalation, vector};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    let Ok(port) = std::env::var("LSS_TEST_RELAY_PORT") else {
+        let bad = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = bad.local_addr().unwrap().port().to_string();
+        let route = format!("http://127.0.0.1:{port}");
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "configured_services_ignore_proxy_environment_and_do_not_replay_redirects",
+            ])
+            .env("LSS_TEST_RELAY_PORT", &port)
+            .env("http_proxy", &route)
+            .env("HTTP_PROXY", &route)
+            .env("all_proxy", &route)
+            .env("ALL_PROXY", &route)
+            .env("NO_PROXY", "")
+            .env("no_proxy", "")
+            .kill_on_drop(true)
+            .output();
+        let run = async {
+            let (conn, _) = bad.accept().await.unwrap();
+            drop(conn);
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(200), bad.accept())
+                    .await
+                    .is_err()
+            );
+        };
+        let (output, ()) = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            tokio::join!(output, run)
+        })
+        .await
+        .unwrap();
+        let output = output.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), bad.accept())
+                .await
+                .is_err()
+        );
+        return;
+    };
+    let proxy = format!("http://127.0.0.1:{}", port.parse::<u16>().unwrap());
+    let writes = Arc::new(AtomicUsize::new(0));
+    let counter = writes.clone();
+    let dest = proxy.clone();
+    let listener = start_test_server(Router::new().fallback(
+        move |method: axum::http::Method, uri: axum::http::Uri| {
+            let dest = dest.clone();
+            if method == axum::http::Method::PUT {
+                counter.fetch_add(1, SeqCst);
+            }
+            async move {
+                let status = match uri.path().split('/').nth(1).unwrap() {
+                    "auth" => StatusCode::UNAUTHORIZED,
+                    "fail" => StatusCode::INTERNAL_SERVER_ERROR,
+                    "missing" if method == axum::http::Method::GET => StatusCode::NOT_FOUND,
+                    "redirect" => StatusCode::TEMPORARY_REDIRECT,
+                    _ => StatusCode::OK,
+                };
+                (status, [("location", dest)], "response-sentinel")
+            }
+        },
+    ))
+    .await;
+    let host = format!("http://{listener}");
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    cfg.network.max_redirects = 0;
+    cfg.network.timeout_secs = 2;
+    let control = build_client(&cfg.network, Some(&proxy)).unwrap();
+    assert!(control.get(&host).send().await.is_err());
+    let _web = build_client(&cfg.network, None).unwrap();
+    let base = format!("{host}/redirect/endpoint-sentinel");
+    cfg.browser.browserless_url = Some(base.clone());
+    cfg.browser.auto_detect_local = false;
+    cfg.liquid.base_url = base.clone();
+    cfg.qdrant.url = Some(base.clone());
+    cfg.qdrant.embed_url = Some(base);
+    let query = "query-sentinel";
+    let decision = DecisionRequest {
+        state: json!(query),
+        images: vec![],
+        files: vec![],
+        questions: BTreeMap::new(),
+    };
+    let input = tempfile::tempdir().unwrap();
+    let file = input.path().join("public.txt");
+    std::fs::write(&file, query).unwrap();
+    let check = |e: LssError| assert!(!format!("{e:?} {e}").contains("sentinel"));
+    check(
+        vector::recall_from_qdrant(query, None, None, 2, &cfg)
+            .await
+            .unwrap_err(),
+    );
+    cfg.qdrant.embed_url = None;
+    for path in ["redirect", "auth", "fail"] {
+        let base = format!("{host}/{path}/endpoint-sentinel");
+        cfg.qdrant.url = Some(base.clone());
+        cfg.liquid.base_url = base.clone();
+        cfg.browser.browserless_url = Some(base);
+        assert!(!vector::check_qdrant_health(&cfg.qdrant).await);
+        assert!(!liquid::check_health(&cfg.liquid).await);
+        check(liquid::decide(&decision, &cfg.liquid).await.unwrap_err());
+        check(
+            fetch_via_browser_escalation(
+                "https://example.org/query-sentinel",
+                &cfg.browser,
+                &cfg.network,
+            )
+            .await
+            .unwrap_err(),
+        );
+        check(
+            vector::recall_from_qdrant(query, None, None, 2, &cfg)
+                .await
+                .unwrap_err(),
+        );
+        check(
+            vector::index_target_into_qdrant(
+                file.to_str().unwrap(),
+                None,
+                &cfg,
+                None,
+                &Default::default(),
+            )
+            .await
+            .unwrap_err(),
+        );
+        assert_eq!(writes.load(SeqCst), 0);
+    }
+    cfg.qdrant.url = Some(format!("{host}/missing"));
+    vector::index_target_into_qdrant(
+        file.to_str().unwrap(),
+        None,
+        &cfg,
+        None,
+        &Default::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(writes.load(SeqCst), 2);
+}
+
+#[tokio::test]
 async fn searxng_fails_over_from_dead_instance_to_healthy_instance() {
     let app = Router::new().route(
         "/search",

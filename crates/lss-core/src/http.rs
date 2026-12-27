@@ -223,10 +223,58 @@ pub fn build_client_with_privacy(
     proxy_url: Option<&str>,
     private_mode: bool,
 ) -> Result<Client> {
+    pooled(net, proxy_url, private_mode, false)
+}
+
+// Service endpoints receive page addresses, query text or document fragments.
+// They are chosen by the operator. An inherited proxy is a different recipient.
+pub(crate) fn service_client(net: &NetworkConfig) -> Result<Client> {
+    let mut service = net.clone();
+    service.allow_private_urls = true;
+    service.max_redirects = 0;
+    pooled(&service, None, net.private_mode, true)
+}
+
+pub(crate) fn complete(response: &reqwest::Response) -> bool {
+    response.status().is_success()
+        && response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+        && !response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE)
+}
+
+pub(crate) async fn service_json(
+    mut response: reqwest::Response,
+    provider: &str,
+    cap: usize,
+) -> Result<serde_json::Value> {
+    let fail = || LssError::Upstream {
+        provider: provider.into(),
+        message: "Service response was incomplete, invalid or too large".into(),
+    };
+    if !complete(&response) || response.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(fail());
+    }
+    let mut bytes = Vec::new();
+    while let Some(part) = response.chunk().await.map_err(|_| fail())? {
+        if part.len() > cap - bytes.len() {
+            return Err(fail());
+        }
+        bytes.extend_from_slice(&part);
+    }
+    serde_json::from_slice(&bytes).map_err(|_| fail())
+}
+
+fn pooled(
+    net: &NetworkConfig,
+    proxy_url: Option<&str>,
+    private_mode: bool,
+    service: bool,
+) -> Result<Client> {
     let via_tor = proxy_url.is_some_and(|p| p.starts_with("socks5h://"));
     let automatic = AUTOMATIC_READ.try_with(|_| ()).is_ok();
     let pool_key = format!(
-        "{automatic}|{}|{}|{}|{}|{}|{}|{}",
+        "{service}|{automatic}|{}|{}|{}|{}|{}|{}|{}",
         net.timeout_secs,
         net.max_redirects,
         net.allow_private_urls,
@@ -290,6 +338,10 @@ pub fn build_client_with_privacy(
         .gzip(true)
         .brotli(true)
         .deflate(true);
+
+    if service {
+        builder = builder.no_proxy().redirect(redirect::Policy::none());
+    }
 
     // Attach connect-time SSRF/DNS-rebinding guard for all non-private clients.
     if !allow_private {

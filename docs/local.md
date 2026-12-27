@@ -55,6 +55,10 @@ Use ASCII DNS hosts, including punycode, and HTTP or HTTPS URLs without credenti
 
 Pipe 1 to 12 records as one UTF-8 JSON object, up to 256 KiB and 16 container levels deep. Reports over 32 KiB fail. Split a large request before retrying. The command discards version strings and page paths. Use only public labels and package names you intend to share.
 
+## Keep service requests on the selected route
+
+Configured renderers, the decision model, Qdrant and its embedding service connect directly. They ignore environment proxies and refuse redirects. Ordinary web proxy settings are separate. Choose a trusted endpoint before sending pages, files or queries. When you configure embeddings, a failed embedding call stops indexing or recall. Leave the embedding URL unset for sparse search only. Qdrant collection creation requires a missing collection response.
+
 ## Read a handwritten page with a local vision model
 
 Use a trusted reader that already serves an OpenAI-compatible chat endpoint on this computer. Set the model ID to the name the reader serves. This example uses [PaddleOCR-VL-1.8](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8-GGUF).

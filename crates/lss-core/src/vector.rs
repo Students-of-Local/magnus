@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Config, NetworkConfig, QdrantConfig};
 use crate::error::{LssError, Result};
-use crate::http::build_client;
+use crate::http::{complete, service_client, service_json};
 use crate::ingest::{IngestOptions, ingest_target};
 use crate::proxy::ProxyPool;
 use crate::security::{UNTRUSTED_DATA_NOTICE, sanitize_external_text};
@@ -56,7 +56,7 @@ pub async fn check_qdrant_health(cfg: &QdrantConfig) -> bool {
         timeout_secs: 3,
         ..Default::default()
     };
-    let Ok(client) = build_client(&net, None) else {
+    let Ok(client) = service_client(&net) else {
         return false;
     };
     let base = base.trim_end_matches('/');
@@ -68,7 +68,7 @@ pub async fn check_qdrant_health(cfg: &QdrantConfig) -> bool {
             req = req.header("api-key", key);
         }
         if let Ok(resp) = req.send().await
-            && resp.status().is_success()
+            && complete(&resp)
         {
             return true;
         }
@@ -96,18 +96,16 @@ pub async fn index_target_into_qdrant(
     let doc = ingest_target(target, cfg, proxy_pool, &full_ingest).await?;
     if doc.chunks.is_empty() {
         return Err(LssError::Parse {
-            source_name: target.to_string(),
+            source_name: "index input".into(),
             message: "document yielded zero text chunks to index".to_string(),
         });
     }
 
-    let mut net = cfg.network.clone();
-    net.allow_private_urls = true;
-    let client = build_client(&net, None)?;
+    let client = service_client(&cfg.network)?;
 
     // Optional dense embeddings if LSS_EMBED_URL is configured (e.g. llama-server --embeddings).
     let texts: Vec<String> = doc.chunks.iter().map(|c| c.text.clone()).collect();
-    let dense_vecs = fetch_embeddings_batch(&client, &cfg.qdrant, &texts).await;
+    let dense_vecs = embeddings(&client, cfg, &texts).await?;
     let dense_dim = dense_vecs
         .as_ref()
         .and_then(|v| v.first())
@@ -157,16 +155,15 @@ pub async fn index_target_into_qdrant(
     if let Some(key) = cfg.qdrant.api_key.as_deref().filter(|s| !s.is_empty()) {
         req = req.header("api-key", key);
     }
-    let resp = req.send().await.map_err(|e| LssError::Upstream {
+    let resp = req.send().await.map_err(|_| LssError::Upstream {
         provider: "qdrant".to_string(),
-        message: format!("failed to upsert points into Qdrant: {e}"),
+        message: "failed to upsert points into Qdrant".into(),
     })?;
-    if !resp.status().is_success() {
+    if !complete(&resp) {
         let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
         return Err(LssError::Upstream {
             provider: "qdrant".to_string(),
-            message: format!("Qdrant upsert HTTP {status}: {body}"),
+            message: format!("Qdrant upsert HTTP {status}"),
         });
     }
 
@@ -198,13 +195,11 @@ pub async fn recall_from_qdrant(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(&cfg.qdrant.collection);
 
-    let mut net = cfg.network.clone();
-    net.allow_private_urls = true;
-    let client = build_client(&net, None)?;
+    let client = service_client(&cfg.network)?;
 
     let (indices, values) = text_to_sparse_bm25(query);
-    let dense_q = fetch_embeddings_batch(&client, &cfg.qdrant, &[query.to_string()])
-        .await
+    let dense_q = embeddings(&client, cfg, &[query.to_string()])
+        .await?
         .and_then(|mut v| v.pop());
     let hybrid_dense = dense_q.is_some();
 
@@ -251,23 +246,11 @@ pub async fn recall_from_qdrant(
     if let Some(key) = cfg.qdrant.api_key.as_deref().filter(|s| !s.is_empty()) {
         req = req.header("api-key", key);
     }
-    let resp = req.send().await.map_err(|e| LssError::Upstream {
+    let resp = req.send().await.map_err(|_| LssError::Upstream {
         provider: "qdrant".to_string(),
-        message: format!("Qdrant query failed: {e}"),
+        message: "Qdrant query failed".into(),
     })?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err_body = resp.text().await.unwrap_or_default();
-        return Err(LssError::Upstream {
-            provider: "qdrant".to_string(),
-            message: format!("Qdrant query HTTP {status}: {err_body}"),
-        });
-    }
-
-    let val: Value = resp.json().await.map_err(|e| LssError::Parse {
-        source_name: "qdrant".to_string(),
-        message: e.to_string(),
-    })?;
+    let val = service_json(resp, "qdrant", cfg.network.max_body_bytes).await?;
 
     let points = val
         .get("result")
@@ -347,10 +330,16 @@ async fn ensure_collection(
     if let Some(key) = api_key.filter(|s| !s.is_empty()) {
         check = check.header("api-key", key);
     }
-    if let Ok(resp) = check.send().await
-        && resp.status().is_success()
-    {
+    let unavailable = || LssError::Upstream {
+        provider: "qdrant".into(),
+        message: "Collection check failed".into(),
+    };
+    let response = check.send().await.map_err(|_| unavailable())?;
+    if complete(&response) {
         return Ok(());
+    }
+    if response.status() != reqwest::StatusCode::NOT_FOUND {
+        return Err(unavailable());
     }
 
     let mut body = json!({
@@ -373,11 +362,11 @@ async fn ensure_collection(
     if let Some(key) = api_key.filter(|s| !s.is_empty()) {
         create = create.header("api-key", key);
     }
-    let resp = create.send().await.map_err(|e| LssError::Upstream {
+    let resp = create.send().await.map_err(|_| LssError::Upstream {
         provider: "qdrant".to_string(),
-        message: format!("failed to create Qdrant collection '{collection}': {e}"),
+        message: "failed to create Qdrant collection".into(),
     })?;
-    if !resp.status().is_success() && resp.status().as_u16() != 409 {
+    if !complete(&resp) {
         return Err(LssError::Upstream {
             provider: "qdrant".to_string(),
             message: format!("Qdrant create collection HTTP {}", resp.status()),
@@ -386,10 +375,33 @@ async fn ensure_collection(
     Ok(())
 }
 
+async fn embeddings(
+    client: &Client,
+    cfg: &Config,
+    texts: &[String],
+) -> Result<Option<Vec<Vec<f32>>>> {
+    if cfg
+        .qdrant
+        .embed_url
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return Ok(None);
+    }
+    fetch_embeddings_batch(client, &cfg.qdrant, texts, cfg.network.max_body_bytes)
+        .await
+        .map(Some)
+        .ok_or_else(|| LssError::Upstream {
+            provider: "embeddings".into(),
+            message: "Configured embeddings unavailable or incomplete".into(),
+        })
+}
+
 async fn fetch_embeddings_batch(
     client: &Client,
     cfg: &QdrantConfig,
     texts: &[String],
+    cap: usize,
 ) -> Option<Vec<Vec<f32>>> {
     let embed_url = cfg.embed_url.as_deref()?.trim();
     if embed_url.is_empty() || texts.is_empty() {
@@ -411,10 +423,10 @@ async fn fetch_embeddings_batch(
         req = req.bearer_auth(key);
     }
     let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
+    if !complete(&resp) {
         return None;
     }
-    let val: Value = resp.json().await.ok()?;
+    let val = service_json(resp, "embeddings", cap).await.ok()?;
     let arr = val.get("data")?.as_array()?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
@@ -422,9 +434,13 @@ async fn fetch_embeddings_batch(
             .get("embedding")?
             .as_array()?
             .iter()
-            .filter_map(|n| n.as_f64().map(|f| f as f32))
-            .collect();
-        if vec.is_empty() {
+            .map(|n| n.as_f64().map(|f| f as f32).filter(|v| v.is_finite()))
+            .collect::<Option<_>>()?;
+        if vec.is_empty()
+            || out
+                .first()
+                .is_some_and(|first: &Vec<f32>| first.len() != vec.len())
+        {
             return None;
         }
         out.push(vec);
