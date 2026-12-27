@@ -164,6 +164,17 @@ async fn handwriting_uses_one_local_request_and_no_fallback() {
 #[test]
 fn bytes_find_overlaps_and_reopen_the_exact_stream() {
     let raw = b"ababa";
+    for bad in ["6 1", "6162 61", "61  62", "61 6261"] {
+        assert_eq!(same_json(&["bytes", "hex", bad], raw, 1)["ok"], false);
+    }
+    for flag in ["--from", "--to", "--limit"] {
+        let args = ["bytes", "view", "0", "--length", "1", flag, "1"];
+        assert_eq!(same_json(&args, raw, 1)["ok"], false);
+    }
+    assert_eq!(
+        same_json(&["bytes", "view", "0", "--length", "1"], raw, 0)["hex"],
+        "61"
+    );
     let found = same_json(&["bytes", "hex", "61 62 61", "--limit", "1"], raw, 0);
     assert_eq!(found["width"], 3);
     assert_eq!(found["size"], 5);
@@ -262,4 +273,114 @@ fn closed_binary_reader_fails_quietly() {
         assert_eq!(res.status.code(), Some(1));
         assert!(res.stderr.is_empty());
     }
+}
+
+#[test]
+fn fields_preserve_byte_order_and_exact_integer_strings() {
+    let data = [0x81, 0xff, 0, 0, 0, 0, 0, 0, 0, 0x80];
+    let found = same_json(
+        &[
+            "bytes",
+            "fields",
+            "2:i64le,0:u16be,0:u16le:4:8,0:i8,2:u64le:0:64,0:u16be",
+        ],
+        &data,
+        0,
+    );
+    let rows = found["fields"].as_array().unwrap();
+    assert_eq!(rows[0]["value"], "-9223372036854775808");
+    assert_eq!(rows[1], rows[5]);
+    assert_eq!(rows[1]["value"], "33279");
+    assert_eq!(rows[2]["hex"], "81ff");
+    assert_eq!(rows[2]["value"], "248");
+    assert_eq!(rows[2]["lsb"], 4);
+    assert_eq!(rows[2]["width"], 8);
+    assert_eq!(rows[3]["value"], "-127");
+    assert_eq!(rows[4]["value"], "9223372036854775808");
+    let sha = found["sha256"].as_str().unwrap();
+    let req = ["bytes", "fields", "0:u8", "--expect", sha];
+    assert_eq!(same_json(&req, &data, 0)["fields"][0]["value"], "129");
+    assert!(same_json(&req, &data[..9], 1).get("fields").is_none());
+}
+
+#[test]
+fn fields_return_signed_zero_and_preserve_nan_payloads() {
+    let mut raw = vec![0; (1 << 18) - 1];
+    for n in [
+        0xff800000_u32,
+        0x7f800000,
+        0x7fc00001,
+        0x80000000,
+        0x3fc00000,
+    ] {
+        raw.extend(n.to_be_bytes());
+    }
+    let result = same_json(
+        &[
+            "bytes",
+            "fields",
+            "0x3ffff:f32be,262147:f32be,262151:f32be,262155:f32be,262159:f32be",
+        ],
+        &raw,
+        0,
+    );
+    let rows = result["fields"].as_array().unwrap();
+    for (row, n) in rows.iter().zip(["-inf", "inf", "NaN", "-0.0", "1.5"]) {
+        assert_eq!(row["value"], n);
+    }
+    assert_eq!(rows[2]["hex"], "7fc00001");
+    let max = ["0:f64le"; 64].join(",");
+    let result = same_json(&["bytes", "fields", &max], &1_u64.to_le_bytes(), 0);
+    assert!(result.to_string().len() < 32 * 1024);
+    assert_eq!(result["fields"].as_array().unwrap().len(), 64);
+    assert_eq!(
+        result["fields"][63]["value"]
+            .as_str()
+            .unwrap()
+            .parse::<f64>()
+            .unwrap()
+            .to_bits(),
+        1
+    );
+    assert!(
+        same_json(&["bytes", "fields", &format!("{max},0:u8")], &[0; 8], 1)
+            .get("fields")
+            .is_none()
+    );
+}
+
+#[test]
+fn fields_fail_without_decoded_prefixes() {
+    for request in [
+        "0:u64",
+        "0:u8le",
+        "0:i8:0:1",
+        "0:f32le:1:3",
+        "0:u16be:8:9",
+        "0:u8:0:0",
+        "0:u8:1",
+        "0:u8:1:2:3",
+        "0:u8:18446744073709551615:1",
+        "0:u64le:1:18446744073709551615",
+        "18446744073709551615:u8",
+        "0:u8,1:u64be",
+        "0:u8,PRIVATE",
+        "0:u8,",
+        "0:u8, 0:u8",
+    ] {
+        let val = same_json(&["bytes", "fields", request], &[0; 8], 1);
+        assert!(!val.to_string().contains("PRIVATE") && val.get("fields").is_none());
+    }
+    for flag in ["--length", "--from", "--to", "--limit"] {
+        assert!(
+            same_json(&["bytes", "fields", "0:u8", flag, "1"], &[0], 1)
+                .get("fields")
+                .is_none()
+        );
+    }
+    assert!(
+        same_json(&["bytes", "fields", "0:u8"], &[], 1)
+            .get("fields")
+            .is_none()
+    );
 }
