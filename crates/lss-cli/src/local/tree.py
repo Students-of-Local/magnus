@@ -247,8 +247,9 @@ def main():
     sys.stdout.buffer.write(result+b"\n")
 
 
-try:
-    main()
-except Exception:
-    print('{"error":"Check tree input, encoding, request and size limits in docs/local.md."}')
-    sys.exit(2)
+if sys.argv[0] != "lss local places":
+    try:
+        main()
+    except Exception:
+        print('{"error":"Check tree input, encoding, request and size limits in docs/local.md."}')
+        sys.exit(2)

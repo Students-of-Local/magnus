@@ -334,6 +334,24 @@ Search matches consecutive whole words within one field, ignoring case, accents,
 - Check `sha256` before combining pages. `matched` counts the whole request. When `more` is true, pass `next` as `--after` on identical input. The default `--limit` is 20, allowed range 1 to 50. Each response fits 32 KiB. Keep every page for a complete export.
 - Use UTF-8 or BOM-marked UTF-16. GEDZIP takes one UTF-8 `gedcom.ged` at the root, stored or deflated. Attachments are never extracted. Limits include 32 MiB each for input and decoded tree bytes, 4096 ZIP entries, 1 MiB central directory, 500,000 physical lines, 4096 characters per line and 7500 UTF-8 bytes per joined field. Use levels 0 to 31, uppercase tags up to 32 characters, unique record IDs up to 96 characters inside `@`, up to 256 places per event and 512 bytes of source event types. Convert legacy ANSEL exports to UTF-8 first. The reader checks structure and size limits. Use a GEDCOM validator for full schema checks.
 
+### Search a whole family map
+
+A large export can span many map pages. To search all its recorded locations at once, index the original export on Linux or macOS with Python 3.11 or newer. Keep the databases and receipts in a private folder. Use a separate folder for each export.
+
+```sh
+mkdir -m 700 atlas
+ms local places index-tree atlas/events.db < family.ged
+ms local places index-registers atlas/coverage.db < family.ged
+printf '%s\n' '{"latitude":10,"longitude":179.99,"radius_km":3}' |
+  ms local places find atlas/events.db
+```
+
+Both imports accept GEDCOM and GEDZIP. Save the receipt, including the input `sha256`, layer, indexed count and any missing or conflicting locations. Each database contains one layer. The event index keeps the event tag as `kind`. The register index uses `source`. A register location can guide the search for records. It does not place a person there.
+
+For a hit on line 270 run `ms local tree --map --after 269 --limit 1 < family.ged`. Use `--source-map` for register coverage. Confirm the same digest and physical `line`, then check the record ID, dates and original coordinates. The index stores the place label, event tag, coordinates and source line. It omits names from other fields. The labels can still contain private details.
+
+Use a fresh destination. The import rejects an empty layer, a malformed tail, extra space around a place name, or any mapped point that exceeds [place limits](#find-nearby-places-offline). Keep the original to inspect such cases with `local tree`. No partial database is published.
+
 ## Find family and household leads
 
 Give `ms local genealogy` a JSON line and a CSV on standard input. It runs locally without a database or account. Use only authorized exports. Keep the request, the original and the response in a private workspace.
