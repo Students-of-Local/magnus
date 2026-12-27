@@ -533,7 +533,7 @@ ms search "dataset ylecun/mnist | test parquet" --sources builtin:hf:files --jso
 ms search "space gradio/hello_world | app.py" --sources builtin:hf:files --json
 ~~~
 
-Try `train_00000 parquet` to find a shard named `mnist/train-00000-of-00001.parquet`. Literal matches rank first. For words joined by hyphens or underscores, the filter also tries adjacent whole words separated by spaces, underscores or hyphens. It keeps folder and dot boundaries intact.
+Try `train_00000 parquet` to find a shard named `mnist/train-00000-of-00001.parquet`. Exact case-sensitive paths and filenames rank ahead of case-insensitive matches. A shorter shard number does not match part of a longer one. For words joined by hyphens or underscores, the filter also tries adjacent whole words separated by spaces, underscores or hyphens. It keeps folder and dot boundaries intact.
 
 The Hub receives the repository and optional 40-character lowercase commit. The command filters the returned paths locally, preferring an exact path and then an exact filename. Results include the revision, a pinned file page and `meta.bytes`. The Hub supplies any `reported_sha256` and `repository_licenses`. Verify the downloaded bytes and check the terms for that file separately.
 

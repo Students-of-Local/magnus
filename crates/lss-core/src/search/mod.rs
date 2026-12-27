@@ -2371,6 +2371,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hub_files_require_a_single_bounded_request() {
+        let mut cfg = Config::default();
+        let source = discovery::hub::FILES;
+        cfg.network.max_body_bytes = usize::MAX;
+        cfg.network.max_redirects = 5;
+        cfg.network.allow_private_urls = true;
+        reference_limits(source, &mut cfg.network);
+        assert_eq!(cfg.network.max_body_bytes, 2_000_000);
+        assert_eq!(cfg.network.max_redirects, 0);
+        assert!(!cfg.network.allow_private_urls);
+        for flag in 0..3 {
+            let opts = SearchOptions {
+                sources: vec![source.into()],
+                time_range: (flag == 0).then(|| "day".into()),
+                with_highlights: flag == 1,
+                rerank_with_liquid: flag == 2,
+                ..Default::default()
+            };
+            assert!(matches!(
+                meta_search("dataset org/public", &cfg, None, &opts).await,
+                Err(crate::error::LssError::InvalidArgument { .. })
+            ));
+        }
+    }
+
+    #[tokio::test]
     async fn frontier_only_uses_public_sources_and_rejects_mixed_research_before_io() {
         let raw = vec![" BUILTIN:frontier ".to_string()];
         assert!(frontier::selected(&raw));

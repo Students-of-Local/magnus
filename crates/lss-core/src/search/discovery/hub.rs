@@ -5,6 +5,7 @@ use std::sync::LazyLock;
 
 pub(super) const PREFIX: &str = "builtin:hf:";
 mod files;
+pub(super) use files::decode as decode_files;
 pub(crate) const FILES: &str = "builtin:hf:files";
 pub(crate) const BODY_LIMIT: usize = 2_000_000;
 const SAMPLE: usize = 30;
@@ -61,9 +62,6 @@ fn repo_name(id: &str) -> bool {
 }
 
 pub(super) fn parse(source: &str, kind: &str, query: &str, data: &Value) -> Option<Vec<SearchHit>> {
-    if kind == "files" {
-        return files::parse(source, query, data);
-    }
     let items = data.as_array()?;
     if items.len() > SAMPLE {
         return None;

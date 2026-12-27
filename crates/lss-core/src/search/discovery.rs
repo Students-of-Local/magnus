@@ -293,8 +293,11 @@ pub(super) async fn search_with_index(
 }
 
 fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<Vec<SearchHit>> {
-    if source == hub::FILES && body.len() > hub::BODY_LIMIT {
-        return None;
+    if source == hub::FILES {
+        if body.len() > hub::BODY_LIMIT {
+            return None;
+        }
+        return hub::decode_files(source, query, body);
     }
     if source == rights::SOURCE {
         return rights::decode(query, body);

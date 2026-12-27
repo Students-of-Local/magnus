@@ -1,5 +1,6 @@
 //! Look up a public repository once. File filters never go into the Hub request.
 use super::{SearchHit, Url, Value, hit, json, repo_name};
+use serde::Deserialize;
 use std::collections::HashSet;
 
 const MAX_FILES: usize = 10_000;
@@ -15,7 +16,7 @@ struct FileQuery<'a> {
     kind: &'static str,
     repo: &'a str,
     revision: Option<&'a str>,
-    filter: String,
+    filter: &'a str,
 }
 
 impl<'a> FileQuery<'a> {
@@ -48,11 +49,11 @@ impl<'a> FileQuery<'a> {
             Some((repo, sha)) if digest(sha, 40) => (repo, Some(sha)),
             _ => return None,
         };
-        (repo.contains('/') && repo_name(repo)).then(|| Self {
+        (repo.contains('/') && repo_name(repo)).then_some(Self {
             kind,
             repo,
             revision,
-            filter: filter.to_lowercase(),
+            filter,
         })
     }
 }
@@ -88,8 +89,8 @@ fn safe_path(name: &str) -> bool {
     let hidden = |c: char| {
         c.is_control()
             || matches!(c,
-        '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' |
-        '\u{2060}'..='\u{2069}' | '\u{feff}')
+        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' |
+        '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
     };
     name.len() <= 384
         && !name.contains(['\\', '%', '?', '#', ':'])
@@ -125,23 +126,75 @@ fn variant(name: &str, parts: &[&str]) -> bool {
     })
 }
 
-pub(super) fn parse(source: &str, q: &str, data: &Value) -> Option<Vec<SearchHit>> {
+// Deserialize identity, access and file fields directly so duplicate keys are errors.
+#[derive(Deserialize)]
+struct Listing {
+    id: String,
+    sha: String,
+    private: bool,
+    gated: bool,
+    disabled: bool,
+    error: Option<Value>,
+    #[serde(rename = "cardData")]
+    card: Option<Card>,
+    siblings: Vec<File>,
+}
+
+#[derive(Deserialize)]
+struct Card {
+    #[serde(default)]
+    license: Value,
+}
+
+#[derive(Deserialize)]
+struct File {
+    rfilename: String,
+    size: u64,
+    #[serde(default, deserialize_with = "present_lfs")]
+    lfs: Option<Lfs>,
+}
+
+#[derive(Deserialize)]
+struct Lfs {
+    sha256: String,
+    size: u64,
+}
+
+fn present_lfs<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Lfs>, D::Error> {
+    Lfs::deserialize(d).map(Some)
+}
+
+fn contains_term(name: &str, term: &str) -> bool {
+    let bytes = name.as_bytes();
+    name.match_indices(term).any(|(i, _)| {
+        !(term.as_bytes()[0].is_ascii_digit() && i > 0 && bytes[i - 1].is_ascii_digit()
+            || term.as_bytes()[term.len() - 1].is_ascii_digit()
+                && bytes.get(i + term.len()).is_some_and(u8::is_ascii_digit))
+    })
+}
+
+pub(in crate::search::discovery) fn decode(
+    source: &str,
+    q: &str,
+    raw: &[u8],
+) -> Option<Vec<SearchHit>> {
     let plan = FileQuery::parse(q)?;
-    let sha = data["sha"].as_str()?;
-    let files = data["siblings"].as_array()?;
-    if files.len() > MAX_FILES
-        || data["id"] != plan.repo
-        || data["private"] != false
-        || data["gated"] != false
-        || data["disabled"] != false
+    let data: Listing = serde_json::from_slice(raw).ok()?;
+    let sha = data.sha.as_str();
+    if data.siblings.len() > MAX_FILES
+        || data.id != plan.repo
+        || data.error.is_some()
+        || data.private
+        || data.gated
+        || data.disabled
         || !digest(sha, 40)
         || plan.revision.is_some_and(|pin| pin != sha)
     {
         return None;
     }
-    let licenses = licenses(&data["cardData"]["license"])?;
-    let terms: Vec<_> = plan
-        .filter
+    let licenses = licenses(data.card.as_ref().map_or(&Value::Null, |c| &c.license))?;
+    let folded = plan.filter.to_lowercase();
+    let terms: Vec<_> = folded
         .split_whitespace()
         .map(|term| {
             let parts = if term.starts_with(['-', '_'])
@@ -159,15 +212,15 @@ pub(super) fn parse(source: &str, q: &str, data: &Value) -> Option<Vec<SearchHit
         .collect();
     let mut checked = HashSet::new();
     let mut hits = Vec::new();
-    for file in files {
-        let name = file["rfilename"].as_str()?;
-        let size = file["size"].as_u64()?;
+    for file in &data.siblings {
+        let name = file.rfilename.as_str();
+        let size = file.size;
         if !checked.insert(name) || size > MAX_SAFE_INTEGER || !safe_path(name) {
             return None;
         }
-        let lfs = if let Some(blob) = file.get("lfs") {
-            let hex = blob["sha256"].as_str()?;
-            if !digest(hex, 64) || blob["size"].as_u64()? != size {
+        let lfs = if let Some(blob) = &file.lfs {
+            let hex = blob.sha256.as_str();
+            if !digest(hex, 64) || blob.size != size {
                 return None;
             }
             Some(hex)
@@ -175,17 +228,21 @@ pub(super) fn parse(source: &str, q: &str, data: &Value) -> Option<Vec<SearchHit
             None
         };
         let lower = name.to_lowercase();
-        let rank = if lower == plan.filter {
+        let rank = if name == plan.filter {
             0
-        } else if lower.rsplit('/').next() == Some(plan.filter.as_str()) {
+        } else if name.rsplit('/').next() == Some(plan.filter) {
             1
-        } else if terms.iter().all(|(term, _)| lower.contains(*term)) {
+        } else if lower == folded {
             2
+        } else if lower.rsplit('/').next() == Some(folded.as_str()) {
+            3
+        } else if terms.iter().all(|(term, _)| contains_term(&lower, term)) {
+            4
         } else if terms
             .iter()
-            .all(|(term, parts)| lower.contains(*term) || variant(&lower, parts))
+            .all(|(term, parts)| contains_term(&lower, term) || variant(&lower, parts))
         {
-            3
+            5
         } else {
             continue;
         };
@@ -235,11 +292,65 @@ mod tests {
     use crate::http::FetchedBody;
     const Q: &str = "dataset org/public | test sample";
     const SHA: &str = "0123456789012345678901234567890123456789";
+    fn parse(source: &str, q: &str, data: &Value) -> Option<Vec<SearchHit>> {
+        decode(source, q, &serde_json::to_vec(data).ok()?)
+    }
+
     fn sample() -> Value {
         json!({"id":"org/public","sha":SHA,"private":false,"gated":false,"disabled":false,"cardData":{"license":["mit"]},
             "siblings":[{"rfilename":"train.parquet","size":80},
                         {"rfilename":"dir/test sample.parquet","size":93,"lfs":{"size":93,"sha256":"e".repeat(64)}}]})
     }
+    #[test]
+    fn prefer_original_spelling_and_complete_numbers() {
+        let mut d = sample();
+        d["siblings"] = json!([
+          {"rfilename":"MODEL.bin","size":1},{"rfilename":"model.bin","size":2},
+          {"rfilename":"a/Weights.bin","size":3},{"rfilename":"b/weights.bin","size":4},
+          {"rfilename":"mnist/train_00000-of-00001.parquet","size":5}]);
+        for (q, n) in [
+            ("model.bin", 2),
+            ("MODEL.bin", 1),
+            ("weights.bin", 4),
+            ("Weights.bin", 3),
+        ] {
+            let rows = parse("s", &format!("dataset org/public | {q}"), &d).unwrap();
+            assert_eq!(rows[0].meta["bytes"], n);
+        }
+        for q in ["train_0000 parquet", "0000 parquet", "0000-of"] {
+            assert!(
+                parse("s", &format!("dataset org/public | {q}"), &d)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn raw_metadata_conflicts_fail_closed() {
+        for (field, extra) in [
+            ("private", "true"),
+            ("size", "12"),
+            ("sha256", "null"),
+            ("license", "null"),
+        ] {
+            let key = format!(r#""{field}":"#);
+            let body = sample()
+                .to_string()
+                .replacen(&key, &format!("{key}{extra},{key}"), 1);
+            assert!(
+                crate::search::discovery::parse(
+                    super::super::FILES,
+                    Q,
+                    chrono::Utc::now(),
+                    body.as_bytes()
+                )
+                .is_none(),
+                "{field}"
+            );
+        }
+    }
+
     #[test]
     fn separator_variants_preserve_identity_and_boundaries() {
         let mut data = sample();
@@ -316,6 +427,7 @@ mod tests {
             assert!(parse("s", Q, &d).is_none());
         }
         for bad in [
+            "model\u{ad}.bin",
             "../link",
             "/abs",
             "dir//file",
