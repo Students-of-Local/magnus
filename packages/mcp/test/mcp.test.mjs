@@ -525,6 +525,21 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
           {...hit,url:url.replace("/42#", "/420#")}, {...hit,url:url+"?x"}, {...hit,source:"web"}] }));
         return;
       }
+      if (body.sources?.[0] === "builtin:cad") {
+        const prefix = "https://github.com/FreeCAD/FreeCAD-library/blob/" + "a".repeat(40) + "/";
+        const meta = { format: "stl", bytes: 85, blob_sha: "b".repeat(40) };
+        const hits = Array.from({length: 5}, (_, i) => {
+          const name = "機".repeat(124) + i + " #.STL";
+          return {source:"builtin:cad", category:"cad_file", title:"Parts/" + name, meta,
+            url:prefix + "Parts/" + encodeURIComponent(name), snippet:"Listed part"};
+        });
+        const h = hits[0];
+        res.end(JSON.stringify({diagnostics:[{source:h.source,ok:true}], hits:[
+          {...h, title:"x.stl"}, {...h, url:h.url.replace("/blob/", "/raw/")}, {...h, source:"web"},
+          {...h, meta:{...meta, format:"step"}}, {...h, meta:{...meta, bytes:84}},
+          {...h, meta:{...meta, blob_sha:"bad"}}, {...h, category:"other"}, ...hits]}));
+        return;
+      }
       if (body.query === "serde-rs/json number" || body.query === "serde-rs/json  " + "x".repeat(200)) {
         const source = body.sources[0], pr = source === "builtin:prs";
         assert.deepEqual(body.sources, [pr ? "builtin:prs" : "builtin:tests"]);
@@ -934,6 +949,15 @@ test("compact config launches two bounded tools and reads one stable snapshot", 
       assert.equal(hits.length, 1);
       assert.equal(hits[0].license_url, "https://creativecommons.org/publicdomain/zero/1.0/");
       assert.equal(hits[0].rights_source,query.startsWith("video") ? "search_index" : "item_metadata");
+    }
+    const cad = await call("search", {kind:"cad",query:"機 ext:stl"});
+    assert.ok(cad.hits.length > 0 && cad.hits.length < 5);
+    assert.equal(cad.hits.length + cad.omitted, 12);
+    for (const [i,h] of cad.hits.entries()) {
+      assert.equal(h.title, "Parts/" + "機".repeat(124) + i + " #.STL");
+      assert.equal(h.format, "stl");
+      assert.equal(h.bytes, 85);
+      assert.equal(h.blob_sha, "b".repeat(40));
     }
     const beforeRepository = requests;
     for (const kind of ["prs", "tests"])
