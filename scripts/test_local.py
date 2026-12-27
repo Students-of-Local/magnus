@@ -315,6 +315,71 @@ def check_files(d, root, binary, private):
     assert genealogy(q, aliases+"Éva,1920,A,8,Oak,1\n")["more"]
     big = other + "".join(f"Éva,1920,A,{i},{'字'*160},{'字'*160}\n" for i in range(8))
     assert genealogy(q, big)["more"]
+    def places(op, data, db, fail=False):
+        p = subprocess.run([binary, "local", "places", op, db], input=data, cwd=root,
+                           env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable),
+                           capture_output=True, timeout=10)
+        assert bool(p.returncode) == fail and not p.stderr and b"PRIVATE" not in p.stdout, p
+        return json.loads(p.stdout)
+
+    folder = root/"points"
+    folder.mkdir(mode=0o700)
+    def index(op, data, count=1):
+        db = folder/(op+".db")
+        assert places("index-"+op,data,db) == {"indexed":count}
+        assert db.stat().st_mode & 0o077 == 0
+        places("index-"+op, data, db, fail=True)
+        req = {"latitude":10,"longitude":179.99,"radius_km":3,"query":"cafe"}
+        hit, = places("find", json.dumps(req).encode(), db)["hits"]
+        assert (hit["name"],hit["latitude"],hit["longitude"]) == ("Café & Pier",10,-179.99)
+        return hit
+
+    def invalid(op, *sources):
+        for data in sources:
+            target = folder/"PRIVATE.db"
+            assert set(places("index-"+op, data, target, fail=True)) == {"error"}
+            assert not target.exists()
+
+    geo = {"type":"FeatureCollection","features":[{"type":"Feature","geometry":{
+        "type":"Point","coordinates":[-179.99,10,17]},"properties":{
+        "name":"Café & Pier","region":"West","kind":"BIRT","record":"@I1@","line":24}}],
+        "matched":1,"after":0,"more":False}
+    raw = json.dumps(geo).encode()
+    for label in (b"NAME", b"title"):
+        assert places("index-geojson",raw.replace(b'"name"',b'"'+label+b'"'), root/label.decode()) == {"indexed":1}
+    hit = index("geojson",raw)
+    assert hit["line"] == 1 and hit["region"] == "West" and hit["kind"] == "BIRT"
+    invalid("geojson", raw + b" PRIVATE", raw.replace(b'"type":', b'"type":1, "type":',1),
+            raw.replace(b"Point",b"Polygon"), raw.replace(b"-179.99", b"-180.00000000000000001"),
+            raw.replace(b"-179.99",b"-0.00000000000000000000000000000000000000000000000000001e-990"),
+            raw.replace(b"-179.99",b"true"), raw.replace(b"17]",b"17, 18]"),
+            raw.replace(b"17]",b"NaN]"), raw.replace(b", 10, 17",b""),
+            raw.replace(b", 10,",b", 91,"), raw.replace(b", 10,",b", -179.99,"),
+            raw.replace(b"Caf",b"A"*257), raw[:-1]+b',"crs":{}}', b" "*(16*1024**2+1),
+            *(json.dumps(dict(geo, **change)).encode() for change in (
+                {"next":2},{"after":1},{"more":True},{"matched":2},{"more":0},
+                {"features":geo["features"]+[{}],"matched":2})))
+    gpx = ('<gpx xmlns="http://www.topografix.com/GPX/1/1"><wpt lat="10" lon="-179.99">'
+           '<extensions><name>PRIVATE</name></extensions><name>Café &amp; Pier</name>'
+           '<type>Stop</type></wpt><trk><name>PRIVATE</name></trk></gpx>').encode()
+    assert index("gpx",gpx)["kind"] == "Stop"
+    kml = ('<kml xmlns="http://www.opengis.net/kml/2.2"><Document><Folder><Placemark>'
+           '<ExtendedData><name>PRIVATE</name></ExtendedData><Point><coordinates>-179.99,10,22'
+           '</coordinates></Point><name>Café &amp; Pier</name></Placemark></Folder></Document></kml>').encode()
+    assert index("kml",kml)["line"] == 1
+    for op, xml in [("kml",kml), ("gpx",gpx)]:
+        invalid(op, xml[:-1], xml+b"PRIVATE", xml.replace(b"www.",b"other."),
+                xml.replace(b"<name>Caf",b"<name>two</name><name>Caf"),
+                xml.replace(b"<name>Caf",b"<name><x/>Caf"), xml.replace(b"-179.99",b"181"),
+                b'<!DOCTYPE x [<!ENTITY ext SYSTEM "file:///PRIVATE">]>'+xml,
+                b'<?xml version="1.0" encoding="ISO-8859-1"?>'+xml)
+    invalid("kml", kml.replace(b"</Point>",b"</Point><Point/>"),
+            kml.replace(b"</Point>",b"</Point><LineString/>"), kml.replace(b"10,22", b"10 0,22"),
+            kml.replace(b"10,22",b"10,PRIVATE"), kml.replace(b"<Folder>",b"<Folder>"*66))
+    invalid("gpx", gpx.replace(b"<wpt",b"<rtept").replace(b"</wpt",b"</rtept"),
+            gpx.replace(b'lat="10"',b'lat="10.000000000000000001"'))
+    assert len(list(folder.iterdir())) == 3
+
     def collect(name, raw, *args, fail=False, local=False, stdin=None):
         cmd = ["local", "dataset"] if local else ["collect"]
         run = subprocess.run([binary, "--config", private, *cmd, name, "--source", "study", *args],

@@ -23,7 +23,7 @@ pub enum Tool {
     Inspect,
     /// Run diff, integrate, series or factor on an expression in x with SymPy.
     Math,
-    /// Offline GPS. Use index/find/stream for places, roads/route for trips or trails/trail for GPX.
+    /// Offline GPS. Use index, index-geojson, index-gpx or index-kml, then find or stream. Also roads/route and trails/trail.
     Places,
     /// Compare publisher claims, hosting hints and declared dependencies from JSON stdin.
     Provenance,
