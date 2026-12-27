@@ -76,6 +76,27 @@ function usesRecords(sources?: string[]) {
   return sources?.some(group => /(?:^|,)\p{White_Space}*records:/iu.test(group));
 }
 
+interface SiteRoute {
+  privateMode?: boolean;
+  tor?: boolean;
+  useProxy?: boolean;
+}
+
+function siteRoute(mode: "map" | "crawl", route: SiteRoute) {
+  // An old server can ignore unknown fields on a public route. It cannot
+  // handle the private endpoint. Never retry that 404 on the public route.
+  const { privateMode = false, tor = false, useProxy = false } = route;
+  const flags = [];
+  if (privateMode) flags.push("--private");
+  if (tor) flags.push("--tor");
+  if (useProxy) flags.push("--proxy");
+  return {
+    endpoint: (privateMode || tor ? "/v1/private/" : "/v1/") + mode,
+    fields: { private_mode: privateMode, use_tor: tor, use_proxy: useProxy },
+    flags,
+  };
+}
+
 /**
  * Ultralightweight typed SDK calling the compiled Rust `lss` binary over `--json`
  * (or talking to `lss serve` over loopback HTTP when `serverUrl` is set).
@@ -238,6 +259,7 @@ export class LssClient {
       }
       const resp = await fetch(`${this.serverUrl}${endpoint}`, {
         method: "POST",
+        redirect: "error",
         headers,
         body: JSON.stringify(body),
         signal: controller.signal,
@@ -477,16 +499,17 @@ export class LssClient {
     return this.execJson<ScrapeResult>(args);
   }
 
-  async crawl(params: {
+  async crawl(params: SiteRoute & {
     url: string;
     depth?: number;
     maxPages?: number;
     include?: string;
     exclude?: string;
-    useProxy?: boolean;
   }): Promise<CrawlResponse> {
+    const route = siteRoute("crawl", params);
     if (this.serverUrl) {
-      return this.postHttp<CrawlResponse>("/v1/crawl", {
+      return this.postHttp<CrawlResponse>(route.endpoint, {
+        ...route.fields,
         url: params.url,
         max_depth: params.depth ?? 2,
         max_pages: params.maxPages ?? 15,
@@ -504,15 +527,16 @@ export class LssClient {
     ];
     if (params.include) args.push("--include", params.include);
     if (params.exclude) args.push("--exclude", params.exclude);
-    if (params.useProxy) args.push("--proxy");
+    args.push(...route.flags);
     return this.execJson<CrawlResponse>(args);
   }
 
-  async map(url: string, limit = 100): Promise<MapResponse> {
+  async map(url: string, limit = 100, options: SiteRoute = {}): Promise<MapResponse> {
+    const route = siteRoute("map", options);
     if (this.serverUrl) {
-      return this.postHttp<MapResponse>("/v1/map", { url, limit });
+      return this.postHttp<MapResponse>(route.endpoint, { url, limit, ...route.fields });
     }
-    return this.execJson<MapResponse>(["map", url, "--limit", String(limit)]);
+    return this.execJson<MapResponse>(["map", url, "--limit", String(limit), ...route.flags]);
   }
 
   async xSearch(

@@ -15,7 +15,7 @@ use lss_core::answer::{AnswerOptions, SimilarOptions, answer_query, find_similar
 use lss_core::cache;
 use lss_core::config::Config;
 use lss_core::crawl::{
-    CrawlOptions, ScrapeOptions, crawl_site, map_site, scrape_batch, scrape_url,
+    CrawlOptions, ScrapeOptions, crawl_site, map_site_with_options, scrape_batch, scrape_url,
 };
 use lss_core::debrid;
 use lss_core::download::{self, DownloadOptions};
@@ -258,6 +258,8 @@ Use lss local events models to see the offline model files and their checksums."
         url: String,
         #[arg(long, default_value_t = 100)]
         limit: usize,
+        #[arg(long)]
+        proxy: bool,
     },
 
     /// X recent search via official API. Individual post lookups can use third parties
@@ -1588,8 +1590,14 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Commands::Map { url, limit } => {
-            let res = map_site(&url, &cfg, limit).await?;
+        Commands::Map { url, limit, proxy } => {
+            let opts = ScrapeOptions {
+                private_mode: global_private,
+                use_tor: global_tor,
+                use_proxy: proxy,
+                ..Default::default()
+            };
+            let res = map_site_with_options(&url, &cfg, Some(&proxies), limit, &opts).await?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             } else {
@@ -2893,7 +2901,7 @@ async fn run(cli: Cli) -> Result<()> {
         },
 
         Commands::Serve { bind } => {
-            server::run_server(bind, cfg).await?;
+            server::run_server(bind, cfg, global_tor).await?;
         }
 
         Commands::Setup { force, mcp } => {

@@ -6,7 +6,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use lss_core::answer::{AnswerOptions, SimilarOptions, answer_query, find_similar};
 use lss_core::config::Config;
-use lss_core::crawl::{CrawlOptions, ScrapeOptions, crawl_site, map_site, scrape_url};
+use lss_core::crawl::{CrawlOptions, ScrapeOptions, crawl_site, map_site_with_options, scrape_url};
 use lss_core::debrid;
 use lss_core::error::LssError;
 use lss_core::extract::{ExtractOptions, extract_structured};
@@ -25,12 +25,17 @@ use std::sync::Arc;
 
 #[derive(Clone)]
 struct AppState {
+    force_tor: bool,
     cfg: Arc<Config>,
     proxies: ProxyPool,
     auth_token: Option<Arc<String>>,
 }
 
-pub async fn run_server(bind: SocketAddr, cfg: Config) -> lss_core::error::Result<()> {
+pub async fn run_server(
+    bind: SocketAddr,
+    cfg: Config,
+    force_tor: bool,
+) -> lss_core::error::Result<()> {
     let auth_token = std::env::var("LSS_SERVER_TOKEN")
         .ok()
         .map(|s| s.trim().to_string())
@@ -52,6 +57,7 @@ pub async fn run_server(bind: SocketAddr, cfg: Config) -> lss_core::error::Resul
     let state = AppState {
         cfg: Arc::new(cfg),
         proxies,
+        force_tor,
         auth_token,
     };
 
@@ -62,8 +68,10 @@ pub async fn run_server(bind: SocketAddr, cfg: Config) -> lss_core::error::Resul
         .route("/v1/extract", post(api_extract))
         .route("/v1/research", post(api_research))
         .route("/v1/scrape", post(api_scrape))
-        .route("/v1/crawl", post(api_crawl))
-        .route("/v1/map", post(api_map))
+        .route("/v1/crawl", post(api_crawl::<false>))
+        .route("/v1/private/crawl", post(api_crawl::<true>))
+        .route("/v1/map", post(api_map::<false>))
+        .route("/v1/private/map", post(api_map::<true>))
         .route("/v1/x/search", post(api_x_search))
         .route("/v1/x/post", post(api_x_post))
         .route("/v1/x/thread", post(api_x_thread))
@@ -231,7 +239,7 @@ async fn api_search(
         source_timeout_ms: body.source_timeout_ms,
         no_cache: body.no_cache,
         private_mode: body.private_mode,
-        use_tor: body.use_tor,
+        use_tor: st.force_tor || body.use_tor,
         include_domains: body.include_domains,
         exclude_domains: body.exclude_domains,
         filetype: body.filetype,
@@ -286,7 +294,7 @@ async fn api_answer(
         exclude_domains: body.exclude_domains,
         use_proxy: body.use_proxy,
         private_mode: body.private_mode,
-        use_tor: body.use_tor,
+        use_tor: st.force_tor || body.use_tor,
         hidden_gems: true,
     };
     answer_query(&body.query, &st.cfg, Some(&st.proxies), &opts)
@@ -326,7 +334,7 @@ async fn api_similar(
         include_same_domain: body.include_same_domain,
         use_proxy: body.use_proxy,
         private_mode: body.private_mode,
-        use_tor: body.use_tor,
+        use_tor: st.force_tor || body.use_tor,
     };
     find_similar(&body.url, &st.cfg, Some(&st.proxies), &opts)
         .await
@@ -362,7 +370,7 @@ async fn api_extract(
         use_browser: body.use_browser,
         use_proxy: body.use_proxy,
         private_mode: body.private_mode,
-        use_tor: body.use_tor,
+        use_tor: st.force_tor || body.use_tor,
     };
     extract_structured(&body.url, &st.cfg, Some(&st.proxies), &opts)
         .await
@@ -419,7 +427,7 @@ async fn api_research(
         rerank_with_liquid: body.rerank,
         use_proxy: body.use_proxy,
         private_mode: body.private_mode,
-        use_tor: body.use_tor,
+        use_tor: st.force_tor || body.use_tor,
         use_browser: body.use_browser,
         max_markdown_chars: 16_000,
     };
@@ -473,7 +481,7 @@ async fn api_scrape(
         fallback_archive: body.fallback_archive,
         use_proxy: body.use_proxy,
         private_mode: body.private_mode,
-        use_tor: body.use_tor,
+        use_tor: st.force_tor || body.use_tor,
         max_markdown_chars: body.max_markdown_chars,
         include_raw_html: body.include_raw_html,
     };
@@ -483,8 +491,29 @@ async fn api_scrape(
         .map_err(err_resp)
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct SiteRoute {
+    private_mode: bool,
+    use_tor: bool,
+    use_proxy: bool,
+}
+
+impl SiteRoute {
+    fn options(&self, st: &AppState, private: bool) -> ScrapeOptions {
+        ScrapeOptions {
+            private_mode: private || self.private_mode,
+            use_tor: st.force_tor || self.use_tor,
+            use_proxy: self.use_proxy,
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct CrawlBody {
+    #[serde(flatten)]
+    route: SiteRoute,
     url: String,
     #[serde(default = "default_depth")]
     max_depth: usize,
@@ -503,11 +532,12 @@ fn default_max_pages() -> usize {
     15
 }
 
-async fn api_crawl(
+async fn api_crawl<const PRIVATE: bool>(
     State(st): State<AppState>,
     Json(body): Json<CrawlBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let opts = CrawlOptions {
+        scrape: body.route.options(&st, PRIVATE),
         max_depth: body.max_depth,
         max_pages: body.max_pages,
         include_prefix: body.include_prefix,
@@ -522,6 +552,8 @@ async fn api_crawl(
 
 #[derive(Deserialize)]
 struct MapBody {
+    #[serde(flatten)]
+    route: SiteRoute,
     url: String,
     #[serde(default = "default_map_limit")]
     limit: usize,
@@ -531,14 +563,20 @@ fn default_map_limit() -> usize {
     100
 }
 
-async fn api_map(
+async fn api_map<const PRIVATE: bool>(
     State(st): State<AppState>,
     Json(body): Json<MapBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    map_site(&body.url, &st.cfg, body.limit)
-        .await
-        .map(|r| Json(json!(r)))
-        .map_err(err_resp)
+    map_site_with_options(
+        &body.url,
+        &st.cfg,
+        Some(&st.proxies),
+        body.limit,
+        &body.route.options(&st, PRIVATE),
+    )
+    .await
+    .map(|r| Json(json!(r)))
+    .map_err(err_resp)
 }
 
 #[derive(Deserialize)]
@@ -804,7 +842,7 @@ async fn api_ingest(
         top_chunks: body.top_chunks,
         max_markdown_chars: body.max_markdown_chars,
         private_mode: body.private_mode,
-        use_tor: body.use_tor,
+        use_tor: st.force_tor || body.use_tor,
         use_proxy: body.use_proxy,
     };
     lss_core::ingest::ingest_target(&body.target, &st.cfg, Some(&st.proxies), &opts)
@@ -940,7 +978,7 @@ async fn api_index(
     let opts = lss_core::ingest::IngestOptions {
         chunk_tokens: body.chunk_tokens,
         private_mode: body.private_mode,
-        use_tor: body.use_tor,
+        use_tor: st.force_tor || body.use_tor,
         use_proxy: body.use_proxy,
         ..Default::default()
     };
@@ -993,6 +1031,7 @@ async fn unsupported_ocr_modes_fail_before_file_access() {
     let state = AppState {
         cfg: Arc::new(cfg),
         proxies,
+        force_tor: false,
         auth_token: None,
     };
     for mode in ["handwriting", "handwritng"] {

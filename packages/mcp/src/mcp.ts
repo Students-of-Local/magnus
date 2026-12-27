@@ -234,11 +234,13 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
       maxPages: z.number().int().min(1).max(100).optional().describe("Max pages or URLs (default 15)"),
       include: z.string().optional().describe("Optional URL path prefix to include"),
       exclude: z.string().optional().describe("Optional URL path prefix to exclude"),
-      useProxy: z.boolean().optional().describe("Route crawl through proxy pool"),
+      useProxy: z.boolean().optional().describe("Prefer a configured proxy for crawl or map. Allows direct access if unavailable."),
+      privateMode: z.boolean().optional().describe("Require Tor or a verified proxy. Ordinary proxies can use local DNS."),
+      tor: z.boolean().optional().describe("Require Tor SOCKS5h for remote DNS and site reads."),
     },
     async (args) => {
       if (args.mode === "map") {
-        const mapped = await client.map(args.url, args.maxPages ?? 100);
+        const mapped = await client.map(args.url, args.maxPages ?? 100, args);
         return {
           content: [{ type: "text", text: wrapUntrustedPayload(`map:${args.url}`, mapped) }],
         };
