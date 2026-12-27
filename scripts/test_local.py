@@ -946,6 +946,14 @@ def run(check):
 with ThreadPoolExecutor(max_workers=3) as pool:
     checks = (check_family_pages, check_places, check_board,
               check_records, check_files, check_collection)
+    # Keep a single list so a new check also runs in the copied CLI tests.
+    if sys.argv[2:]:
+        if sys.argv[2:] not in (["1/2"], ["2/2"]):
+            raise SystemExit("Expected 1/2 or 2/2")
+        start = 0 if sys.argv[2] == "1/2" else 1
+        checks = checks[start::2]
+    if not checks:
+        raise SystemExit("No checks selected")
     jobs = [pool.submit(run, check) for check in checks]
     for job in jobs:
         job.result()

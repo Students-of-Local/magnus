@@ -1831,14 +1831,17 @@ test("local table returns only requested cells and checks the whole export", asy
   run({schema:true},"SENTINEL".repeat(2500)+"\n",true);
 });
 
-test("copied CLI runs offline tools without a checkout", { skip: process.platform === "win32" }, async t => {
-  const { spawnSync } = await import("node:child_process");
-  const python = spawnSync("python3", ["-I", "-c", "import sys; print(int(sys.version_info >= (3,11)))"]);
-  if (python.stdout?.toString().trim() !== "1") return t.skip("Requires Python 3.11+");
-  const run = spawnSync("python3", ["-I", path.resolve(here, "../../../scripts/test_local.py"), resolveLssBinary()],
-    { timeout: 30000, encoding: "utf8" });
-  assert.equal(run.status, 0, run.stderr);
-});
+for (const part of ["1/2", "2/2"]) {
+  test(`copied CLI runs offline tools without a checkout (${part})`, { skip: process.platform === "win32" }, async t => {
+    const { spawnSync } = await import("node:child_process");
+    const python = spawnSync("python3", ["-I", "-c", "import sys; print(int(sys.version_info >= (3,11)))"]);
+    if (python.stdout?.toString().trim() !== "1") return t.skip("Requires Python 3.11+");
+    const run = spawnSync("python3", ["-I", path.resolve(here, "../../../scripts/test_local.py"), resolveLssBinary(), part],
+      { timeout: 30000, encoding: "utf8" });
+    assert.equal(run.status, 0, run.error?.message ?? run.stderr);
+    assert.equal(run.stdout.trim(), "Portable local CLI passed");
+  });
+}
 
 test("private command refuses malformed requests without echoing arguments", async () => {
   const { spawnSync } = await import("node:child_process");
