@@ -1,3 +1,5 @@
+pub mod passive;
+
 use regex::Regex;
 use scraper::{ElementRef, Html, Node, Selector};
 use std::collections::{HashMap, HashSet};
@@ -750,10 +752,11 @@ fn should_skip_tag(tag: &str) -> bool {
 /// Detect CSS/HTML hidden elements commonly abused for invisible prompt injection.
 fn is_hidden_element(el: ElementRef<'_>) -> bool {
     let val = el.value();
-    if val.attr("hidden").is_some() {
-        return true;
-    }
-    if let Some(style) = val.attr("style") {
+    val.attr("hidden").is_some() || hidden_style(val.attr("style"))
+}
+
+fn hidden_style(style: Option<&str>) -> bool {
+    if let Some(style) = style {
         static COMMENT: OnceLock<Regex> = OnceLock::new();
         let style = COMMENT
             .get_or_init(|| Regex::new(r"(?s)/\*.*?(?:\*/|$)").unwrap())

@@ -4,6 +4,7 @@ mod extra_cmds;
 mod files;
 mod local;
 mod microfilm;
+mod page;
 mod private_search;
 mod server;
 
@@ -69,6 +70,8 @@ struct Cli {
 enum Commands {
     /// Search raw stdin for exact bytes or read a verified slice. Always offline.
     Bytes(bytes::Args),
+    /// Read static UTF-8 HTML from stdin offline. No browser, scripts or network access.
+    Page(page::Args),
     /// Collect JSON, JSONL, CSV or TSV from stdin into a private JSONL dataset. See docs/datasets.md.
     #[command(disable_help_flag = true)]
     Collect {
@@ -1035,6 +1038,9 @@ pub fn start(name: &'static str) {
                 .and_then(|mut matches| Cli::from_arg_matches_mut(&mut matches));
             let cli = match parsed {
                 Ok(cli) => cli,
+                Err(e) if e.use_stderr() && is_command("page", std::env::args_os().skip(1)) => {
+                    return json_exit(Err(page::invalid()));
+                }
                 Err(e) if e.use_stderr() && is_command("bytes", std::env::args_os().skip(1)) => {
                     return json_exit(Err(bytes::invalid()));
                 }
@@ -1074,6 +1080,9 @@ pub fn start(name: &'static str) {
                 }
                 Err(e) => e.exit(),
             };
+            if let Commands::Page(args) = &cli.command {
+                return json_exit(page::run(args, std::io::stdin().lock()));
+            }
             if let Commands::Bytes(args) = &cli.command {
                 return json_exit(bytes::run(args, std::io::stdin().lock()));
             }
@@ -1207,6 +1216,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Commands::CheckSource
+        | Commands::Page(_)
         | Commands::Bytes(_)
         | Commands::Files { .. }
         | Commands::Collect { .. }
