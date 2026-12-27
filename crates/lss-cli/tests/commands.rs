@@ -974,3 +974,31 @@ fn page_probes_preserve_control_budgets_and_match_only_whole_markers() {
     );
     assert!(page(&forged).is_none());
 }
+
+#[test]
+fn data_probe_scan_keeps_real_openers_after_short_lookalikes() {
+    let example = |value: &str| format!(r#"<div title=' data-a="' data-x="{value}">read</div>"#);
+    let repeated = " ".repeat(4096);
+    let short = example("");
+    let large = example(&repeated);
+    let compare = |s: &str| {
+        let ok = invoke(MS, &["page"], s.as_bytes());
+        assert!(ok.status.success());
+        let mut page: Value = serde_json::from_slice(&ok.stdout).unwrap();
+        page.as_object_mut().unwrap().remove("sha256");
+        page
+    };
+    assert_eq!(compare(&large), compare(&short));
+    let sixteen = format!(r#"<div data-x="{repeated}">read</div>"#).repeat(16);
+    for rejected in [
+        format!("{sixteen}{}", example(&"a".repeat(4096))),
+        format!(r#"<b data-x="msProbe00"></b><!-- data-x="{repeated}" -->"#),
+        format!(r#"<b data-x="msProbe10"></b><!-- data-x="{repeated}" -->"#),
+    ] {
+        let out = invoke(MS, &["page"], rejected.as_bytes());
+        assert!(!out.status.success() && out.stderr.is_empty());
+        let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(error["ok"], false);
+        assert!(error.get("hits").is_none());
+    }
+}

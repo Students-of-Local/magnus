@@ -338,17 +338,22 @@ struct Probe {
 /// attribute names. Match candidates only. The HTML tokenizer decides whether
 /// each one really was the entire value of a double-quoted attribute.
 fn recover(html: &str) -> Option<Vec<String>> {
-    let pattern = regex::Regex::new(r#"[ \t\n\r\x0C](data-[a-z0-9_-]{1,64})="([^"<]*)""#).ok()?;
+    // Only consume openers. A short lookalike inside a quoted title can
+    // end at the opening quote of a real attribute. Searches for the next
+    // quote cover disjoint spans because each opener itself ends in one.
+    let pattern = regex::Regex::new(r#"[ \t\n\r\x0C](data-[a-z0-9_-]{1,64})=""#).ok()?;
     let mut regions = Vec::new();
     for m in pattern.captures_iter(html) {
-        let value = m.get(2)?;
-        if value.len() < 4096 {
+        let start = m.get(0)?.end();
+        let rest = &html[start..];
+        let len = rest.find('"').unwrap_or(rest.len());
+        if len < 4096 {
             continue;
         }
-        if value.len() > 262144 || regions.len() == 16 {
+        if len > 262144 || len == rest.len() || regions.len() == 16 || rest[..len].contains('<') {
             return None;
         }
-        regions.push((m.get(1)?.as_str(), value.range()));
+        regions.push((m.get(1)?.as_str(), start..start + len));
     }
     if regions.is_empty() {
         return None;
