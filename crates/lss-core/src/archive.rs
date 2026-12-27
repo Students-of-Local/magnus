@@ -149,6 +149,18 @@ fn name(header: &[u8]) -> Option<&str> {
     Some(path)
 }
 
+// CRC, compressed length and expanded length must agree with the central
+// record. Only a following data descriptor permits zero placeholders.
+fn check_local_fields(local: &[u8], central: &[u8]) -> Option<()> {
+    let descriptor = word(central, 8) & 8;
+    need(word(local, 6) & 8 == descriptor)?;
+    for k in [0, 4, 8] {
+        let value = long(local, 14 + k);
+        need(value == long(central, 16 + k) || (descriptor != 0 && value == 0))?;
+    }
+    Some(())
+}
+
 fn unpack(local: &[u8], central: &[u8], path: &str, size: usize) -> Option<Vec<u8>> {
     need(local.len() >= 30 && local.starts_with(b"PK\x03\x04"))?;
     let flags = word(local, 6);
@@ -172,13 +184,11 @@ fn unpack(local: &[u8], central: &[u8], path: &str, size: usize) -> Option<Vec<u
     let (packed, descriptor) = local
         .get(first..)?
         .split_at_checked(long(central, 20) as usize)?;
-    let expected = &central[16..28];
+    check_local_fields(local, central)?;
     if flags & 8 == 0 {
-        need(descriptor.is_empty() && local[14..26] == *expected)?;
+        need(descriptor.is_empty())?;
     } else {
-        for k in [0, 4, 8] {
-            need(long(local, 14 + k) == 0 || long(local, 14 + k) == long(expected, k))?;
-        }
+        let expected = &central[16..28];
         need(descriptor == expected || descriptor.strip_prefix(b"PK\x07\x08") == Some(expected))?;
     }
     let data = if method == 0 {
@@ -227,7 +237,7 @@ pub(crate) fn empty_folders(
         let first = 30 + word(local, 26) as usize + word(local, 28) as usize;
         let packed = long(header, 20) as usize;
         let tail = local.get(first..)?.get(packed..)?;
-        need(word(local, 6) & 8 == word(header, 8) & 8)?;
+        check_local_fields(local, header)?;
         if word(header, 8) & 8 != 0 {
             let expected = &header[16..28];
             need(
@@ -487,26 +497,96 @@ mod tests {
         assert!(read(&large).is_none());
     }
 
+    fn scan(
+        bytes: &[u8],
+        max_entries: usize,
+    ) -> (Vec<crate::scanner::unpacker::ExtractedPayload>, Vec<String>) {
+        use crate::scanner::{UnpackLimits, unpacker::unpack_recursive};
+        let mut findings = vec![];
+        let files = unpack_recursive(
+            bytes,
+            "book",
+            UnpackLimits {
+                max_entries,
+                ..Default::default()
+            },
+            &mut findings,
+            &mut Default::default(),
+        );
+        (
+            files,
+            findings.into_iter().map(|f| f.rule).collect::<Vec<_>>(),
+        )
+    }
+
+    #[test]
+    fn preceding_local_size_cannot_overlap_a_folder() {
+        // Ordinary siblings cannot claim bytes that belong to the next folder.
+        let mut sibling = package(&[("doc", b"notes"), ("d/", b"")]);
+        let (at, headers) = directory(&sibling, 2).unwrap();
+        let dir = at + headers[0].len();
+        sibling[dir + 38..dir + 42].copy_from_slice(&0x41ed0010u32.to_le_bytes());
+        assert!(scan(&sibling, 2).1.is_empty());
+        let declared = long(&sibling, 18);
+        for size in [declared + 1, 0] {
+            sibling[18..22].copy_from_slice(&size.to_le_bytes());
+            let (files, findings) = scan(&sibling, 2);
+            assert_eq!(findings, ["Archive.Zip.Incomplete"]);
+            assert_eq!(files[0].bytes, b"notes");
+        }
+    }
+
+    #[test]
+    fn folder_proofs_follow_physical_offsets_in_both_orders() {
+        // A verified stored folder cannot vouch for a deflated neighbor.
+        for hidden in [false, true] {
+            let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+            let opts = zip::write::SimpleFileOptions::default();
+            zip.start_file(
+                "a/",
+                opts.compression_method(zip::CompressionMethod::Stored),
+            )
+            .unwrap();
+            zip.start_file(
+                "b/",
+                opts.compression_method(zip::CompressionMethod::Deflated),
+            )
+            .unwrap();
+            if hidden {
+                zip.write_all(b"notes").unwrap();
+            }
+            zip.start_file("word/vbaProject.bin", opts).unwrap();
+            zip.write_all(b"marker").unwrap();
+            let mut raw = zip.finish().unwrap().into_inner();
+            let (at, headers) = directory(&raw, 3).unwrap();
+            let mid = at + headers[0].len();
+            let end = mid + headers[1].len();
+            let local = long(headers[1], 42) as usize;
+            for offset in [at, mid] {
+                raw[offset + 38..offset + 42].copy_from_slice(&0x41ed0010u32.to_le_bytes());
+            }
+            if hidden {
+                for offset in [mid + 16, local + 14] {
+                    raw[offset..offset + 4].fill(0);
+                    raw[offset + 8..offset + 12].fill(0);
+                }
+            }
+            for _ in 0..2 {
+                let (files, findings) = scan(&raw, 3);
+                assert_eq!(files.len(), 1);
+                assert_eq!(files[0].bytes, b"marker");
+                assert_eq!(findings[0], "Macro.Office.EmbeddedVbaProject");
+                assert_eq!(
+                    findings.iter().any(|r| r == "Archive.Zip.Incomplete"),
+                    hidden
+                );
+                raw[at..end].rotate_left(mid - at);
+            }
+        }
+    }
+
     #[test]
     fn scan_verifies_skipped_folders_and_still_reads_siblings() {
-        use crate::scanner::{UnpackLimits, unpacker::unpack_recursive};
-        let scan = |bytes: &[u8], max_entries| {
-            let mut findings = vec![];
-            let files = unpack_recursive(
-                bytes,
-                "book",
-                UnpackLimits {
-                    max_entries,
-                    ..Default::default()
-                },
-                &mut findings,
-                &mut Default::default(),
-            );
-            (
-                files,
-                findings.into_iter().map(|f| f.rule).collect::<Vec<_>>(),
-            )
-        };
         let folder = |data: &[u8], sibling| {
             let mut raw = package(&[("d/", data), (sibling, b"notes")]);
             let (at, _) = directory(&raw, 2).unwrap();
