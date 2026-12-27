@@ -1240,10 +1240,11 @@ with ThreadPoolExecutor(max_workers=3) as pool:
               check_records, check_files, check_collection, check_mesh, check_archive)
     # Keep a single list so a new check also runs in the copied CLI tests.
     if sys.argv[2:]:
-        if sys.argv[2:] not in (["1/2"], ["2/2"]):
-            raise SystemExit("Expected 1/2 or 2/2")
-        start = 0 if sys.argv[2] == "1/2" else 1
-        checks = checks[start::2]
+        parts = {f"{i+1}/{n}": (i, n) for n in (2, 4) for i in range(n)}
+        if len(sys.argv) != 3 or sys.argv[2] not in parts:
+            raise SystemExit("Expected a part such as 1/2 or 1/4")
+        start, step = parts[sys.argv[2]]
+        checks = checks[start::step]
     if not checks:
         raise SystemExit("No checks selected")
     jobs = [pool.submit(run, check) for check in checks]

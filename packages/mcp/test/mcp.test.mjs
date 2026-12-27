@@ -1831,7 +1831,8 @@ test("local table returns only requested cells and checks the whole export", asy
   run({schema:true},"SENTINEL".repeat(2500)+"\n",true);
 });
 
-for (const part of ["1/2", "2/2"]) {
+// Keep each process below its deadline even on slower Intel runners.
+for (const part of ["1/4", "2/4", "3/4", "4/4"]) {
   test(`copied CLI runs offline tools without a checkout (${part})`, { skip: process.platform === "win32" }, async t => {
     const { spawnSync } = await import("node:child_process");
     const python = spawnSync("python3", ["-I", "-c", "import sys; print(int(sys.version_info >= (3,11)))"]);
