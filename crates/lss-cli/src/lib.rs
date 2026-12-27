@@ -399,9 +399,9 @@ Use lss local events models to see the offline model files and their checksums."
 
     /// Read images or scanned PDFs with the configured OCR service or local Tesseract
     Ocr {
-        /// Local image/PDF path or remote HTTP/HTTPS URL
+        /// Local image/PDF path, HTTP(S) URL, or - for a handwritten PNG/JPEG on stdin
         target: String,
-        /// OCR mode: transcribe (default), grounding (0..1000 bboxes + chart tables), table, formula
+        /// Choose transcribe (default), grounding (boxes and chart tables), table, formula or handwriting (local reader only)
         #[arg(long, default_value = "transcribe")]
         mode: String,
         /// Max PDF pages to rasterize and OCR (default 8)

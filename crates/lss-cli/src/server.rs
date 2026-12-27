@@ -884,18 +884,14 @@ async fn api_ocr(
     State(st): State<AppState>,
     Json(body): Json<OcrBody>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
+    let mode = lss_core::ocr::parse_mode(body.mode.as_deref().unwrap_or("transcribe"))
+        .map_err(err_resp)?;
     let bytes = tokio::fs::read(&body.path).await.map_err(|e| {
         err_resp(LssError::Io {
             path: body.path.clone(),
             message: e.to_string(),
         })
     })?;
-    let mode = match body.mode.as_deref().unwrap_or("transcribe") {
-        "grounding" | "layout" => lss_core::ocr::OcrMode::Grounding,
-        "table" => lss_core::ocr::OcrMode::Table,
-        "formula" => lss_core::ocr::OcrMode::Formula,
-        _ => lss_core::ocr::OcrMode::Transcribe,
-    };
     let opts = lss_core::ocr::OcrOptions {
         mode,
         max_pages: body.max_pages,
@@ -976,4 +972,26 @@ async fn api_recall(
     .await
     .map(|r| Json(json!(r)))
     .map_err(err_resp)
+}
+
+#[tokio::test]
+async fn unsupported_ocr_modes_fail_before_file_access() {
+    let cfg = Config::default();
+    let proxies = ProxyPool::new(cfg.proxy.clone(), cfg.network.clone());
+    let state = AppState {
+        cfg: Arc::new(cfg),
+        proxies,
+        auth_token: None,
+    };
+    for mode in ["handwriting", "handwritng"] {
+        let body = OcrBody {
+            path: "missing-private-page".into(),
+            mode: Some(mode.into()),
+            max_pages: 1,
+            json_schema: None,
+        };
+        let (code, Json(error)) = api_ocr(State(state.clone()), Json(body)).await.unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(!error.to_string().contains("private-page"));
+    }
 }

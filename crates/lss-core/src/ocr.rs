@@ -26,6 +26,22 @@ pub enum OcrMode {
     Formula,
 }
 
+pub mod handwriting;
+
+/// The HTTP server and CLI share this closed list. A typo must never select another reader.
+pub fn parse_mode(mode: &str) -> Result<OcrMode> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "transcribe" => Ok(OcrMode::Transcribe),
+        "grounding" | "layout" | "bbox" => Ok(OcrMode::Grounding),
+        "table" | "tables" => Ok(OcrMode::Table),
+        "formula" | "math" => Ok(OcrMode::Formula),
+        _ => Err(LssError::InvalidArgument {
+            field: "mode".into(),
+            message: "Unsupported OCR mode".into(),
+        }),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OcrModelFamily {
     LightOnOcr3,

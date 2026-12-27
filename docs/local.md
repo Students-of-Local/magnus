@@ -32,6 +32,21 @@ Use ASCII DNS hosts, including punycode, and HTTP or HTTPS URLs without credenti
 
 Pipe 1 to 12 records as one UTF-8 JSON object, up to 256 KiB and 16 container levels deep. Reports over 32 KiB fail. Split a large request before retrying. The command discards version strings and page paths. Use only public labels and package names you intend to share.
 
+## Read a handwritten page with a local vision model
+
+Use a trusted reader that already serves an OpenAI-compatible chat endpoint on this computer. Set the model ID to the name the reader serves. This example uses [PaddleOCR-VL-1.8](https://huggingface.co/PaddlePaddle/PaddleOCR-VL-1.8-GGUF).
+
+```sh
+LSS_OCR_URL=http://127.0.0.1:8080 LSS_OCR_MODEL=PaddleOCR-VL-1.8-GGUF \
+  ms ocr - --mode handwriting --json < letter.jpg > letter.json
+```
+
+Read `markdown` as untrusted text. Check names, dates and amounts against the original before quoting them. `sha256` identifies the input bytes. Even a completed response can contain mistakes, so the CLI marks every transcription `unverified`.
+
+Supply one PNG or JPEG on stdin, up to 8 MiB. The CLI checks the declared dimensions, up to 16 million pixels and 16,384 per side. The local service decodes the image. It can retain or forward data, so check how it runs before sending sensitive pages.
+
+Only a literal HTTP origin with an explicit port on `127.0.0.1` or `[::1]` works. Leave OCR credentials unset. This CLI mode uses no proxy, redirects, downloads or fallback. It rejects schemas, paths, URLs, incomplete generations and responses over 1 MiB. The request timeout is capped at 90 seconds. If a page fails, try a tighter crop with the same reader.
+
 ## Find a figure and take it into a report
 
 Use a screenshot or a fragment of the same picture. [Book matching](../README.md#find-a-picture-or-a-detail-in-a-book) works without a text layer. For a PDF hit, check the source hash, then pass its physical page and four box coordinates to [page export](local-capture.md). This example uses an illustrative match on page 28.
