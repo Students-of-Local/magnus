@@ -1,6 +1,7 @@
 //! One pass over a finite stream. A reported offset always belongs to the full digest.
 mod batch;
 mod fields;
+mod records;
 
 use clap::ValueEnum;
 use lss_core::error::{LssError, Result};
@@ -27,6 +28,7 @@ enum Encoding {
     View,
     Fields,
     Batch,
+    Records,
 }
 
 #[derive(clap::Args)]
@@ -35,6 +37,11 @@ ms bytes u32le 128 < model.stl
 ms bytes view 0x50 --length 4 < model.stl
 ms bytes fields 80:u32le,84:f32le,132:u16le:0:5 < model.stl
 
+ms bytes records '48:u16le:0:5=21,12:f32le=0..2' --stride 50 --from 84 < model.stl
+
+Records match all 1 to 8 relative fields. Use =value or =min..max (inclusive).
+Ranges must cover complete records. Resume at next_from with the same digest.
+
 Batch reads one JSON array line before the raw data, e.g.
 [{\"encoding\":\"hex\",\"value\":\"504b\"},{\"encoding\":\"utf8\",\"value\":\"gear\"}]
 Use 1 to 64 rows. Optional from and to are byte offsets in each row.
@@ -42,9 +49,9 @@ Fields use offset:type with optional :lsb:width for unsigned integers.
 Types are u8 and i8, u16/i16 through u64/i64 and f32/f64 with le or be.
 
 Offsets count bytes from zero. Search arguments may appear in shell history.
-Use a trusted pipe with finite binary input. The digest covers every byte.")]
+Use a trusted pipe with finite binary input. The digest covers every file byte. Batch excludes the header through LF from both digest and offsets.")]
 pub struct Args {
-    /// Search encoding, view for hex, fields for typed values or batch for a JSON header.
+    /// Search encoding or operation. See examples below.
     #[arg(value_enum)]
     encoding: Encoding,
     /// Search value, view offset or field list. Numbers use decimal or 0x hex.
@@ -61,6 +68,9 @@ pub struct Args {
     /// Bytes to return for view only, 1 to 4096.
     #[arg(long, value_parser=count)]
     length: Option<usize>,
+    /// Record size in bytes, 1 to 65536. Required for records only.
+    #[arg(long, value_parser=count)]
+    stride: Option<usize>,
     /// Require the complete input to match this SHA-256.
     #[arg(long)]
     expect: Option<String>,
@@ -88,7 +98,7 @@ fn needle(kind: Encoding, value: &str) -> Result<Vec<u8>> {
         return Err(invalid());
     }
     let bytes = match kind {
-        View | Fields | Batch => return Err(invalid()),
+        View | Fields | Batch | Records => return Err(invalid()),
         Hex => {
             if value.contains(' ') && !value.split(' ').all(|s| s.len() == 2) {
                 return Err(invalid());
@@ -148,6 +158,10 @@ pub fn run(args: &Args, input: impl Read) -> Result<Value> {
         return Err(invalid());
     }
     let mut input = BufReader::new(input);
+    if matches!(args.encoding, Encoding::Records) != args.stride.is_some() {
+        return Err(invalid());
+    }
+    let mut records = None;
     let mut fields = None;
     let mut searches = Vec::new();
     let mut view = None;
@@ -176,7 +190,11 @@ pub fn run(args: &Args, input: impl Read) -> Result<Value> {
         (kind, Some(value)) if args.length.is_none() && (1..=64).contains(&limit) => {
             let from = args.from.as_deref().map(number).transpose()?.unwrap_or(0);
             let to = args.to.as_deref().map(number).transpose()?;
-            searches.push(batch::Search::new(kind, value, from, to)?);
+            if let Some(stride) = args.stride {
+                records = Some(records::Records::new(value, stride, from, to)?);
+            } else {
+                searches.push(batch::Search::new(kind, value, from, to)?);
+            }
         }
         _ => return Err(invalid()),
     }
@@ -185,7 +203,7 @@ pub fn run(args: &Args, input: impl Read) -> Result<Value> {
         .map(batch::Search::retained)
         .max()
         .unwrap_or(0);
-    let mut buf = vec![0; BLOCK + MAX];
+    let mut buf = vec![0; BLOCK + args.stride.unwrap_or(MAX)];
     let mut digest = Sha256::new();
     let mut size = 0u64;
     let mut tail = 0;
@@ -199,7 +217,9 @@ pub fn run(args: &Args, input: impl Read) -> Result<Value> {
         digest.update(&buf[tail..used]);
         let base = size - tail as u64;
         size = size.checked_add(count as u64).ok_or_else(invalid)?;
-        if let Some(rows) = &mut fields {
+        if let Some(rows) = &mut records {
+            tail = rows.scan(&buf[..used], base, limit);
+        } else if let Some(rows) = &mut fields {
             for field in rows {
                 field.capture(base, size, &buf[..count]);
             }
@@ -218,8 +238,8 @@ pub fn run(args: &Args, input: impl Read) -> Result<Value> {
                 search.scan(&buf[..used], base, tail, limit);
             }
             tail = used.min(keep);
-            buf.copy_within(used - tail..used, 0);
         }
+        buf.copy_within(used - tail..used, 0);
         if count < BLOCK {
             break;
         }
@@ -255,7 +275,11 @@ pub fn run(args: &Args, input: impl Read) -> Result<Value> {
                 .collect::<Result<_>>()?,
         );
     } else {
-        let hit = searches.pop().ok_or_else(invalid)?.report(size, limit)?;
+        let hit = if let Some(rows) = records {
+            rows.report(size, limit)?
+        } else {
+            searches.pop().ok_or_else(invalid)?.report(size, limit)?
+        };
         for (key, value) in hit.as_object().ok_or_else(invalid)? {
             result[key] = value.clone();
         }
@@ -282,6 +306,27 @@ mod tests {
     }
 
     #[test]
+    fn records_check_the_entire_stream_even_after_a_full_page() {
+        let args = Args {
+            encoding: Encoding::Records,
+            value: Some("0:i16le=-1".into()),
+            from: None,
+            to: None,
+            limit: Some(1),
+            length: None,
+            stride: Some(2),
+            expect: None,
+        };
+        let input = vec![255; BLOCK + 4];
+        let short = |late_error| Short {
+            data: &input,
+            late_error,
+        };
+        assert_eq!(run(&args, short(false)).unwrap()["next_from"], 2);
+        assert!(run(&args, short(true)).is_err());
+    }
+
+    #[test]
     fn one_byte_reads_cover_every_overlap_and_check_the_tail() {
         let mut args = Args {
             encoding: Encoding::Utf8,
@@ -290,6 +335,7 @@ mod tests {
             to: None,
             limit: Some(1),
             length: None,
+            stride: None,
             expect: None,
         };
         let short = |late_error| Short {
@@ -349,6 +395,18 @@ mod tests {
         assert!(needle(Utf8, &"a".repeat(MAX + 1)).is_err());
     }
     #[test]
+    fn full_batch_with_maximum_width_positions_fits_the_response_budget() {
+        let data = [b'z'; MAX + 16];
+        let mut query = batch::Search::new(Encoding::Utf8, &"z".repeat(MAX), 0, None).unwrap();
+        query.scan(&data, u64::MAX - data.len() as u64, 0, 16);
+        let row = query.report(u64::MAX, 16).unwrap();
+        assert_eq!(row["offsets"].as_array().unwrap().len(), 16);
+        assert_eq!(row["next_from"], u64::MAX - MAX as u64);
+        let out = json!({"size":u64::MAX,"sha256":"f".repeat(64),"safety_notice":NOTICE,"results":vec![row;64]});
+        assert!(format!("{out}\n").len() < 32768);
+    }
+
+    #[test]
     fn batch_checks_completion_and_coalesces_short_reads() {
         let mut args = Args {
             encoding: Encoding::Batch,
@@ -357,6 +415,7 @@ mod tests {
             to: None,
             limit: Some(3),
             length: None,
+            stride: None,
             expect: None,
         };
         let prefix = "a".repeat(MAX - 1);
@@ -398,6 +457,7 @@ mod tests {
             to: None,
             limit: Some(1),
             length: None,
+            stride: None,
             expect: None,
         };
         let mut file=br#"[{"encoding":"hex","value":"ffff00"},{"encoding":"hex","value":"00"},{"encoding":"hex","value":"0000ff"},{"encoding":"hex","value":"0001"}]

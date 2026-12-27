@@ -66,32 +66,116 @@ impl<'a> Field<'a> {
         }
     }
 
-    pub(super) fn report(mut self, size: u64) -> Result<Value> {
+    fn decode(&self, stored: &[u8]) -> Scalar {
+        let n = stored.len();
+        let mut bytes = [0; 8];
+        bytes[..n].copy_from_slice(stored);
+        if self.name.ends_with("be") {
+            bytes[..n].reverse();
+        }
+        let bits = u64::from_le_bytes(bytes);
+        if let Some((lsb, width)) = self.bits {
+            Scalar::Int(((bits >> lsb) & (u64::MAX >> (64 - width))) as i128)
+        } else if self.name.starts_with('i') {
+            let shift = 64 - 8 * n;
+            Scalar::Int((((bits << shift) as i64) >> shift) as i128)
+        } else if self.name.starts_with("f32") {
+            Scalar::Single(f32::from_bits(bits as u32))
+        } else if self.name.starts_with("f64") {
+            Scalar::Double(f64::from_bits(bits))
+        } else {
+            Scalar::Int(bits as i128)
+        }
+    }
+
+    pub(super) fn report(self, size: u64) -> Result<Value> {
         if size < self.end {
             return Err(invalid());
         }
-        let n = (self.end - self.offset) as usize;
-        let raw = hex::encode(&self.bytes[..n]);
-        if self.name.ends_with("be") {
-            self.bytes[..n].reverse();
-        }
-        let mut row = json!({"offset":self.offset, "type":self.name, "hex":raw});
-        let bits = u64::from_le_bytes(self.bytes);
-        let value = if let Some((lsb, width)) = self.bits {
+        let raw = &self.bytes[..(self.end - self.offset) as usize];
+        let mut row = json!({"offset":self.offset,"type":self.name,"hex":hex::encode(raw)});
+        if let Some((lsb, width)) = self.bits {
             row["lsb"] = json!(lsb);
             row["width"] = json!(width);
-            ((bits >> lsb) & (u64::MAX >> (64 - width))).to_string()
-        } else if self.name.starts_with('i') {
-            let shift = 64 - 8 * n;
-            (((bits << shift) as i64) >> shift).to_string()
-        } else if self.name.starts_with("f32") {
-            format!("{:?}", f32::from_bits(bits as u32))
-        } else if self.name.starts_with("f64") {
-            format!("{:?}", f64::from_bits(bits))
-        } else {
-            bits.to_string()
-        };
-        row["value"] = Value::String(value);
+        }
+        row["value"] = Value::String(match self.decode(raw) {
+            Scalar::Int(n) => n.to_string(),
+            Scalar::Single(x) => format!("{x:?}"),
+            Scalar::Double(x) => format!("{x:?}"),
+        });
         Ok(row)
+    }
+
+    fn bound(&self, text: &str) -> Result<Scalar> {
+        let width = self
+            .bits
+            .map_or((self.end - self.offset) * 8, |(_, width)| width);
+        let bound = if self.name.starts_with('u') {
+            let n = i128::from(number(text)?);
+            if n >= 1_i128 << width {
+                return Err(invalid());
+            }
+            Scalar::Int(n)
+        } else if self.name.starts_with('i') {
+            let n = text.parse::<i64>().map_err(|_| invalid())? as i128;
+            let half = 1_i128 << (width - 1);
+            if !(-half..half).contains(&n) {
+                return Err(invalid());
+            }
+            Scalar::Int(n)
+        } else {
+            // Parse directly at the stored precision. Widen only for validation.
+            let (value, n) = if self.name.starts_with("f32") {
+                let x = text.parse::<f32>().map_err(|_| invalid())?;
+                (Scalar::Single(x), f64::from(x))
+            } else {
+                let x = text.parse::<f64>().map_err(|_| invalid())?;
+                (Scalar::Double(x), x)
+            };
+            let underflow = n == 0.0
+                && text
+                    .bytes()
+                    .take_while(|b| !matches!(b, b'e' | b'E'))
+                    .any(|b| matches!(b, b'1'..=b'9'));
+            if !n.is_finite() || underflow {
+                return Err(invalid());
+            }
+            value
+        };
+        Ok(bound)
+    }
+}
+
+#[derive(PartialEq, PartialOrd)]
+enum Scalar {
+    Int(i128),
+    Single(f32),
+    Double(f64),
+}
+
+pub(super) struct Predicate<'a> {
+    field: Field<'a>,
+    range: std::ops::RangeInclusive<Scalar>,
+}
+
+impl<'a> Predicate<'a> {
+    pub(super) fn parse(text: &'a str, stride: usize) -> Result<Self> {
+        let (layout, value) = text.split_once('=').ok_or_else(invalid)?;
+        let field = Field::parse(layout)?;
+        if field.end > stride as u64 || value.contains("...") {
+            return Err(invalid());
+        }
+        let (lo, hi) = value.split_once("..").unwrap_or((value, value));
+        let range = field.bound(lo)?..=field.bound(hi)?;
+        if range.is_empty() {
+            return Err(invalid());
+        }
+        Ok(Self { field, range })
+    }
+
+    pub(super) fn matches(&self, record: &[u8]) -> bool {
+        let f = &self.field;
+        self.range
+            .contains(&f.decode(&record[f.offset as usize..f.end as usize]))
     }
 }

@@ -83,13 +83,31 @@ Supply up to 64 comma-separated `OFFSET:TYPE` requests without spaces, up to 409
 
 Send one JSON array line, then the original binary stream. This example uses a public file marker and a label. An agent handling private values can write the header directly to the child's stdin to keep search text out of process arguments.
 
-```sh
-{
-  printf '%s\n' '[{"encoding":"hex","value":"67 6c 54 46","to":4},{"encoding":"utf8","value":"wheel"}]'
-  cat model.glb
-} | ms bytes batch --limit 2
+Run this in Bash. Release the result only if the producer and reader both succeed.
+
+```bash
+(
+  set -o pipefail
+  result=$({
+    printf '%s\n' '[{"encoding":"hex","value":"67 6c 54 46","to":4},{"encoding":"utf8","value":"wheel"}]' &&
+    cat model.glb
+  } | ms bytes batch --limit 2) || exit 1
+  printf '%s\n' "$result"
+)
 ```
 
 - Use 1 to 64 rows, each with a search `encoding`, a string `value` and optional integer offsets `from` (inclusive) and `to` (exclusive). Use the lower-case encoding names from `ms bytes --help`. The header, including LF or CRLF, must fit in 65,536 bytes.
 - The size, hash and zero-based offsets cover only the bytes after the header. `results` follows request order, even for duplicates. The same limit applies separately to each row (default 4, maximum 16). Keep the same `to` and use that row's `next_from` as its next `from` when `more` is true.
 - Supply `--expect SHA256` for a known file or a second page. A clean end of input counts as complete unless the hash or an explicit range detects truncation. A bad row or read error fails the whole request.
+
+## Filter fixed-width binary records
+
+Use this when you know the layout. For a binary STL with a standard 84-byte header and 50-byte faces, find faces whose low five attribute bits equal 21 and whose first vertex has an X coordinate from 0 through 2.
+
+```sh
+ms bytes records '48:u16le:0:5=21,12:f32le=0..2' --stride 50 --from 84 < part.stl
+```
+
+- Supply a stride of 1 to 65,536 bytes. The first record begins at `--from` (default zero). Stop before `--to` (default end of file). Set the end explicitly to exclude a trailer. A partial record, out-of-range field or short file fails the request. This reads the layout you give it. Check the format and declared count first.
+- All 1 to 8 conditions must match the same record. Use the field syntax above with a byte offset **within** each record. Append `=value` or an inclusive `=min..max`. Use decimal integers or unsigned `0x` values. Finite float bounds round directly to the field precision. Both signs of zero compare equal. Stored infinities and NaNs never match. Keep the expression within 4,096 bytes. Command arguments can appear in process lists and history.
+- Each offset is the absolute starting byte of a matching record. Ask for 1 to 64 hits with `--limit` (default 10). When `more` is true, use `next_from` as the new `--from`. Keep the end, stride, expression and original file, and add `--expect` with the original SHA-256. To inspect a hit at byte 184, run `ms bytes fields '196:f32le,232:u16le' --expect "$digest" < part.stl` with that digest.
