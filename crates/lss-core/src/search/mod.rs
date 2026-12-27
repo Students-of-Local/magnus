@@ -748,7 +748,7 @@ pub async fn meta_search(
                             (result,_)=>result
                         }
                     }
-                    "bsky" | "bluesky" => web::search_bluesky(&c, &q, per_source).await,
+                    "bsky" | "bluesky" => web::search_bluesky_filtered(&c, &q, per_source, filters).await,
                     "github" => web::search_github(&c, &q, per_source).await,
                     "wikileaks" => archives::search_wikileaks(&c, &q, per_source).await,
                     "archive" => archives::search_internet_archive(&c, &q, per_source).await,
