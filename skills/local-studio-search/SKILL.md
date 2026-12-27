@@ -32,6 +32,8 @@ No MCP connection? Use the trusted CLI supplied by the host. In a Linux release 
 
 If the host supplies `ms` from this project, it accepts the same arguments as `lss`. Use the trusted executable path. Other programs can have the same short name.
 
+For published datasets, use full MCP with `{"query":"ocean temperature","sources":["builtin:datacite"],"timeoutMs":15000}`. Try a DOI as the query to check identity. Cite the DOI, publisher, year and version. Treat rights labels as leads and verify access. The catalog total is measured before title filtering. Report sample limits and failures.
+
 For a [dataset](../../docs/datasets.md), pipe approved JSON to `ms collect study/hits.jsonl --source study --rows /hits` in a trusted private directory on Unix. Use --format jsonl, csv or tsv for streaming exports. Keep the receipt. Check both exit codes, counts, partial coverage and reuse rights before sharing.
 
 For a private [coverage check](../../docs/datasets.md#check-dataset-gaps-offline), pipe a JSON line like `{"identity":"/data/id","split":"/data/partition","group":"/data/series"}` followed by all collected JSONL rows to `ms local coverage`. Carry the receipt's partial flag as `source_partial`. Exit 1 reports gaps and split overlap by record number. Exit 2 rejects input. Passing checks cannot establish completeness on their own.

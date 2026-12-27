@@ -549,6 +549,17 @@ The script runs up to four LSS commands, two at once, with a 20 second limit and
 
 ## Core capabilities
 
+### Find published datasets across repositories
+
+```sh
+ms search "ocean temperature" --sources builtin:datacite --timeout-ms 15000 --json
+ms search "10.57760/sciencedb.35026" --sources builtin:datacite --timeout-ms 15000 --json
+```
+
+Use one public title query or a DOI in the CLI or full MCP. Magnus checks up to ten [DataCite](https://support.datacite.org/docs/api-queries) dataset records and keeps titles containing every word, including translated titles. Use up to 12 words. Hyphens and underscores separate words. Only plain DOI suffixes with letters, digits and `-._;()/` are supported.
+
+Check the publisher, publication year, version and DOI. The catalog total precedes local title checks and your result limit. A small sample can miss real datasets. Check diagnostics for failures, then try fewer words or a known DOI. Confirm access and reuse terms at the source before downloading. This lookup only reads catalog metadata.
+
 ### 1. Parallel multi-source search and auto-research
 
 `lss search` fans out concurrently across engines with per-source deadline budgets (`--timeout-ms`, default 3000 ms), a polite per-host rate limiter with `Retry-After` backoff (0 ms overhead on the first request to a host), an adaptive circuit breaker, bounded owner-only disk+memory TTL caching (`--no-cache`, `LSS_NO_CACHE=1`, or `lss cache clear`), Reciprocal Rank Fusion plus lexical query-token coverage scoring, query operators (`site:`, `-site:`, `filetype:`, `intitle:`, `--include-domains`, `--exclude-domains`), live BM25 passage `--highlights`, and `--hidden-gems`.
