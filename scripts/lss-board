@@ -361,25 +361,28 @@ def documents():
 
 
 STATUS = re.compile(r"(?i:https://(?:www\.)?(?:x|twitter)\.com)/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([1-9][0-9]{0,19})/?", re.ASCII)
-WEB = re.compile(r"https?://\S+", re.I)
 WRAPPERS = {"(": ")", "[": "]", "<": ">", "'": "'", '"': '"', "“": "”", "‘": "’"}
+# Prefer the matching closing delimiter to the end of a whitespace token.
+WEB = re.compile("|".join(
+    rf"(?<={re.escape(left)})https?://[^\s{re.escape(right)}]+(?={re.escape(right)})"
+    for left, right in WRAPPERS.items()) + r"|https?://\S+", re.I)
 
 
 def status_reference(m):
     raw = m[0]
     before = m.string[m.start()-1] if m.start() else " "
     if before in WRAPPERS:
-        raw = raw.rstrip(".,;:!?")
-        if not raw.endswith(WRAPPERS[before]):
+        if m.string[m.end():m.end()+1] != WRAPPERS[before]:
             return None
-        raw = raw[:-1]
-    elif not before.isspace():
+    elif before.isspace():
+        raw = raw.rstrip(".,;:!?。！？")
+        if raw.endswith(")"):
+            # A parenthetical can contain a label before its final citation.
+            context = m.string[max(0, m.start()-256):m.start()].rsplit("\n", 1)[-1]
+            if context.rfind("(") > context.rfind(")"):
+                raw = raw[:-1]
+    else:
         return None
-    elif raw.rstrip(".,;:!?").endswith(")"):
-        # A parenthetical can contain a label before its final citation.
-        context = m.string[max(0, m.start()-256):m.start()].rsplit("\n", 1)[-1]
-        if context.rfind("(") > context.rfind(")"):
-            raw = raw.rstrip(".,;:!?")[:-1]
     found = STATUS.fullmatch(re.split("[?#]", raw, 1)[0])
     return found[1] if found and int(found[1]) < 1 << 64 else None
 
@@ -390,7 +393,8 @@ def article_text(article):
     require(type(article) is dict)
     for field in ("title", "plain_text", "preview_text"):
         require(article.get(field) is None or type(article[field]) is str)
-    return article.get("title") or "", article.get("plain_text") or article.get("preview_text") or ""
+    plain = article.get("plain_text") or ""
+    return article.get("title") or "", plain if plain.strip() else article.get("preview_text") or ""
 
 
 def locator(url):
@@ -398,6 +402,7 @@ def locator(url):
     require(type(url) is str and url.isprintable() and "\\" not in url and " " not in url)
     parts = urlsplit(url)
     require(parts.scheme in ("https", "http") and parts.hostname and "@" not in parts.netloc)
+    require(not parts.netloc.endswith(":") and parts.port != 0)
     clean = parts._replace(query="", fragment="").geturl()
     require(len(clean) <= 768)
     return clean
@@ -413,6 +418,7 @@ def brief_rows(doc):
         if group == "hits":
             yield "Search snippet", url, row.get("published_at"), [row["title"], row["snippet"]], [], None
         elif "subreddit" in row:
+            require(type(row["subreddit"]) is str and row["subreddit"].strip())
             yield "Reddit post", url, row.get("created_at"), [row["title"]], [row.get("selftext", "")], None
             if group == "post":
                 comments = doc.get("comments", [])
@@ -425,7 +431,10 @@ def brief_rows(doc):
             match = STATUS.fullmatch(url)
             require(match and row["id"] == match[1] and int(match[1]) < 1 << 64)
             embedded = article_text(row.get("article"))
-            title, body = outer if group == "post" and any(outer) else embedded
+            title, body = embedded
+            if group == "post":
+                title = outer[0] if outer[0].strip() else title
+                body = outer[1] if outer[1].strip() else body
             yield "X post", "https://x.com/i/status/" + match[1], row.get("created_at"), [title], [row["text"], body], match[1]
 
 

@@ -786,10 +786,17 @@ def check_board(d, root, binary, private):
     assert b"more references" in limited and board(limited)["total"] == 17
     link = "https://x.com/example/status/42"
     cited = {"post": post("42", "source")}
-    for text in ("(see source " + link + "),", 'Source: "' + link + '"', "<" + link + ">", "'" + link + "'"):
+    for text in ("Source: " + link + ".", "(see source " + link + "),", 'Source: "' + link + '"', "<" + link + ">", "'" + link + "'"):
         quote = {"post": post("1", text)}
         assert b"missing-42" in brief(quote)
         assert b"missing-42" not in brief(quote, cited) and b'"cites"' in brief(quote, cited)
+    nested = {"post": dict(post("1", "summary"), article={"plain_text": "Details " + link}),
+              "article": {"title": "Report"}}
+    assert b"missing-42" in brief(nested) and b"Details" in brief(nested) and b"Report" in brief(nested)
+    conflicting = [dict(comments, comments=[{"id": "c1", "body": "[report](https://example.org)—" + word}])
+                   for word in ("approved", "rejected")]
+    evidence = brief(*conflicting)
+    assert b"approved" in evidence and b"rejected" in evidence and board(evidence)["total"] == 4
     titles = {"hits": [{"title": link, "snippet": link, "url": "https://example.org/report"}]}
     for doc in [titles, {"post": post("1", link + "'other")}, {"post": post("1", "prefix" + link)},
                 {"post": post("1", "summary"), "article": {"title": link}}]:
@@ -803,7 +810,9 @@ def check_board(d, root, binary, private):
     assert board(maximum, "brief", "--topic", "Example Works") == brief(lead)
     assert board(raw + last*1999, "brief", "--topic", "Example Works") == brief(lead)
     for invalid in (b'{}', b'{"hits":[],"hits":[]}', b'{"posts":', maximum[len(raw):]+b" ",
-                    last*2000, json.dumps(titles).replace("example.org", "PRIVATE@example.org").encode(),
+                    last*2000, json.dumps({"post": dict(comments["post"], subreddit=None)}).encode(),
+                    *(json.dumps(titles).replace("example.org",host).encode()
+                      for host in ("PRIVATE@example.org","example.org:invalid","example.org:65536")),
                     *(json.dumps(dict(cited, article=a)).encode() for a in (False, {"plain_text": []}))):
         board(raw + invalid, "brief", "--topic", "test", fail=True)
 
