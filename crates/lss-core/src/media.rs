@@ -1,13 +1,14 @@
+mod command;
 pub mod local;
+
+use command::{push_proxy, run_ffmpeg, run_ytdlp};
 
 use reqwest::Client;
 use scraper::{Html, Selector};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, Instant};
-use tokio::process::Command;
+use std::time::Instant;
 
 use crate::config::MediaConfig;
 use crate::crawl::urlencoding_component;
@@ -35,7 +36,19 @@ pub async fn search_media_platform(
         "youtube" | "yt" | "ytsearch" => "ytsearch",
         "soundcloud" | "sc" | "scsearch" => "scsearch",
         "ytdate" | "ytsearchdate" => "ytsearchdate",
-        other => other,
+        other
+            if !other.is_empty()
+                && other.len() <= 48
+                && other.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            other
+        }
+        _ => {
+            return Err(LssError::InvalidArgument {
+                field: "platform".into(),
+                message: "expected a media search prefix".into(),
+            });
+        }
     };
     let target = format!("{prefix}{count}:{query}");
 
@@ -45,14 +58,11 @@ pub async fn search_media_platform(
         "--no-warnings".to_string(),
         "--skip-download".to_string(),
     ];
-    if let Some(p) = proxy {
-        args.push("--proxy".to_string());
-        args.push(p.to_string());
-    }
+    push_proxy(&mut args, proxy)?;
+    args.push("--".into());
     args.push(target);
 
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stdout = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs).await?;
+    let stdout = run_ytdlp(&cfg.ytdlp_bin, &args, cfg.timeout_secs).await?;
 
     let mut items = Vec::new();
     for line in stdout.lines() {
@@ -60,9 +70,12 @@ pub async fn search_media_platform(
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-            && let Some(item) = parse_ytdlp_json(&val)
-        {
+        let item = serde_json::from_str::<Value>(trimmed)
+            .ok()
+            .as_ref()
+            .and_then(parse_ytdlp_json)
+            .ok_or_else(malformed)?;
+        if items.len() < count {
             items.push(item);
         }
     }
@@ -72,31 +85,28 @@ pub async fn search_media_platform(
 /// Inspect any supported video/audio URL (1,000+ sites via yt-dlp: YouTube, Twitch, Rumble,
 /// Odysee, X, Vimeo, TikTok, Internet Archive, podcasts) including streams, chapters, subtitles, and tags.
 pub async fn inspect_media(url: &str, proxy: Option<&str>, cfg: &MediaConfig) -> Result<MediaItem> {
+    validate_media_url(url)?;
     let mut args = vec![
         "--dump-single-json".to_string(),
         "--no-warnings".to_string(),
         "--skip-download".to_string(),
         "--no-playlist".to_string(),
     ];
-    if let Some(p) = proxy {
-        args.push("--proxy".to_string());
-        args.push(p.to_string());
-    }
+    push_proxy(&mut args, proxy)?;
     args.push("--".to_string());
     args.push(url.trim().to_string());
 
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stdout = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs).await?;
+    let stdout = run_ytdlp(&cfg.ytdlp_bin, &args, cfg.timeout_secs).await?;
 
-    let val: Value = serde_json::from_str(stdout.trim()).map_err(|e| LssError::Parse {
-        source_name: "yt-dlp".to_string(),
-        message: e.to_string(),
-    })?;
+    let val: Value = serde_json::from_str(stdout.trim()).map_err(|_| malformed())?;
+    parse_ytdlp_json(&val).ok_or_else(malformed)
+}
 
-    parse_ytdlp_json(&val).ok_or_else(|| LssError::Parse {
-        source_name: "yt-dlp".to_string(),
-        message: "yt-dlp output did not contain a valid media item".to_string(),
-    })
+fn malformed() -> LssError {
+    LssError::Parse {
+        source_name: "yt-dlp".into(),
+        message: "invalid media metadata".into(),
+    }
 }
 
 /// Extract clean, deduplicated text transcript and timestamped cues from subtitles via `yt-dlp`.
@@ -124,6 +134,18 @@ pub async fn fetch_transcript_with_query(
     } else {
         lang.trim()
     };
+    if sub_lang.len() > 48
+        || !sub_lang
+            .split('-')
+            .all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric()))
+    {
+        return Err(LssError::InvalidArgument {
+            field: "lang".into(),
+            message: "expected a language tag such as en or pt-BR".into(),
+        });
+    }
+    let mut args = Vec::new();
+    push_proxy(&mut args, proxy)?;
     let tmp_dir = std::env::temp_dir().join(format!(
         "lss-subs-{}-{}",
         std::process::id(),
@@ -137,7 +159,7 @@ pub async fn fetch_transcript_with_query(
         })?;
 
     let out_tmpl = tmp_dir.join("sub.%(ext)s").display().to_string();
-    let mut args = vec![
+    args.extend([
         "--skip-download".to_string(),
         "--write-subs".to_string(),
         "--write-auto-subs".to_string(),
@@ -149,17 +171,16 @@ pub async fn fetch_transcript_with_query(
         "--no-playlist".to_string(),
         "-o".to_string(),
         out_tmpl,
-    ];
-    if let Some(p) = proxy {
-        args.push("--proxy".to_string());
-        args.push(p.to_string());
-    }
+    ]);
     args.push("--".to_string());
     args.push(url.trim().to_string());
 
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let run_res = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs.max(45)).await;
+    let run_res = run_ytdlp(&cfg.ytdlp_bin, &args, cfg.timeout_secs.max(45)).await;
 
+    if let Err(error) = run_res {
+        let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
+        return Err(error);
+    }
     let mut found_vtt: Option<String> = None;
     if let Ok(mut entries) = tokio::fs::read_dir(&tmp_dir).await {
         while let Ok(Some(entry)) = entries.next_entry().await {
@@ -176,15 +197,9 @@ pub async fn fetch_transcript_with_query(
     }
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 
-    if found_vtt.is_none()
-        && let Err(e) = run_res
-    {
-        return Err(e);
-    }
-
     let raw_vtt = found_vtt.ok_or_else(|| LssError::Parse {
         source_name: "yt-dlp-subtitles".to_string(),
-        message: format!("no subtitles or auto-captions found for language '{sub_lang}' at {url}"),
+        message: "no subtitles or auto-captions for this language".into(),
     })?;
 
     let cleaned = parse_vtt_to_clean_text(&raw_vtt);
@@ -366,16 +381,36 @@ pub fn filter_transcript_cues(cues: &[TranscriptCue], query: &str) -> Vec<Transc
         .collect()
 }
 
-/// Reject empty or option-like media URLs before touching disk or transport.
+/// Accept a public web URL or a bare video ID. Keep invalid input out of errors.
 pub fn validate_media_url(url: &str) -> Result<()> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
-        return Err(LssError::InvalidUrl {
-            url: url.to_string(),
-            reason: "media URL must be non-empty and cannot start with '-'".to_string(),
-        });
+    let s = url.trim();
+    if !s.starts_with('-')
+        && s.len() == 11
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Ok(());
     }
-    Ok(())
+    if !s.contains('\\')
+        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+        && s.split_once("://").is_some_and(|(scheme, tail)| {
+            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && tail
+                    .split(['/', '?', '#'])
+                    .next()
+                    .is_some_and(|h| !h.is_empty() && !h.contains('@'))
+        })
+        && crate::security::validate_url_syntax(s, false).is_ok_and(|u| {
+            u.host_str()
+                .is_some_and(|h| !h.ends_with('.') && !h.to_ascii_lowercase().ends_with(".onion"))
+        })
+    {
+        return Ok(());
+    }
+    Err(LssError::InvalidUrl {
+        url: "[media]".into(),
+        reason: "expected a public HTTP(S) URL without credentials or a video ID".into(),
+    })
 }
 
 /// Resolve the output template for a full or clipped download so distinct clip windows never collide.
@@ -438,10 +473,7 @@ pub fn build_download_args(
         "-o".to_string(),
         output_template.to_string(),
     ];
-    if let Some(p) = proxy {
-        args.push("--proxy".to_string());
-        args.push(p.to_string());
-    }
+    push_proxy(&mut args, proxy)?;
     if audio_only {
         args.extend([
             "-x".to_string(),
@@ -532,8 +564,7 @@ pub async fn download_media_clipped(
             message: e.to_string(),
         })?;
 
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stdout = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs.max(120)).await?;
+    let stdout = run_ytdlp(&cfg.ytdlp_bin, &args, cfg.timeout_secs.max(120)).await?;
     let last_line = stdout
         .lines()
         .rev()
@@ -958,79 +989,6 @@ pub async fn extract_audio_clip(
     )
     .await?;
     Ok(out_wav.to_path_buf())
-}
-
-async fn run_ytdlp(bin: &str, args: &[&str], timeout_secs: u64) -> Result<String> {
-    let child = Command::new(bin)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| LssError::ToolMissing {
-            tool: bin.to_string(),
-            hint: format!(
-                "install yt-dlp (e.g. `pipx install yt-dlp` or `brew install yt-dlp`): {e}"
-            ),
-        })?;
-
-    let output = tokio::time::timeout(
-        Duration::from_secs(timeout_secs.max(10)),
-        child.wait_with_output(),
-    )
-    .await
-    .map_err(|_| LssError::Upstream {
-        provider: "yt-dlp".to_string(),
-        message: format!("yt-dlp timed out after {timeout_secs}s"),
-    })?
-    .map_err(|e| LssError::Upstream {
-        provider: "yt-dlp".to_string(),
-        message: e.to_string(),
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(LssError::Upstream {
-            provider: "yt-dlp".to_string(),
-            message: format!("exited {}: {}", output.status, stderr.trim()),
-        });
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-async fn run_ffmpeg(bin: &str, args: &[&str], timeout_secs: u64) -> Result<()> {
-    let child = Command::new(bin)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| LssError::ToolMissing {
-            tool: bin.to_string(),
-            hint: format!("install ffmpeg (required for video frames/audio slices): {e}"),
-        })?;
-
-    let output = tokio::time::timeout(
-        Duration::from_secs(timeout_secs.max(10)),
-        child.wait_with_output(),
-    )
-    .await
-    .map_err(|_| LssError::Upstream {
-        provider: "ffmpeg".to_string(),
-        message: format!("ffmpeg timed out after {timeout_secs}s"),
-    })?
-    .map_err(|e| LssError::Upstream {
-        provider: "ffmpeg".to_string(),
-        message: e.to_string(),
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(LssError::Upstream {
-            provider: "ffmpeg".to_string(),
-            message: format!("exited {}: {}", output.status, stderr.trim()),
-        });
-    }
-    Ok(())
 }
 
 pub fn parse_ytdlp_json(val: &Value) -> Option<MediaItem> {
