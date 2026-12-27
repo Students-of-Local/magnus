@@ -127,6 +127,9 @@ pub(super) fn request(source: &str, q: &str) -> Option<String> {
 }
 
 fn indicators(q: &str, rows: &[Value]) -> Option<Vec<SearchHit>> {
+    let topic = q.strip_prefix("topic ");
+    let q = topic.unwrap_or(q);
+    let mut exact = None;
     let terms: Vec<_> = q.split_whitespace().map(str::to_lowercase).collect();
     let mut matches = Vec::new();
     for r in rows {
@@ -135,9 +138,13 @@ fn indicators(q: &str, rows: &[Value]) -> Option<Vec<SearchHit>> {
             return None;
         }
         let title = r["IndicatorName"].as_str()?;
+        if title.trim().is_empty() {
+            return None;
+        }
         let name = title.to_lowercase();
-        if id.eq_ignore_ascii_case(q)
-            || (!q.contains('_') && terms.iter().all(|t| name.contains(t)))
+        let by_id = topic.is_none() && id.eq_ignore_ascii_case(q);
+        if by_id
+            || ((topic.is_some() || !q.contains('_')) && terms.iter().all(|t| name.contains(t)))
         {
             let mut h = hit(
                 WHO,
@@ -147,11 +154,17 @@ fn indicators(q: &str, rows: &[Value]) -> Option<Vec<SearchHit>> {
                 &format!("WHO indicator {id}. Check the definition and reporting units."),
             )?;
             h.meta.insert("indicator".into(), json!(id));
-            if id.eq_ignore_ascii_case(q) {
-                return Some(vec![h]);
+            if by_id {
+                if exact.replace(h).is_some() {
+                    return None;
+                }
+            } else {
+                matches.push(h);
             }
-            matches.push(h);
         }
+    }
+    if let Some(h) = exact {
+        return Some(vec![h]);
     }
     matches.sort_by_key(|h| (!h.title.eq_ignore_ascii_case(q), h.title.len()));
     Some(matches)
@@ -186,6 +199,13 @@ fn observed(r: &Value, id: &str, cc: &str, year: u64) -> Option<SearchHit> {
         format!("{GHO}/{id}?%24filter=Id%20eq%20{row}"),
         &format!("WHO reported {value}. Sample only. Verify units and subgroup definitions."),
     )?;
+    for key in ["Low", "High"] {
+        if !r[key].is_null() {
+            let bound = r[key].as_number()?;
+            h.snippet.push_str(&format!(" {key} {bound}."));
+            h.meta.insert(key.to_lowercase(), r[key].clone());
+        }
+    }
     h.meta.extend([
         ("indicator".into(), json!(id)),
         ("country".into(), json!(cc)),
@@ -301,10 +321,14 @@ pub(super) fn parse(source: &str, q: &str, body: &[u8]) -> Option<Vec<SearchHit>
                 }
                 rows.iter().map(|r| observed(r, id, cc, yr)).collect()
             } else {
-                if !d["@odata.nextLink"].is_null() || rows.len() > 10000 {
+                if !d["@odata.nextLink"].is_null()
+                    || rows.len() > 10000
+                    || d.get("@odata.count")
+                        .is_some_and(|v| v.as_u64() != Some(rows.len() as u64))
+                {
                     return None;
                 }
-                indicators(q.strip_prefix("topic ").unwrap_or(q), rows)
+                indicators(q, rows)
             }
         }
         CDC => {
@@ -465,6 +489,47 @@ mod tests {
     }
 
     #[test]
+    fn validate_complete_index_even_after_an_exact_code() {
+        let a = json!({"IndicatorCode":"DTP3","IndicatorName":"DTP3 coverage"});
+        let b = json!({"IndicatorCode":"DTP3_2","IndicatorName":"Regional DTP3 coverage"});
+        let topic = |q: &str, rows: Value, count: Value| {
+            parse(
+                WHO,
+                q,
+                json!({"value":rows,"@odata.count":count})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        assert_eq!(
+            topic("topic DTP3", json!([a, b]), json!(2)).unwrap().len(),
+            2
+        );
+        assert_eq!(topic("DTP3", json!([a, b]), json!(2)).unwrap().len(), 1);
+        for count in [json!(2), json!(0), json!("1"), json!(-1), json!(null)] {
+            assert!(topic("missing", json!([a]), count).is_none());
+        }
+        for rows in [json!([a, {}]), json!([{}, a]), json!([a, a])] {
+            assert!(topic("DTP3", rows, json!(2)).is_none());
+        }
+    }
+
+    #[test]
+    fn retain_separate_reported_bounds_without_inventing_missing_ones() {
+        let row = json!({"Id":77,"IndicatorCode":"TEST_1","SpatialDim":"CAN","SpatialDimType":"COUNTRY","TimeDimType":"YEAR","TimeDim":2019,"Value":"42","Low":41,"High":43});
+        let hits = parse(
+            WHO,
+            "TEST_1 CAN 2019",
+            json!({"value":[row]}).to_string().as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(hits[0].meta["reported"], "42");
+        assert_eq!(hits[0].meta["low"], 41);
+        assert_eq!(hits[0].meta["high"], 43);
+        assert!(hits[0].snippet.contains("Low 41") && hits[0].snippet.contains("High 43"));
+    }
+
+    #[test]
     fn names_are_candidates_and_cids_must_agree() {
         let row = |n| json!({"CID":n,"Title":"Reference","MolecularFormula":"H2O","MolecularWeight":"18.015","InChIKey":"XLYOFNOQVPJJNP-UHFFFAOYSA-N"});
         let lookup = |query: &str, rows: Vec<Value>| {
@@ -486,6 +551,11 @@ mod tests {
         assert!(lookup("CID 962", vec![row(963)]).is_none());
         assert!(lookup("CID 962", vec![row(962), row(963)]).is_none());
         assert!(lookup("water", vec![row(962); 51]).is_none());
-        assert!(parse(CHEM, "water", &vec![b' '; 1_000_001]).is_none());
+        let mut padded =
+            serde_json::to_vec(&json!({"PropertyTable":{"Properties":[row(962)]}})).unwrap();
+        padded.resize(1_000_000, b' ');
+        assert!(parse(CHEM, "water", &padded).is_some());
+        padded.push(b' ');
+        assert!(parse(CHEM, "water", &padded).is_none());
     }
 }
