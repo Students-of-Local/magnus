@@ -76,12 +76,17 @@ pub(super) async fn page(
         ("filter", "statuscode:200"),
         ("limit", "-1"),
     ]);
-    let (_, rows) = read(&client, &index, net.max_body_bytes.min(INDEX_CAP)).await?;
+    let rows = body(
+        open(&client, &index).await?,
+        net.max_body_bytes.min(INDEX_CAP),
+    )
+    .await?;
     let stamp = capture(&rows, target)?;
     // Never use an untrusted CDX field as the next request's destination.
     let snapshot = Url::parse(&format!("{service}/web/{stamp}id_/{target}")).ok()?;
-    let (headers, html) = read(&client, &snapshot, net.max_body_bytes.min(PAGE_CAP)).await?;
-    verify_replay(&headers, target, &stamp)?;
+    let replay = open(&client, &snapshot).await?;
+    let headers = replay.headers();
+    verify_replay(headers, target, &stamp)?;
     let mut types = headers.get_all(header::CONTENT_TYPE).iter();
     let mime = types
         .next()?
@@ -91,10 +96,11 @@ pub(super) async fn page(
         .next()?
         .trim()
         .to_ascii_lowercase();
-    if types.next().is_some() {
+    if types.next().is_some() || !matches!(mime.as_str(), "text/html" | "application/xhtml+xml") {
         return None;
     }
-    if !matches!(mime.as_str(), "text/html" | "application/xhtml+xml") || html.trim().is_empty() {
+    let html = body(replay, net.max_body_bytes.min(PAGE_CAP)).await?;
+    if html.trim().is_empty() {
         return None;
     }
     build_scrape_result(
@@ -194,7 +200,7 @@ fn verify_replay(headers: &header::HeaderMap, target: &Url, stamp: &str) -> Opti
     original.then_some(())
 }
 
-async fn read(client: &Client, url: &Url, cap: usize) -> Option<(header::HeaderMap, String)> {
+async fn open(client: &Client, url: &Url) -> Option<reqwest::Response> {
     pace_url(
         url.as_str(),
         Duration::from_millis(100),
@@ -202,13 +208,43 @@ async fn read(client: &Client, url: &Url, cap: usize) -> Option<(header::HeaderM
     )
     .await
     .ok()?;
-    let mut resp = client.get(url.clone()).send().await.ok()?;
+    let resp = client
+        .get(url.clone())
+        .header(header::ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .ok()?;
+    // Close-delimited HTTP/1 cannot distinguish successful EOF from truncation.
+    let h = resp.headers();
+    if matches!(
+        resp.version(),
+        reqwest::Version::HTTP_10 | reqwest::Version::HTTP_11
+    ) {
+        let mut transfer = h.get_all(header::TRANSFER_ENCODING).iter();
+        if let Some(first) = transfer.next() {
+            if resp.version() != reqwest::Version::HTTP_11
+                || h.contains_key(header::CONTENT_LENGTH)
+                || !first.as_bytes().eq_ignore_ascii_case(b"chunked")
+                || transfer.next().is_some()
+            {
+                return None;
+            }
+        } else if !h.contains_key(header::CONTENT_LENGTH) || resp.content_length().is_none() {
+            return None;
+        }
+    }
     if resp.status() != reqwest::StatusCode::OK
         || resp.url() != url
         || resp.headers().contains_key(header::CONTENT_RANGE)
         || resp.headers().contains_key(header::CONTENT_ENCODING)
-        || resp.content_length().is_some_and(|n| n > cap as u64)
     {
+        return None;
+    }
+    Some(resp)
+}
+
+async fn body(mut resp: reqwest::Response, cap: usize) -> Option<String> {
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
         return None;
     }
     let mut bytes = Vec::new();
@@ -218,10 +254,7 @@ async fn read(client: &Client, url: &Url, cap: usize) -> Option<(header::HeaderM
         }
         bytes.extend_from_slice(&chunk);
     }
-    Some((
-        std::mem::take(resp.headers_mut()),
-        String::from_utf8(bytes).ok()?,
-    ))
+    String::from_utf8(bytes).ok()
 }
 
 #[cfg(test)]
@@ -274,6 +307,68 @@ mod tests {
         });
         *reply.body_mut() = Body::from_stream(futures::StreamExt::chain(start, end));
         reply
+    }
+
+    #[tokio::test]
+    async fn close_delimited_bodies_cannot_replace_live_evidence() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for missing_frame in [0, 1] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let route = ResolvedTransport {
+                label: "proxy".into(),
+                proxy_url: Some(format!("http://{}", listener.local_addr().unwrap())),
+                private_mode: false,
+                via_tor: false,
+            };
+            let served = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let counter = served.clone();
+            let server = tokio::spawn(async move {
+                for (i, body) in [ROWS, "<p>A complete looking prefix</p>"]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let (mut conn, _) = listener.accept().await.unwrap();
+                    let mut buf = [0; 4096];
+                    let mut n = 0;
+                    while !buf[..n].ends_with(b"\r\n\r\n") {
+                        let size = conn.read(&mut buf[n..]).await.unwrap();
+                        assert_ne!(size, 0);
+                        n += size;
+                    }
+                    let length = if i == missing_frame {
+                        String::new()
+                    } else {
+                        format!("Content-Length: {}\r\n", body.len())
+                    };
+                    let wire = format!(
+                        "HTTP/1.1 200 OK\r\n{length}Content-Type: text/html\r\nConnection: close\r\nMemento-Datetime: Thu, 29 Feb 2024 03:04:05 GMT\r\nLink: <{TARGET}>; rel=original\r\n\r\n{body}"
+                    );
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    conn.write_all(wire.as_bytes()).await.unwrap();
+                }
+            });
+            let opts = ScrapeOptions {
+                fallback_archive: true,
+                ..Default::default()
+            };
+            let live = crate::error::LssError::Config("unavailable".into());
+            let result = super::super::finish_read(
+                &Url::parse(TARGET).unwrap(),
+                &route,
+                &Config::default(),
+                &opts,
+                Instant::now(),
+                Err(live),
+                "http://archive.invalid",
+            )
+            .await;
+            server.abort();
+            assert!(matches!(result, Err(crate::error::LssError::Config(m)) if m == "unavailable"));
+            assert_eq!(
+                served.load(std::sync::atomic::Ordering::SeqCst),
+                missing_frame + 1
+            );
+        }
     }
 
     #[tokio::test]
@@ -363,7 +458,25 @@ mod tests {
         );
         let mut missing = response(200, html.into());
         missing.headers_mut().remove("memento-datetime");
+        let mut no_link = response(200, html.into());
+        no_link.headers_mut().remove(header::LINK);
+        let mut stalled = mismatch("memento-datetime", "invalid");
+        *stalled.body_mut() =
+            Body::from_stream(futures::stream::pending::<Result<String, std::io::Error>>());
+        *bodies.lock().unwrap() = [index(), stalled].into();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(3), read(target.clone(), route.clone()))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(std::mem::take(&mut *log.lock().unwrap()).len(), 2);
         for replies in [
+            vec![index(), no_link],
+            vec![
+                index(),
+                mismatch("link", "<https://archive.invalid/map>; rel=timemap"),
+            ],
             vec![interrupted(ROWS)],
             vec![index(), interrupted(html)],
             vec![index(), missing],
@@ -392,6 +505,37 @@ mod tests {
             *bodies.lock().unwrap() = replies.into();
             assert!(read(target.clone(), route.clone()).await.is_none());
             assert_eq!(std::mem::take(&mut *log.lock().unwrap()).len(), expected);
+        }
+        let mut wide = cfg.clone();
+        wide.network.max_body_bytes = 16 << 20;
+        for (rows, page_len, expected) in [
+            (65_537, None, false),
+            (65_536, Some(8_388_609), false),
+            (65_536, Some(8_388_608), true),
+        ] {
+            let mut replies = vec![response(
+                200,
+                format!("{ROWS}{}", " ".repeat(rows - ROWS.len())),
+            )];
+            if let Some(size) = page_len {
+                replies.push(response(
+                    200,
+                    format!("{html}{}", " ".repeat(size - html.len())),
+                ));
+            }
+            let count = replies.len();
+            *bodies.lock().unwrap() = replies.into();
+            let found = page(
+                &target,
+                &route,
+                &wide,
+                &opts,
+                Instant::now(),
+                "http://archive.invalid",
+            )
+            .await;
+            assert_eq!(found.is_some(), expected);
+            assert_eq!(std::mem::take(&mut *log.lock().unwrap()).len(), count);
         }
         // Drive the same decision used after a live request. An unavailable or
         // mismatched capture must preserve the exact kind of failure.
