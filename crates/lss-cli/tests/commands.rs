@@ -627,3 +627,107 @@ fn batch_resumes_per_row_and_finds_a_byte_outside_the_block_sample() {
     }
     assert!(same_json(&args, &page(1), 1).get("results").is_none());
 }
+
+#[test]
+fn read_saved_html_without_loading_anything() {
+    let page = r#"<html><head><title>High water</title>
+        <meta http-equiv=refresh content="0;url=https://PRIVATE.invalid"></head><body>
+        <p hidden>PRIVATE<p>New <em>find</em>ing &amp; report</p>
+        <script>if(x<1)fetch("PRIVATE")</script><iframe>PRIVATE</iframe>
+        <form>PRIVATE<input value=PRIVATE></form>
+        <form><textarea></form></textarea>PRIVATE</form>
+        <template><script></template></script>PRIVATE</template>
+        <p>before<form></p>PRIVATE</form><p>after</p>
+        <ul><li hidden><ul><li>PRIVATE</li></ul></li></ul>
+        <img src="https://PRIVATE.invalid"><style>PRIVATE</style>
+        <a href="https://PRIVATE.invalid">source</a>
+        <figure><figcaption>Plate 10</figcaption></figure>
+        <table><tr><td>Rhine</td><td>18.7 m</td></tr></table>
+        <div style="dISplay:/*x*/none">PRIVATE</div>
+        <div aria-hidden="true">PRIVATE</div><template>PRIVATE</template></body></html>"#;
+    for binary in [LSS, MS] {
+        let out = invoke(binary, &["page"], page.as_bytes());
+        assert!(out.status.success() && out.stderr.is_empty());
+        let raw = String::from_utf8(out.stdout).unwrap();
+        for term in [
+            "High water",
+            "New finding & report",
+            "source",
+            "Plate 10",
+            "before",
+            "after",
+            "Rhine",
+            "18.7 m",
+            "UNTRUSTED",
+        ] {
+            assert!(raw.contains(term), "{term}");
+        }
+        assert!(!raw.contains("PRIVATE"));
+        let found = invoke(
+            binary,
+            &["page", "--query-stdin"],
+            format!("finding & report\n{page}").as_bytes(),
+        );
+        let data: Value = serde_json::from_slice(&found.stdout).unwrap();
+        assert_eq!(data["matched"], 1);
+        assert_eq!(data["hits"][0]["text"], "New finding & report");
+        assert_eq!(
+            data["sha256"],
+            serde_json::from_str::<Value>(&raw).unwrap()["sha256"]
+        );
+        let bad = invoke(binary, &["page", "--query-stdin"], b"PRIVATE");
+        assert!(!bad.status.success() && bad.stderr.is_empty());
+        assert!(!String::from_utf8_lossy(&bad.stdout).contains("PRIVATE"));
+    }
+}
+
+#[test]
+fn saved_page_search_checks_the_full_block_and_every_continuation() {
+    let data = format!(
+        "<p>{}plate</p>{}",
+        "a".repeat(1 << 20),
+        "<p>plate</p>".repeat(3)
+    );
+    let out = invoke(
+        MS,
+        &["page", "--query-stdin", "--limit", "2"],
+        format!("plate\n{data}").as_bytes(),
+    );
+    let first: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        first["hits"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("plate")
+    );
+    assert_eq!(first["next_after"], 2);
+    let args = [
+        "page",
+        "--after",
+        "2",
+        "--expect",
+        first["sha256"].as_str().unwrap(),
+    ];
+    let next = invoke(LSS, &args, data.as_bytes());
+    let tail: Value = serde_json::from_slice(&next.stdout).unwrap();
+    assert_eq!(tail["hits"][0]["block"], 3);
+    assert_eq!(tail["hits"][1]["block"], 4);
+    assert_eq!(tail["more"], false);
+    for bad in [b"changed".as_slice(), b"\xff"] {
+        assert!(!invoke(MS, &args, bad).status.success());
+    }
+    assert!(!invoke(MS, &["page"], &b"<b>".repeat(129)).status.success());
+}
+
+#[test]
+fn saved_page_limits_follow_tokens_instead_of_document_density() {
+    let page = format!("{}<p>last", "<p>count=1 ".repeat(10000));
+    let out = invoke(MS, &["page"], page.as_bytes());
+    let data: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(data["blocks"], 10001);
+    let attributes = (0..128).map(|i| format!(" a{i}")).collect::<String>();
+    for (tail, ok) in [("", true), (" more", false)] {
+        let text = format!("<img{attributes}{tail}>");
+        assert_eq!(invoke(LSS, &["page"], text.as_bytes()).status.success(), ok);
+    }
+}

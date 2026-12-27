@@ -1946,6 +1946,7 @@ dependencies = [
  "flate2",
  "futures",
  "goblin",
+ "html5ever",
  "md-5 0.11.0",
  "regex",
  "reqwest",
