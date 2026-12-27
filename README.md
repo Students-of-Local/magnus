@@ -370,6 +370,18 @@ The client uses HTTPS and delegates name resolution to the local SOCKS5h listene
 
 The local listener sees the destination and timing. Replies can contain the terms or identifying links. Your host, terminal and agent may record input and output. Opening a result separately uses that application's network settings.
 
+## Find public posts without using a personal account
+
+With a trusted local Tor listener, try a public index first.
+
+```bash
+printf '%s\n' 'site:bsky.app trail maps' | ms private-search --source web
+```
+
+This searches indexed pages and sends the query to the web provider. Check dates and hosts before relying on a post. There is no direct fallback. The general `--private` flag controls routing and can still use configured account tokens.
+
+When you want an official access guide, run `ms key-help reddit` or substitute `x`, `bluesky`, `github`, `hf`, `youtube` or `twitch`. The offline JSON reply identifies which tokens Magnus can use. A null `environment` means the linked guide is for separate provider access. Supply only a provider name. Keep credentials out of chat and command arguments.
+
 ## Check routes before sending a query
 
 Run `lss proxy routes --json` for an offline summary. It counts configured and cached candidates without printing endpoints, querying providers or probing Tor. Positive recorded latencies are historical. The median averages both middle values for an even sample. A healthy label can come from configuration alone. It cannot establish speed, confidentiality, uptime or access.
