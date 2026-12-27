@@ -383,7 +383,7 @@ def status_reference(m):
                 raw = raw[:-1]
     else:
         return None
-    found = STATUS.fullmatch(re.split("[?#]", raw, 1)[0])
+    found = STATUS.fullmatch(re.split("[?#]", raw, maxsplit=1)[0])
     return found[1] if found and int(found[1]) < 1 << 64 else None
 
 
