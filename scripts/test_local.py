@@ -284,7 +284,13 @@ def check_files(d, root, binary, private):
                     outputs={"page-5.png": "a"*64, "page-5-repaired.png": "e"*64})
     hit, = readings("Kanely", pack(repaired, sample, crop))["hits"]
     assert hit["clockwise"] == 90 and hit["box_px"] == [0, 0, 50, 60] and hit["correction_ccw"] == 0
-    for update in (dict(file="other"), dict(pixels=[50,60]), dict(correction_ccw=1),
+    for bad in (dict(repaired, **sample), dict(repaired, lang="eng+"), dict(repaired, notice=False),
+                dict(repaired, pages=[dict(base, repair=fixture, sha256="e"*64)])):
+        readings("Café", pack(bad, sample), fail=True)
+    negative = dict(repaired, pages=[dict(base, repair=dict(fixture, negative=True))])
+    inverted = readings("Kanely", pack(negative, sample, crop), "--edits", "1")["hits"]
+    assert inverted[0]["negative"] is True and "negative" not in inverted[1]
+    for update in (dict(negative=1), dict(sha256="e"*64), dict(file="other"), dict(pixels=[50,60]), dict(correction_ccw=1),
                    dict(deskewed=True), dict(clockwise=True), dict(source_from_repaired=[[0,1,0],[-1,0,60]]),
                    dict(source_from_repaired=[[0,1,0],[-1,0,float("inf")]])):
         bad = dict(repaired, pages=[dict(base, repair=dict(fixture, **update))])

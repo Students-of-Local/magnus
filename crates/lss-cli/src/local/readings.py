@@ -57,6 +57,9 @@ def number(value):
 def repaired(meta, page, w, h, stem):
     # Verify the claimed geometry, never open the files named in the manifest.
     r = page["repair"]
+    require(r.keys() <= {"clockwise", "correction_ccw", "deskewed", "pixels",
+                         "file", "source_from_repaired", "negative"})
+    require("negative" not in r or r["negative"] is True)
     turn, a = r["clockwise"], r["correction_ccw"]
     require("views" not in page and type(turn) is int and turn in (0, 90, 180, 270))
     require(type(a) in (float, int) and abs(a) <= 12 and r["deskewed"] is bool(a))
@@ -77,16 +80,26 @@ def repaired(meta, page, w, h, stem):
     outputs = meta["outputs"]
     require(r["file"] == fixed and set(outputs) == {raw, fixed} and outputs[raw] != outputs[fixed])
     info = dict(page=page["page"], box_px=page["box_px"])
+    copy = dict(**info, file=fixed, clockwise=turn, correction_ccw=a)
+    if "negative" in r:
+        copy["negative"] = True
     return digest(meta["source_sha256"]), {
         digest(outputs[raw]): dict(**info, file=raw, clockwise=0),
-        digest(outputs[fixed]): dict(**info, file=fixed, clockwise=turn, correction_ccw=a),
+        digest(outputs[fixed]): copy,
     }
 
 
 def capture(meta):
     # Only one complete, uncropped page can join different image digests.
+    # A transcript merged into a manifest would silently lose its warnings.
+    require(meta.keys() <= {"source_sha256", "box_1000", "pages", "outputs", "lang", "notice"})
+    if "lang" in meta:
+        require(len(meta["lang"]) <= 64 and re.fullmatch(r"[A-Za-z0-9_]+(?:\+[A-Za-z0-9_]+)*", meta["lang"]))
+    if "notice" in meta:
+        require(isinstance(meta["notice"], str) and meta["notice"].strip())
     require(isinstance(meta["pages"], list) and isinstance(meta["outputs"], dict))
     page, = meta["pages"]
+    require(page.keys() <= {"page", "full_pixels", "box_px", "pixels", "repair", "views"})
     require(all(type(v) is int for v in [*meta["box_1000"], *page["pixels"]]))
     n = page["page"]
     w, h = page["full_pixels"]
@@ -114,6 +127,7 @@ def capture(meta):
     whole = dict(file=stem+".png", clockwise=0, box_px=page["box_px"], pixels=page["pixels"])
     locations = {}
     for item in [whole, *page["views"]]:
+        require(item.keys() == whole.keys())
         box, angle = expected.pop(item["file"])
         size = [box[2]-box[0], box[3]-box[1]]
         require(all(type(v) is int for v in [*item["box_px"], *item["pixels"], item["clockwise"]]))
