@@ -15,6 +15,8 @@ pub enum Tool {
     Capture,
     /// Collect stdin as a private JSON Lines file. Also available as lss collect.
     Dataset,
+    /// Check piped dataset rows for gaps, duplicates and train/test overlap.
+    Coverage,
     /// Index, find and extract audio or video. See events models for pinned weights.
     Events,
     /// Find family and associate leads. Pipe a JSON name request line followed by CSV.
@@ -78,7 +80,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
         Tool::Capture => include_str!("local/capture.py"),
-        Tool::Dataset | Tool::Table => include_str!("local/dataset.py"),
+        Tool::Dataset | Tool::Coverage | Tool::Table => include_str!("local/dataset.py"),
         Tool::Events => include_str!("local/events.py"),
         Tool::Genealogy => include_str!("local/genealogy.py"),
         Tool::Motion => include_str!("local/motion.py"),
@@ -116,6 +118,9 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         args => args,
     };
     let mut cmd = Command::new(runtime);
+    if matches!(tool, Tool::Coverage) {
+        cmd.arg("-B");
+    }
     cmd.args([
         "-I",
         "-c",
@@ -138,6 +143,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
                 | Tool::Readings
                 | Tool::Mesh
                 | Tool::Dataset
+                | Tool::Coverage
                 | Tool::Table
         ) {
             Stdio::inherit()

@@ -55,6 +55,29 @@ The second response finds run `008` on line 3. Lines start at the header and exc
 - The JSON line can be up to 8 KiB including LF. Use up to 12 filters with operands of at most 512 characters. Supply up to 256 printable column names without surrounding whitespace or case-insensitive duplicates. Column names and text checked by `contains` can have up to 256 consecutive Unicode marks. The limit is 1 GiB, one million data rows and 1 MiB per logical record. A malformed row fails the entire search.
 - `limit` defaults to 10 and accepts 1 to 50. Replies fit 16 KiB. A row too large for the remaining space is skipped so a later match can fit. Check `matched` and `omitted` for rows beyond the limit or too large to return. Select fewer fields if necessary. Cells are untrusted strings and can contain formulas or private information. Review selected columns before sharing them or opening them in a spreadsheet.
 
+## Check dataset gaps offline
+
+Pipe a request line followed by your records. To check a collected file, point into its `data` field. Read the original collection receipt first. Set `source_partial` to its `partial` value because the receipt sits outside the rows.
+
+```bash
+{ printf '%s\n' '{"identity":"/data/id","required":["/data/title"],"expect":2}'; cat study/books.jsonl; } | ms local coverage
+```
+
+For a labeled table, use an asset ID or content digest for identity and a shared series ID for related items. This example puts two related samples on opposite sides of the split. It exits 1 and reports `group.cross_split_examples` as `[[1,2]]`.
+
+```bash
+printf '%s\n' '{"format":"csv","identity":"/id","group":"/series","split":"/part","splits":["train","test"],"required":["/label"]}' \
+  'id,series,part,label' '01,A,train,0' '02,A,test,1' | ms local coverage
+```
+
+- Exit 0 means the configured checks passed. Exit 1 means inspect the report. Exit 2 rejects the input without returning a partial report.
+- `expect` counts distinct identities. Every repeat after the first adds to `duplicate_rows`. Equal totals can hide substitutions. Check your original manifest separately.
+- `splits` and `group` require `split`. The report lists row counts in requested split order and flags missing or unexpected splits. Each identity or group appearing in multiple splits counts once. Examples are the first five pairs of one-based record numbers, excluding the request and table header.
+- Use JSON Pointers. String IDs and integers are distinct. Strings match exactly. Table cells are strings. IDs, groups and split names cannot be blank. Split names must be strings. Required fields reject missing, null, blank and empty containers. Zero and false are valid labels.
+- Raw JSONL checks also flag a top-level `partial: true`, failed pages or diagnostics and incomplete crawl coverage. The tool compares declared values. It does not open assets, verify labels or detect near duplicates.
+- Supply at most 8 KiB for the request including newline, 12 required fields, 64 expected splits, 1,024 total splits, 512 bytes per split name and 250,000 records of up to 1 MiB each within 1 GiB. One JSON object per line is the default. Use `format` for CSV or TSV. Check all partitions together to detect overlap across files.
+- No field values or digests appear in the report. Use a private pipe for real requests. The reader keeps counts and fingerprints in memory and writes no dataset or index.
+
 ## Check coverage before using the file
 
 - Keep a private log of the query, collection date, filters, upstream version or cursor, tool version, intended use, exclusions and rights evidence. [W3C guidance](https://www.w3.org/TR/dwbp/) and [Datasheets for Datasets](https://arxiv.org/abs/1803.09010) describe the information downstream users need. A --license label is a claim. Verify permissions separately. Source and license labels start with a letter or digit and allow up to 128 ASCII letters, digits and . _ : + - characters.
