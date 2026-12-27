@@ -1,3 +1,5 @@
+mod process;
+
 use serde_json::json;
 use std::time::Duration;
 use tokio::process::Command;
@@ -405,7 +407,7 @@ async fn fetch_via_headless_chromium(
     }
     cmd.arg(target_url);
     renderer_process(
-        &mut cmd,
+        cmd,
         "headless_chromium",
         net.timeout_secs.clamp(8, 25),
         net.max_body_bytes,
@@ -414,7 +416,7 @@ async fn fetch_via_headless_chromium(
 }
 
 async fn renderer_process(
-    command: &mut Command,
+    mut command: Command,
     provider: &str,
     seconds: u64,
     limit: usize,
@@ -425,19 +427,16 @@ async fn renderer_process(
         provider: provider.into(),
         message: detail.into(),
     };
-    let mut child = command
-        .kill_on_drop(true)
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| LssError::ToolMissing {
-            tool: provider.into(),
-            hint: "check the configured renderer".into(),
-        })?;
+        .stderr(Stdio::null());
+    let mut child = process::Renderer::spawn(command).map_err(|_| LssError::ToolMissing {
+        tool: provider.into(),
+        hint: "check the configured renderer".into(),
+    })?;
     let pipe = child
-        .stdout
-        .take()
+        .take_output()
         .ok_or_else(|| fail("missing renderer output"))?;
     let response = async {
         let mut bytes = Vec::new();
@@ -515,7 +514,7 @@ async fn fetch_via_local_studio_use(
         command.args(["read", target_url]);
     }
     renderer_process(
-        &mut command,
+        command,
         "local-studio-use",
         net.timeout_secs.max(15),
         net.max_body_bytes,
@@ -538,7 +537,7 @@ mod tests {
         ] {
             let mut command = Command::new("/bin/sh");
             command.args(["-c", script]);
-            let result = renderer_process(&mut command, "fixture", 4, 4).await;
+            let result = renderer_process(command, "fixture", 4, 4).await;
             if ok {
                 assert_eq!(result.unwrap(), "view");
             } else {
