@@ -138,12 +138,19 @@ def geojson():
             for child in obj:
                 check(child, depth+1)
 
+    structural = {"geometry", "properties", "features", "coordinates", "geometries", "crs"}
+
+    def shape(obj, kind, members):
+        # RFC 7946 section 7.1. Only the defining members of this type belong
+        # here. Foreign metadata and arbitrary nested properties are separate.
+        require(type(obj) is dict and obj["type"] == kind and structural.intersection(obj) == members)
+
     raw = sys.stdin.buffer.read(16*1024**2+1)
     require(len(raw) <= 16*1024**2 and sum(raw.count(c) for c in b",[{") <= 1800000)
     data = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique,
                       parse_float=decimal, parse_int=decimal, parse_constant=decimal)
     check(data)
-    require(data["type"] == "FeatureCollection" and "crs" not in data)
+    shape(data, "FeatureCollection", {"features"})
     items = data["features"]
     require(type(items) is list and len(items) <= 100000)
     # Refuse a partial page from local tree, including the last page of a series.
@@ -152,9 +159,10 @@ def geojson():
         if key in data:
             require(type(data[key]) is Decimal and data[key] == expected)
     for n, feature in enumerate(items, 1):
+        shape(feature, "Feature", {"geometry", "properties"})
         geom, p = feature["geometry"], feature["properties"]
-        require(feature["type"] == "Feature" and geom["type"] == "Point")
-        require("crs" not in feature and "crs" not in geom and isinstance(p, dict))
+        shape(geom, "Point", {"coordinates"})
+        require(isinstance(p, dict))
         pos = geom["coordinates"]
         require(type(pos) is list and len(pos) in (2, 3) and all(type(v) is Decimal for v in pos))
         name = p.get("name", p.get("NAME", p.get("title")))
@@ -166,6 +174,9 @@ def import_xml(db, gpx):
     root, member = ("gpx", "wpt") if gpx else ("kml", "Placemark")
     spaces = ("", "http://www.topografix.com/GPX/1/1", "http://www.topografix.com/GPX/1/0") if gpx else (
         "", "http://www.opengis.net/kml/2.2")
+    placemark = {"name", "Point", "visibility", "open", "address", "phoneNumber", "Snippet",
+                 "snippet", "description", "LookAt", "Camera", "TimeSpan", "TimeStamp", "styleUrl",
+                 "Style", "StyleMap", "Region", "ExtendedData", "Metadata"}
     stack, fields = [], {}
     active = count = elements = length = 0
     ns = key = ""
@@ -190,10 +201,13 @@ def import_xml(db, gpx):
             return
         path = stack[active:]
         if not gpx and len(path) == 1:
-            require(tag not in ("LineString", "Polygon", "MultiGeometry", "Model", "LinearRing", "Track", "MultiTrack"))
-        if not gpx and path == ["Point"]:
-            require("point" not in fields)
-            fields["point"] = True
+            require(path[0] in placemark or
+                    (uri == "http://www.w3.org/2005/Atom" and tag in ("author", "link")))
+            if tag == "Point":
+                require("point" not in fields)
+                fields["point"] = True
+        if not gpx and len(path) > 1 and path[0] == "Point":
+            require(len(path) == 2 and path[1] in ("coordinates", "extrude", "altitudeMode"))
         if path == ["name"] or (gpx and path == ["type"]) or (not gpx and path == ["Point", "coordinates"]):
             require(tag not in fields)
             fields[tag] = []
