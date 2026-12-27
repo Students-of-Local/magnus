@@ -26,7 +26,7 @@ def mac(number=1, label=ARM, **changes):
     ) | changes
 
 
-def replay(*jobs, attempt=None, marker=None, reason=NO_RUNNER, total=None, offline=False):
+def replay(*jobs, attempt=None, marker=None, reason=NO_RUNNER, total=None, offline=False, seen=None):
     attempt = attempt or len(jobs) + 1
     prefix = "repos/test/example/"
     calls = []
@@ -39,7 +39,11 @@ def replay(*jobs, attempt=None, marker=None, reason=NO_RUNNER, total=None, offli
         if argv[2] == prefix + "actions/runs/99/jobs?filter=all&per_page=100":
             return json.dumps({"jobs": jobs, "total_count": total or len(jobs)})
         assert argv[2] in {prefix + f"check-runs/{job['id']}/annotations" for job in jobs}
-        return json.dumps([{"message": reason}])
+        job_id = int(argv[2].split("/")[-2])
+        if seen is not None:
+            seen.append(job_id)
+        message = reason[job_id] if isinstance(reason, dict) else reason
+        return json.dumps([{"message": message}])
 
     with tempfile.TemporaryDirectory() as tmp:
         output = Path(tmp, "output")
@@ -84,6 +88,40 @@ class RunnerChoice(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             replay(mac(), offline=True)
 
+    def test_selector_outage_does_not_poison_later_attempts(self):
+        outage = mac(2, name="Choose hosted macOS runner", labels=["ubuntu-latest"],
+                     conclusion="failure", runner_id=3)
+        self.assertEqual(replay(mac(), outage), f"label={INTEL}")
+        self.assertEqual(replay(mac(1, conclusion="failure"), outage), f"label={ARM}")
+        self.assertEqual(replay(outage | {"run_attempt": 1}), f"label={ARM}")
+        self.assertEqual(replay(mac(), mac(2, INTEL), outage | {"run_attempt": 3}), f"label={INTEL}")
+        for bad in [dict(conclusion="success"), dict(head_sha="wrong"), dict(status="queued"),
+                    dict(run_id=0), dict(labels=[ARM]), dict(name="unknown")]:
+            with self.assertRaises((ValueError, SystemExit)):
+                replay(mac(), outage | bad)
+
+    def test_each_cancellation_has_its_own_annotation(self):
+        for first, second in [(NO_RUNNER, "manual"), ("manual", NO_RUNNER)]:
+            seen = []
+            label = replay(mac(), mac(2), reason={1001: first, 1002: second}, seen=seen)
+            self.assertEqual(seen, [1001, 1002])
+            self.assertEqual(label, f"label={ARM}")
+
+    def test_aggregate_rejects_skips_and_failures(self):
+        gate = WORKFLOW.split("\n  verify:\n")[1]
+        self.assertIn("    if: always()", gate)
+        self.assertIn("    needs: [mac, verify-os]", gate)
+        self.assertIn("SELECTOR: ${{ needs.mac.result }}", gate)
+        self.assertIn("MATRIX: ${{ needs.verify-os.result }}", gate)
+        script = textwrap.dedent(gate.split("        run: |\n")[1])
+        for selector in ("success", "failure", "cancelled", "skipped"):
+            for matrix in ("success", "failure", "cancelled", "skipped"):
+                check = subprocess.run(
+                    ["bash", "-e", "-c", script], capture_output=True,
+                    env={"SELECTOR": selector, "MATRIX": matrix},
+                )
+                self.assertEqual(check.returncode == 0, selector == matrix == "success")
+
     def test_gate_still_depends_on_every_platform(self):
         selector, matrix = WORKFLOW.split("\n  verify-os:")
         self.assertNotIn("uses:", selector)
@@ -92,7 +130,7 @@ class RunnerChoice(unittest.TestCase):
             "needs: mac", "os: [ubuntu-latest, '${{ needs.mac.outputs.label }}', windows-latest]",
             "runs-on: ${{ matrix.os }}", "run: ./check.sh", "cargo build --release --bin lss",
             "cargo check --locked --workspace --all-targets --target aarch64-apple-darwin",
-            "needs: verify-os",
+
         ]:
             self.assertIn(rule, matrix)
         self.assertNotIn("continue-on-error", matrix)
