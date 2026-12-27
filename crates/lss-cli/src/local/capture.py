@@ -40,12 +40,16 @@ def options():
                    metavar=("LEFT", "TOP", "RIGHT", "BOTTOM"))
     p.add_argument("--views", choices=("letter", "spread"),
                    help="Add overlapping letter sections or upright and rotated halves of one page")
+    p.add_argument("--repair", action="store_true", help="Also export a deskewed, evenly lit reading copy")
+    p.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], help="Clockwise turn before repair")
     p.add_argument("--ocr", action="store_true")
     p.add_argument("--table", action="store_true")
     p.add_argument("--lang", default="eng")
     a = p.parse_args()
     if not (1 <= a.page <= 1_000_000 and 1 <= a.pages <= 24):
         raise Failure("Choose a positive start page up to 1000000 and a count from 1 to 24.")
+    if (a.rotate is not None and not a.repair) or (a.repair and a.views):
+        raise Failure("Use --rotate with --repair. Choose either --repair or --views.")
     if a.views and (a.pages != 1 or a.ocr or a.table or a.box != [0, 0, 1000, 1000]):
         raise Failure("Use views with one full page and without OCR or table extraction.")
     if a.table and a.pages != 1:
@@ -200,10 +204,83 @@ def export_views(image, mode, stem):
             cropped = cropped.rotate(-degrees, expand=True)
         target = stem.with_name(f"{stem.name}-{name}.png")
         cropped.save(target)
-        if target.stat().st_size > 8 * MIB:
-            raise Failure("A page view exceeds 8 MiB. Use a smaller scan or a single box.")
+        if not 0 < target.stat().st_size <= 8 * MIB:
+            raise Failure("A page view is empty or exceeds 8 MiB. Use a smaller scan or a single box.")
         views.append(dict(file=target.name, box_px=box, clockwise=degrees, pixels=cropped.size))
     return views
+
+
+def slope(gray):
+    """Measure horizontal text bands. Weak or isolated peaks do not justify rotating."""
+    import numpy as np
+
+    h, w = gray.shape
+    if min(w, h) < 96:
+        return 0.
+    core = gray[h//12:-h//12, w//12:-w//12]
+    y, x = np.nonzero(core < 160)
+    if not core.size * .003 < x.size < core.size * .32 or np.ptp(x) < w/4 or np.ptp(y) < h/5:
+        return 0.
+    stride = (len(x)+29999)//30000
+    x, y = x[::stride], y[::stride]
+
+    def profile(angle):
+        # Project foreground pixel centers on the axis perpendicular to the text.
+        rad = np.deg2rad(angle)
+        rows = np.rint(y*np.cos(rad) - x*np.sin(rad)).astype(int)
+        counts = np.bincount(rows-rows.min())
+        return np.convolve(counts, [1., 2., 1.])
+
+    def score(angle):
+        density = profile(angle)
+        return density @ density
+
+    grid = np.arange(-12, 12.25, .5)
+    scores = [score(a) for a in grid]
+    best = grid[np.argmax(scores)]
+    best = max((best+i/10 for i in range(-4, 5) if abs(best+i/10) <= 12), key=score)
+    density = profile(best)
+    bands = density > density.max() * .35
+    if (abs(best) < .3 or score(best) < max(score(0)*1.04, np.median(scores)*1.15)
+            or np.count_nonzero(bands & ~np.roll(bands, 1)) < 3):
+        return 0.
+    return round(float(best), 1)
+
+
+def repair(image, box, clockwise, remaining):
+    """Lift dark ink off uneven paper and resample only once, with an inverse map."""
+    import cv2 as cv
+    import numpy as np
+    from PIL import Image
+
+    cv.setNumThreads(2)
+    gray = np.asarray(image.convert("L"))
+    h, w = gray.shape
+    scale = min(1., 960/max(w, h))
+    size = max(1, round(w*scale)), max(1, round(h*scale))
+    small = cv.resize(gray, size, interpolation=cv.INTER_AREA)
+    # Estimate the paper locally, so a dark gutter needn't set contrast for the page.
+    paper = cv.morphologyEx(small, cv.MORPH_CLOSE, np.ones((25, 25), np.uint8))
+    paper = cv.GaussianBlur(paper, (11, 11), 0)
+    ink = cv.subtract(paper, small)
+    dy, dx = small.shape[0]//12, small.shape[1]//12
+    peak = np.percentile(ink[dy:small.shape[0]-dy, dx:small.shape[1]-dx], 99.5)
+    gain = min(7., 235/max(1, peak))
+    lut = np.clip(255 - (np.arange(256)-2)*gain, 0, 255).astype("uint8")
+    angle = slope(np.rot90(cv.LUT(ink, lut), -(clockwise//90)))
+    transform = cv.getRotationMatrix2D(((w-1)/2, (h-1)/2), angle-clockwise, 1.)
+    width, height = map(int, np.ceil(abs(transform[:, :2]) @ [w, h] - 1e-8))
+    if width * height > min(16_000_000, remaining) or max(width, height) > 16384:
+        raise Failure("Repaired pages exceed the pixel limit. Choose fewer pages or a smaller box.")
+    transform[:, 2] += [(width-w)/2, (height-h)/2]
+    inverse = cv.invertAffineTransform(transform)
+    inverse[:, 2] += box[:2]
+    background = cv.resize(paper, (w, h), interpolation=cv.INTER_LINEAR)
+    enhanced = cv.LUT(cv.subtract(background, gray), lut)
+    fixed = cv.warpAffine(enhanced, transform, (width, height), borderValue=255)
+    return Image.fromarray(fixed), dict(clockwise=clockwise, correction_ccw=angle,
+                                        deskewed=bool(angle), pixels=[width, height],
+                                        source_from_repaired=inverse.tolist())
 
 
 def export(a, work):
@@ -233,8 +310,8 @@ def export(a, work):
             total += pixels
             if pixels > MAX_PIXELS or total > MAX_TOTAL or getattr(im, "is_animated", False):
                 raise Failure("Use a single frame up to 24 MP and at most 144 MP per export.")
-            if a.views and (pixels > 16_000_000 or max(im.size) > 16384):
-                raise Failure("For views, use at most 16 MP and 16384 pixels per side.")
+            if (a.views or a.repair) and (pixels > 16_000_000 or max(im.size) > 16384):
+                raise Failure("For views or repair, use at most 16 MP and 16384 pixels per side.")
             view = ImageOps.exif_transpose(im)
             if im.mode.startswith("I;16") or (im.mode == "I" and im.format == "PNG"):
                 if "transparency" in im.info:
@@ -256,6 +333,12 @@ def export(a, work):
         report["pages"].append(dict(page=n, full_pixels=[w, h], box_px=box, pixels=image.size))
         if a.views:
             report["pages"][-1]["views"] = export_views(image, a.views, stem)
+        if a.repair:
+            image, detail = repair(image, box, a.rotate or 0, MAX_TOTAL-total)
+            total += image.width * image.height
+            stem = dest / f"page-{n}-repaired"
+            image.save(stem.with_suffix(".png"))
+            report["pages"][-1]["repair"] = dict(file=stem.with_suffix(".png").name, **detail)
         if a.table:
             report["detected_cells"], report["empty_table_ocr"] = cells(image, dest, a.lang)
         if a.ocr:
@@ -283,6 +366,8 @@ def export(a, work):
     if not os.path.samestat(now, info) or now.st_mtime_ns != info.st_mtime_ns or now.st_size != info.st_size:
         raise Failure("Input changed during export.")
     files = sorted(dest.iterdir())
+    if a.repair and any(not f.stat().st_size for f in dest.glob("*.png")):
+        raise Failure("A scan image could not be saved.")
     report["outputs"] = {f.name: sha(f) for f in files}
     (dest / "provenance.json").write_text(json.dumps(report, indent=2) + "\n")
     if sum(f.stat().st_size for f in dest.iterdir()) > 512 * MIB:

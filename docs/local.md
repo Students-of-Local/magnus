@@ -62,6 +62,10 @@ lss local capture form.png evidence/form --table
 
 Use the PNG for the figure, the searchable PDF or transcript for readers, and the word TSV for highlighting. Ruled tables produce CSV and JSON. Keep each provenance file with its outputs. For a new export choose a fresh destination.
 
+### Read a crooked or shadowed scan
+
+Use `ms local capture scan.pdf checked --page 2 --repair --ocr`. For a sideways page add `--rotate 90` or `--rotate 270` clockwise. Compare the repaired copy with the original before quoting names and numbers. See [scan repair](local-capture.md#make-a-second-reading-of-a-problem-scan) for dependencies, limits and how to map a word back to the source.
+
 ### Check missed headings and sideways writing
 
 When a full-page reader skips a name or reads only half a scan, keep the whole page and export extra views. Use a new folder for each export.

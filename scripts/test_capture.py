@@ -200,8 +200,24 @@ def check_views(root):
     pdf = root / "page-two"
     capture(root/"scan.pdf", pdf, "--views", "letter", "--page", "2")
     page, = json.loads((pdf/"provenance.json").read_text())["pages"]
-    assert page["page"] == 2 and all(v["file"].startswith("page-2-") for v in page["views"])
+    assert page["page"] == 2 and len(page["views"]) == 4
+    with Image.open(root/"book"/"page-2.png") as expected:
+        for v in page["views"]:
+            assert v["file"].startswith("page-2-")
+            with Image.open(pdf/v["file"]) as view:
+                assert view.tobytes() == expected.crop(tuple(v["box_px"])).tobytes()
     bad = root / "invalid-views"
+    capture(root/"scan.pdf", bad, "--views", "letter", "--pages", "2", fails=True)
+    assert not bad.exists()
+    code = runpy.run_path(str(SCRIPT))
+    with tempfile.TemporaryDirectory(dir=root) as scratch, patch.object(
+            Image.Image, "save", lambda _, path: path.touch()):
+        try:
+            code["export_views"](white, "letter", Path(scratch)/"page-1")
+        except code["Failure"]:
+            pass
+        else:
+            raise AssertionError("Accepted empty view")
     for options in (["--table"], ["--ocr"], ["--box", "1", "0", "1000", "1000"], ["--pages", "2"]):
         capture(source, bad, "--views", "letter", *options, fails=True)
         assert not bad.exists()
@@ -213,10 +229,109 @@ def check_views(root):
     capture(source, root/"smallest", "--views", "spread")
 
 
+def check_repair(root):
+    import numpy as np
+    from collections import Counter
+
+    src, basic = root/"light.png", root/"plain"
+    lines = ["Northern records archive", "Ledger number 1392", "West station shipments",
+             "April second delivery", "Three boxes of apples", "Supplier Cedar Farm",
+             "Seven crates of pears", "Volume eighteen page 35", "South station receipts",
+             "Transfer confirmed"]
+    clear = Image.new("L", (1320, 1140), 255)
+    font = ImageFont.load_default(size=51)
+    for i, line in enumerate(lines):
+        ImageDraw.Draw(clear).text((170, 96+i*95), line, fill=0, font=font)
+    expected = Counter(" ".join(lines).lower().split())
+
+    def hits(dest):
+        return sum((expected & Counter((dest/"reading.txt").read_text().lower().split())).values())
+
+    clear.save(src)
+    capture(src, basic, "--ocr")
+    control = root/"control"
+    capture(src, control, "--repair", "--ocr")
+    assert hits(control) >= max(30, hits(basic))
+    for degrees in (6, -8):
+        sheet = clear.rotate(degrees, Image.Resampling.BICUBIC, expand=True, fillcolor=255)
+        y, x = np.ogrid[:sheet.height, :sheet.width]
+        x, y = x/sheet.width, y/sheet.height
+        light = 242 - 100*(.47*x + .32*y + .3*np.sin(4*x+y) + .5*np.exp(-((x-.1)/.06)**2))
+        weak = light - .16*(255-np.asarray(sheet)) + np.random.default_rng(11).normal(0, 1.4, light.shape)
+        image = Image.fromarray(weak.clip(0, 255).astype("uint8"))
+        ImageDraw.Draw(image).rectangle((0, 0, image.width-1, image.height-1), outline=9, width=27)
+        image.save(src)
+        old, new = root/f"before-{degrees}", root/f"after-{degrees}"
+        capture(src, old, "--ocr")
+        capture(src, new, "--repair", "--ocr", embedded=True)
+        assert hits(new) >= max(28, hits(old)+12), (degrees, hits(new), hits(old))
+        proof = json.loads((new/"provenance.json").read_text())
+        record = proof["pages"][0]["repair"]
+        assert record["deskewed"] and abs(degrees+record["correction_ccw"]) < .45
+        assert (new/"page-1.png").read_bytes() == (old/"page-1.png").read_bytes()
+        assert record["file"] == "page-1-repaired.png"
+        for name, digest in proof["outputs"].items():
+            assert hashlib.sha256((new/name).read_bytes()).hexdigest() == digest
+        matrix = np.vstack((record["source_from_repaired"], [0, 0, 1]))
+        w, h = record["pixels"]
+        for a in (-.5, image.width-.5):
+            for b in (-.5, image.height-.5):
+                xx, yy, _ = np.linalg.solve(matrix, [a, b, 1])
+                assert -.501 <= xx <= w-.499 and -.501 <= yy <= h-.499
+        with (new/"page-1-repaired.tsv").open(newline="") as data:
+            box = next(row for row in csv.DictReader(data, delimiter="\t") if row["level"] == "1")
+            assert [int(box["width"]), int(box["height"])] == [w, h]
+        assert b"Ledger" in subprocess.check_output(["pdftotext", new/"searchable.pdf", "-"])
+        capture(src, new, "--repair", fails=True)
+
+    # A lone dot is not a text line. Use it to check center coordinates and the crop offset.
+    dot = Image.new("L", (600, 400), 236)
+    ImageDraw.Draw(dot).rectangle((187, 219, 193, 225), fill=60)
+    dot.save(src)
+    for turn in (0, 90, 180, 270):
+        out = root/f"rotated-{turn}"
+        capture(src, out, "--repair", "--rotate", str(turn), "--box", "100", "250", "900", "950")
+        record = json.loads((out/"provenance.json").read_text())["pages"][0]["repair"]
+        assert record["clockwise"] == turn and not record["deskewed"]
+        with Image.open(out/record["file"]) as im:
+            assert im.mode == "L" and list(im.size) == record["pixels"]
+            y, x = np.nonzero(np.asarray(im) < 128)
+            marker = np.array(record["source_from_repaired"]) @ [x.mean(), y.mean(), 1]
+            assert np.allclose(marker, [190, 222])
+
+    pdf = root/"repair-pdf"
+    capture(root/"scan.pdf", pdf, "--page", "2", "--pages", "2", "--repair", "--ocr")
+    assert b"PLANET" in subprocess.check_output(["pdftotext", pdf/"searchable.pdf", "-"])
+    proof = json.loads((pdf/"provenance.json").read_text())
+    assert [p["repair"]["file"] for p in proof["pages"]] == ["page-2-repaired.png", "page-3-repaired.png"]
+    assert not proof["pages"][1]["repair"]["deskewed"] and proof["empty_ocr_pages"] == [3]
+
+    table = Image.new("L", (1000, 400), 205)
+    draw = ImageDraw.Draw(table)
+    draw.rectangle((100, 50, 900, 350), outline=166, width=5)
+    draw.line((500, 50, 500, 350), fill=166, width=5)
+    table.transpose(Image.Transpose.ROTATE_90).save(src)
+    cells = root/"straight-table"
+    result = capture(src, cells, "--repair", "--rotate", "90", "--table")
+    assert result["cells"] == 2
+    left, right = json.loads((cells/"cells.json").read_text())
+    assert left["xywh_px"][0] < 120 and right["xywh_px"][0] > 490
+
+    bad = root/"invalid-repair"
+    for flags in (["--rotate", "0"], ["--repair", "--views", "spread"], ["--repair", "--rotate", "1"]):
+        capture(src, bad, *flags, fails=True)
+        assert not bad.exists()
+    # Input fits but correcting the angle would exceed 16 MP.
+    clear.rotate(5, Image.Resampling.BICUBIC, expand=True, fillcolor=255).resize((4000, 3900)).save(src)
+    assert "Repaired pages" in capture(src, bad, "--repair", fails=True)["error"]
+    assert not bad.exists()
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(tmp))
         check_views(Path(tmp))
+        check_repair(Path(tmp))
         check_rollback(Path(tmp))
         test_quoted_word(Path(tmp))
         test_reading_copy(Path(tmp))
