@@ -10,13 +10,13 @@ pub(super) fn push_proxy(args: &mut Vec<String>, proxy: Option<&str>) -> Result<
         return Ok(());
     };
     if raw.contains(['@', '\\', ',', ';'])
-        || raw.chars().any(char::is_whitespace)
+        || raw.chars().any(|c| c.is_whitespace() || c.is_control())
         || !url::Url::parse(raw).is_ok_and(|p| {
             matches!(p.scheme(), "http" | "https" | "socks5" | "socks5h")
                 && raw
                     .strip_prefix(p.scheme())
                     .and_then(|s| s.strip_prefix("://"))
-                    .is_some_and(|v| !v.starts_with('/'))
+                    .is_some_and(|v| !v.strip_suffix('/').unwrap_or(v).contains('/'))
                 && p.host().is_some()
                 && p.username().is_empty()
                 && p.password().is_none()
@@ -77,6 +77,7 @@ async fn run(mut cmd: Command, provider: &str, seconds: u64, capture: bool) -> R
         message: detail.into(),
     };
     let mut child = cmd
+        .env_remove("FFREPORT")
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -129,6 +130,9 @@ mod tests {
                 port.parse::<u16>().unwrap(),
             ))
             .unwrap();
+            if env::var_os("FFREPORT").is_some() {
+                return;
+            }
             peer.set_read_timeout(Some(Duration::from_secs(12)))
                 .unwrap();
             let _ = peer.read(&mut [0]);
@@ -139,6 +143,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut cmd = Command::new(env::current_exe().unwrap());
         cmd.args(["--exact", "media::command::tests::holding_peer"])
+            .env("FFREPORT", "file=fixture")
             .env(
                 "LSS_MEDIA_TEST_PORT",
                 listener.local_addr().unwrap().port().to_string(),
@@ -188,13 +193,25 @@ test "$YTDLP_NO_PLUGINS" = 1
 test "$1" = "--ignore-config"
 block() { dd if=/dev/zero bs=1048576 count=8 2>/dev/null; }
 case "$*" in
+    *--dump-*)
+        while test "$1" != "--";do shift;done
+        test "$#" -eq 2
+        case "$2" in
+            'https://example.org/clip'|'ytsearch1:valid words'|ytsearch1:after) ;;
+            ytsearch1:before) echo bad;;
+            *) exit 5;;
+        esac
+        echo '{"id":"one","title":"Clip"}'
+        if test "$2" = ytsearch1:after;then echo bad;fi;;
     *--write-subs*)
+        : > "$0.called"
         while test "$1" != "-o";do shift;done
         printf 'WEBVTT\n\n00:00.000 --> 00:02.000\ntest\n' > "${2%/*}/sub.en.vtt"
         echo synthetic-diagnostic >&2
         exit 1;;
     *invalid*) printf '\377';;
-    *flood*) block;printf x;;
+    *truncated*) printf '\342\202';;
+    *flood*) block;printf x;exec sleep 20;;
     *) block >&2;block;;
 esac
 "#,
@@ -206,17 +223,46 @@ esac
             run_ytdlp(bin, &[], 8).await.unwrap().len(),
             OUTPUT_LIMIT as usize
         );
-        for arg in ["invalid", "flood"] {
-            assert!(run_ytdlp(bin, &[arg.into()], 8).await.is_err());
+        for (arg, expected) in [
+            ("invalid", "invalid UTF-8 in media response"),
+            ("truncated", "invalid UTF-8 in media response"),
+            ("flood", "output exceeds 8 MiB"),
+        ] {
+            assert!(matches!(run_ytdlp(bin, &[arg.into()], 8).await,
+                Err(LssError::Upstream { message, .. }) if message == expected));
         }
         let cfg = crate::config::MediaConfig {
             ytdlp_bin: bin.into(),
             ..Default::default()
         };
-        let err = crate::media::fetch_transcript("https://example.org/clip", "en", None, &cfg)
+        let url = "https://example.org/clip";
+        assert_eq!(
+            crate::media::inspect_media(url, None, &cfg)
+                .await
+                .unwrap()
+                .id,
+            "one"
+        );
+        let search = |q| crate::media::search_media_platform(q, "youtube", 1, None, &cfg);
+        assert_eq!(search("valid words").await.unwrap()[0].id, "one");
+        for q in ["before", "after"] {
+            assert!(
+                matches!(search(q).await, Err(LssError::Parse { message, .. }) if message == "invalid media metadata")
+            );
+        }
+        let called = path.with_extension("called");
+        for lang in ["all", " All ", "ALL"] {
+            assert!(
+                matches!(crate::media::fetch_transcript(url, lang, None, &cfg).await,
+                Err(LssError::InvalidArgument { field, .. }) if field == "lang")
+            );
+            assert!(!called.exists());
+        }
+        let err = crate::media::fetch_transcript(url, "pt-BR", None, &cfg)
             .await
             .unwrap_err()
             .to_string();
+        assert!(called.exists());
         assert!(err.contains("did not finish") && !err.contains("synthetic-diagnostic"));
     }
 
@@ -236,6 +282,9 @@ esac
             "socks5h://user:hidden@127.0.0.1:9050",
             "http://host/?key=hidden",
             "http://host/#hidden",
+            "http://proxy.test/hidden/..",
+            "socks5h://proxy.test/%2e/",
+            "socks5h://proxy.test\u{1b}",
         ] {
             let mut args = vec![];
             assert!(

@@ -135,6 +135,7 @@ pub async fn fetch_transcript_with_query(
         lang.trim()
     };
     if sub_lang.len() > 48
+        || sub_lang.eq_ignore_ascii_case("all")
         || !sub_lang
             .split('-')
             .all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric()))
