@@ -499,3 +499,94 @@ fn bytes_batch_limits_input_and_never_returns_partial_results() {
         );
     }
 }
+
+#[test]
+fn records_use_exact_positions_and_resume_on_whole_rows() {
+    let mut data = vec![0; 262_141];
+    let expression =
+        "0:f32le=1.0000000596046448,4:u16be:9:5=21,6:i8=-4..2,7:u64le=18446744073709551615";
+    let mut args = [
+        "bytes", "records", expression, "--stride", "15", "--from", "262141", "--to", "262216",
+        "--limit", "1",
+    ];
+    for (x, flag, i) in [(1, 21, -4), (0, 21, -4), (1, 5, -4), (1, 21, 3), (1, 21, 2)] {
+        data.extend_from_slice(&(0x3f800000_u32 + x).to_le_bytes());
+        data.extend_from_slice(&(0x8001_u16 | flag << 9).to_be_bytes());
+        data.push(i as u8);
+        data.extend_from_slice(&u64::MAX.to_le_bytes());
+    }
+    data.push(42);
+    let out = same_json(&args, &data, 0);
+    assert_eq!(out["width"], 15);
+    assert_eq!(out["offsets"], json!([262141]));
+    assert_eq!(out["next_from"], 262156);
+    args[6] = "262156";
+    let mut next = args.to_vec();
+    next.extend(["--expect", out["sha256"].as_str().unwrap()]);
+    let page = same_json(&next, &data, 0);
+    assert_eq!(page["offsets"], json!([262201]));
+    assert!(page.get("next_from").is_none());
+    *data.last_mut().unwrap() = 41;
+    assert!(same_json(&next, &data, 1).get("offsets").is_none());
+}
+
+#[test]
+fn records_validate_even_after_filling_a_page() {
+    for expr in [
+        "0:u8=PRIVATE",
+        "0:u8=256",
+        "0:u16be:4:5=32",
+        "1:u64le=1",
+        "0:i8=-129..1",
+        "0:i64le=9223372036854775808",
+        "0:f64be=NaN",
+        "0:f32le=1e-100",
+        "0:f64le=-1e999",
+        "0:u8=..0",
+        "0:u8=2..1",
+        "0:f32le=0...5",
+    ] {
+        let out = same_json(&["bytes", "records", expr, "--stride", "8"], &[0; 8], 1);
+        assert!(!out.to_string().contains("PRIVATE"));
+    }
+    for flags in [
+        vec![],
+        vec!["--stride", "0"],
+        vec!["--stride", "65537"],
+        vec!["--stride", "2"],
+        vec!["--stride", "1", "--to", "8"],
+        vec!["--stride", "1", "--length", "1"],
+    ] {
+        let mut args = vec!["bytes", "records", "0:u8=0", "--limit", "1"];
+        args.extend(flags);
+        assert!(same_json(&args, &[0; 7], 1).get("offsets").is_none());
+    }
+    assert_eq!(
+        same_json(&["bytes", "hex", "00", "--stride", "1"], b"", 1)["ok"],
+        false
+    );
+}
+
+#[test]
+fn one_byte_predicate_sets_keep_boundary_hits_and_ranges() {
+    let split = 256 * 1024;
+    let mut raw = vec![9; split + 5];
+    raw[0] = 11;
+    raw[split - 1..=split + 3].copy_from_slice(&[75, 11, 139, 203, 11]);
+    let query = |expr| {
+        same_json(
+            &[
+                "bytes", "records", expr, "--stride", "1", "--from", "1", "--to", "262147",
+            ],
+            &raw,
+            0,
+        )["offsets"]
+            .clone()
+    };
+    assert_eq!(query("0:u8=11"), json!([split]));
+    assert_eq!(
+        query("0:u8:0:6=11"),
+        json!([split - 1, split, split + 1, split + 2])
+    );
+    assert_eq!(query("0:i8=-128..-1,0:u8=0..1"), json!([]));
+}

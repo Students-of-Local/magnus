@@ -70,4 +70,6 @@ Only save or export when requested. Use approved destinations and return the rec
 
 Read several [binary fields](../../docs/local-analysis.md#decode-fields-in-one-pass) together with `ms bytes fields '80:u32le,84:f32le,132:u16le:0:5' < part.stl`. Verify the source layout and cite the complete digest. Values are strings.
 
+For [fixed-width records](../../docs/local-analysis.md#filter-fixed-width-binary-records), use `ms bytes records '48:u16le:0:5=21,12:f32le=0..2' --stride 50 --from 84 < part.stl`. Field offsets are relative to each record. Hit offsets are absolute. Continue with `--from` set to `next_from` and check the full digest with `--expect`.
+
 To [check several binary values](../../docs/local-analysis.md#search-for-several-values-in-one-pass), use `ms bytes batch`. Write a JSON array line to stdin before the file bytes. Map results by row order and use each row's own cursor. Pin the file digest with `--expect` when paging.
