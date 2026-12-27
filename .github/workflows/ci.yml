@@ -6,7 +6,7 @@ on:
   pull_request:
 
 jobs:
-  # Every OS job depends on this root. A partial retry must not switch hosts.
+  # Two independent roots distinguish a full retry from one root and its dependents.
   attempt:
     name: Record verification attempt
     permissions: {}
@@ -17,9 +17,19 @@ jobs:
       - id: run
         run: echo "number=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
+  peer:
+    name: Confirm retry scope
+    permissions: {}
+    runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.run.outputs.number }}
+    steps:
+      - id: run
+        run: echo "number=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
   mac:
     name: Choose hosted macOS runner
-    needs: attempt
+    needs: [attempt, peer]
     permissions:
       actions: read
       checks: read
@@ -32,6 +42,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          PEER_ATTEMPT: ${{ needs.peer.outputs.number }}
           FULL_ATTEMPT: ${{ needs.attempt.outputs.number }}
         shell: python
         run: |
@@ -50,7 +61,7 @@ jobs:
               attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
               if attempt == 1:
                   return arm
-              if int(os.environ["FULL_ATTEMPT"]) != attempt:
+              if any(int(os.environ[key]) != attempt for key in ("FULL_ATTEMPT", "PEER_ATTEMPT")):
                   raise SystemExit("Re-run all jobs to reselect the Mac.")
               run = int(os.environ["GITHUB_RUN_ID"])
               data = api(f"actions/runs/{run}/jobs?filter=all&per_page=100")
@@ -62,6 +73,16 @@ jobs:
                   prior = [j for j in jobs if j["run_attempt"] == number]
                   macs = [j for j in prior if j["name"] in (f"verify ({arm})", f"verify ({intel})")]
                   if not macs:
+                      # Retrying only a non-Mac job can leave an attempt with
+                      # its record and the aggregate but no selector. Validate
+                      # the entire attempt before carrying prior evidence.
+                      other = {"verify": "ubuntu-latest", "verify (ubuntu-latest)": "ubuntu-latest",
+                               "verify (windows-latest)": "windows-latest"}
+                      if number > 1 and prior and all(
+                              j["name"] in other and j["labels"] == [other[j["name"]]]
+                              and j["run_id"] == run and j["head_sha"] == os.environ["RUN_HEAD"]
+                              and j["status"] == "completed" for j in prior):
+                          continue
                       # A failed selection creates no OS jobs. It cannot prove
                       # capacity or change the last verified architecture.
                       selector, = [j for j in prior if j["name"] == "Choose hosted macOS runner"]

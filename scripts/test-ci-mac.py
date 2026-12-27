@@ -26,7 +26,7 @@ def mac(number=1, label=ARM, **changes):
     ) | changes
 
 
-def replay(*jobs, attempt=None, marker=None, reason=NO_RUNNER, total=None, offline=False, seen=None):
+def replay(*jobs, attempt=None, marker=None, peer=None, reason=NO_RUNNER, total=None, offline=False, seen=None):
     attempt = attempt or len(jobs) + 1
     prefix = "repos/test/example/"
     calls = []
@@ -49,7 +49,7 @@ def replay(*jobs, attempt=None, marker=None, reason=NO_RUNNER, total=None, offli
         output = Path(tmp, "output")
         env = dict(
             GITHUB_RUN_ATTEMPT=str(attempt), FULL_ATTEMPT=str(marker or attempt),
-            GITHUB_RUN_ID="99", GITHUB_REPOSITORY="test/example",
+            PEER_ATTEMPT=str(peer or attempt), GITHUB_RUN_ID="99", GITHUB_REPOSITORY="test/example",
             GITHUB_OUTPUT=str(output), RUN_HEAD="test-head",
         )
         with patch.dict(os.environ, env, clear=True), patch.object(subprocess, "check_output", fixture):
@@ -121,6 +121,34 @@ class RunnerChoice(unittest.TestCase):
                     env={"SELECTOR": selector, "MATRIX": matrix},
                 )
                 self.assertEqual(check.returncode == 0, selector == matrix == "success")
+
+    def test_two_independent_roots_must_both_run_again(self):
+        flow = WORKFLOW.split("\n  mac:\n")[0]
+        self.assertNotIn("needs:", flow)
+        self.assertIn("needs: [attempt, peer]", WORKFLOW)
+        self.assertIn("FULL_ATTEMPT: ${{ needs.attempt.outputs.number }}", WORKFLOW)
+        self.assertIn("PEER_ATTEMPT: ${{ needs.peer.outputs.number }}", WORKFLOW)
+        for a, b in [(1, 2), (2, 1), (1, 1)]:
+            with self.assertRaises(SystemExit):
+                replay(mac(), marker=a, peer=b)
+
+    def test_unrelated_retries_carry_no_mac_evidence(self):
+        for name, os_label in [("verify", "ubuntu-latest"), ("verify (ubuntu-latest)", "ubuntu-latest"),
+                               ("verify (windows-latest)", "windows-latest")]:
+            other = mac(2, name=name, labels=[os_label], conclusion="success")
+            seen = []
+            self.assertEqual(replay(mac(), other, seen=seen), f"label={INTEL}")
+            self.assertEqual(seen, [1001])
+            self.assertEqual(replay(mac(conclusion="failure"), other), f"label={ARM}")
+            self.assertEqual(replay(mac(), mac(2, INTEL), other | {"run_attempt": 3}), f"label={INTEL}")
+            for bad in [dict(run_id=0), dict(head_sha="wrong"), dict(status="queued"), dict(labels=[ARM]),
+                        dict(name="unrecognized")]:
+                with self.assertRaises((SystemExit, ValueError)):
+                    replay(mac(), other | bad)
+            with self.assertRaises((SystemExit, ValueError)):
+                replay(other | {"run_attempt": 1})
+        self.assertEqual(replay(mac(), other, other | {"name": "verify", "labels": ["ubuntu-latest"]},
+                                attempt=3), f"label={INTEL}")
 
     def test_gate_still_depends_on_every_platform(self):
         selector, matrix = WORKFLOW.split("\n  verify-os:")
