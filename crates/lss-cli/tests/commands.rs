@@ -160,3 +160,106 @@ async fn handwriting_uses_one_local_request_and_no_fallback() {
         ]}])
     );
 }
+
+#[test]
+fn bytes_find_overlaps_and_reopen_the_exact_stream() {
+    let raw = b"ababa";
+    let found = same_json(&["bytes", "hex", "61 62 61", "--limit", "1"], raw, 0);
+    assert_eq!(found["width"], 3);
+    assert_eq!(found["size"], 5);
+    assert_eq!(found["offsets"], serde_json::json!([0]));
+    assert_eq!(found["more"], true);
+    assert_eq!(found["next_from"], 1);
+    let sha = found["sha256"].as_str().unwrap();
+    let last = same_json(
+        &[
+            "bytes", "utf8", "aba", "--from", "1", "--to", "0x5", "--expect", sha,
+        ],
+        raw,
+        0,
+    );
+    assert_eq!(last["offsets"], serde_json::json!([2]));
+    assert_eq!(last["more"], false);
+    assert!(last.get("next_from").is_none());
+    let view = ["bytes", "view", "0x01", "--length", "0x3", "--expect", sha];
+    assert_eq!(same_json(&view, raw, 0)["hex"], "626162");
+    assert!(same_json(&view, b"ababz", 1).get("hex").is_none());
+    let none = same_json(&["bytes", "utf8", "secret"], b"", 0);
+    assert_eq!(
+        none["sha256"],
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    assert!(!none.to_string().contains("secret"));
+}
+
+#[test]
+fn bytes_cross_blocks_at_unaligned_offsets() {
+    let mut buf = vec![0; (1 << 19) + 2];
+    for i in [262143, 524287] {
+        buf[i..i + 3].copy_from_slice(&[0xfe, 0, 0xff]);
+    }
+    let doc = same_json(&["bytes", "hex", "fe00ff"], &buf, 0);
+    assert_eq!(doc["offsets"], serde_json::json!([262143, 524287]));
+    let cut = same_json(
+        &[
+            "bytes", "hex", "fe00ff", "--from", "262144", "--to", "524289",
+        ],
+        &buf,
+        0,
+    );
+    assert_eq!(cut["offsets"], serde_json::json!([]));
+    for (kind, data) in [
+        ("utf16le", &[0x3e, 0xd8, 0xed, 0xdd]),
+        ("utf16be", &[0xd8, 0x3e, 0xdd, 0xed]),
+    ] {
+        let doc = same_json(&["bytes", kind, "🧭"], data, 0);
+        assert_eq!(doc["offsets"], serde_json::json!([0]));
+    }
+}
+
+#[test]
+fn bytes_reject_invalid_values_without_echoing_them() {
+    for options in [
+        "hex PRIVATE",
+        "hex f",
+        "hex 0x41",
+        "u16le 65536",
+        "u32be +2",
+        "view 3 --length 3",
+        "view 0",
+        "view 0 --length 1 --from 0",
+        "utf8 a --length 3",
+        "utf8 a --limit 65",
+        "utf8 a --limit +2",
+        "utf8 a --expect PRIVATE",
+        "utf8 a --to 6",
+        "utf8 a --from 2 --to 2",
+        "utf8 a --limit PRIVATE",
+        "utf8 a --PRIVATE",
+    ] {
+        let args: Vec<_> = std::iter::once("bytes")
+            .chain(options.split_whitespace())
+            .collect();
+        let result = same_json(&args, b"", 1);
+        assert!(!result.to_string().contains("PRIVATE") && result.get("offsets").is_none());
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn closed_binary_reader_fails_quietly() {
+    for cli in [LSS, MS] {
+        let mut child = Command::new(cli)
+            .args(["bytes", "view", "0", "--length", "1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stdout.take());
+        child.stdin.take().unwrap().write_all(b"x").unwrap();
+        let res = child.wait_with_output().unwrap();
+        assert_eq!(res.status.code(), Some(1));
+        assert!(res.stderr.is_empty());
+    }
+}

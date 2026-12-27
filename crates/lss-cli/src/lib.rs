@@ -1,3 +1,4 @@
+mod bytes;
 mod doctor;
 mod extra_cmds;
 mod files;
@@ -66,6 +67,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Search raw stdin for exact bytes or read a verified slice. Always offline.
+    Bytes(bytes::Args),
     /// Collect JSON, JSONL, CSV or TSV from stdin into a private JSONL dataset. See docs/datasets.md.
     #[command(disable_help_flag = true)]
     Collect {
@@ -1032,6 +1035,9 @@ pub fn start(name: &'static str) {
                 .and_then(|mut matches| Cli::from_arg_matches_mut(&mut matches));
             let cli = match parsed {
                 Ok(cli) => cli,
+                Err(e) if e.use_stderr() && is_command("bytes", std::env::args_os().skip(1)) => {
+                    return json_exit(Err(bytes::invalid()));
+                }
                 Err(e)
                     if e.use_stderr()
                         && is_command("check-source", std::env::args_os().skip(1)) =>
@@ -1068,6 +1074,9 @@ pub fn start(name: &'static str) {
                 }
                 Err(e) => e.exit(),
             };
+            if let Commands::Bytes(args) = &cli.command {
+                return json_exit(bytes::run(args, std::io::stdin().lock()));
+            }
             if let Commands::CheckSource = cli.command {
                 let result = lss_core::search::source_check::inspect(std::io::stdin().lock())
                     .ok_or_else(|| {
@@ -1119,17 +1128,24 @@ pub fn start(name: &'static str) {
     }
 }
 
+fn json_exit(result: Result<Value>) -> i32 {
+    use std::io::Write;
+    let (status, value) = match result {
+        Ok(v) => (0, v),
+        Err(e) => (1, json!({"ok":false,"code":e.code(),"error":e.to_string()})),
+    };
+    let mut out = std::io::stdout().lock();
+    if writeln!(out, "{value}").and_then(|_| out.flush()).is_err() {
+        1
+    } else {
+        status
+    }
+}
+
 fn finish(result: Result<()>, json_mode: bool) -> i32 {
     if let Err(err) = result {
         if json_mode {
-            println!(
-                "{}",
-                json!({
-                    "ok": false,
-                    "code": err.code(),
-                    "error": err.to_string()
-                })
-            );
+            return json_exit(Err(err));
         } else {
             eprintln!("error [{}]: {err}", err.code());
         }
@@ -1191,6 +1207,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Commands::CheckSource
+        | Commands::Bytes(_)
         | Commands::Files { .. }
         | Commands::Collect { .. }
         | Commands::Local { .. }

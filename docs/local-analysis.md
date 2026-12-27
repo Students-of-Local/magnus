@@ -48,3 +48,19 @@ ms local inspect dicom image.dcm 1
 - Medical image inspection checks stored integer ranges and whether every stored value in one plane is identical. Select a one-based plane, default 1. Shape is rows, columns and count. No identifiers, pixels, scaling, orientation correction, windowing, clinical interpretation or diagnosis. Use de-identified research files and verify with the originating viewer.
 - NIfTI accepts uncompressed single-file NIfTI-1 3D volumes in either byte order with signed or unsigned 8 or 16 bit samples, an aligned offset, a zero extension flag and no trailing data. Plane selects the third axis. See the [header fields](https://nifti.nimh.nih.gov/nifti-1/documentation/nifti1fields.html).
 - DICOM requires optional pydicom (tested with 3.0.2). Use `LSS_LOCAL_PYTHON` to select an environment that already has it. Only a subset of [Part 10](https://dicom.nema.org/medical/dicom/current/output/chtml/part10/chapter_7.html) files works. Explicit VR Little Endian, MR, DX or CR, monochrome, full-width 8 or 16 bit integers, version 1 file metadata with required identifiers and matching image storage class, fewer than 10,000 ordered elements with defined lengths, pixel data last. Compressed images and partial-width samples fail. For a synthetic check run `python3 -I scripts/test_imaging.py target/debug/lss` with that environment.
+
+## Search raw bytes in any file
+
+Pipe a finite binary stream to either CLI. This native command works offline, including on inputs larger than the 32 MiB limit for `local inspect bytes`. It never runs the input. Examples use a shell with binary redirection.
+
+```sh
+ms bytes hex '50 4b 03 04' < parts.3mf
+ms bytes utf16le "Drawing" --limit 3 < catalog.dat
+ms bytes u32le 1200 --from 80 --to 84 < model.stl
+ms bytes view 0x50 --length 4 < model.stl
+```
+
+- Use `hex` with compact digits or single spaces between octets, `utf8`, `utf16le`, `utf16be`, or unsigned `u16le`, `u16be`, `u32le`, `u32be`, `u64le`, `u64be`. Text matches its exact encoding without an added byte order mark. Numbers use decimal or a `0x` prefix.
+- Search patterns span 1 to 4,096 bytes. Each zero-based `offsets` entry starts a match of `width` bytes. Overlaps count. A match must fit within the selected interval, from `--from` inclusive to `--to` exclusive. The default is the whole input. An explicit end past EOF fails.
+- Request 1 to 64 hits with `--limit` (default 10). If `more` is true, repeat with `--from` set to `next_from` and `--expect` set to the first response's `sha256`. Use the same digest with `view OFFSET --length N` to read exactly 1 to 4,096 bytes as hex. Every request reads and hashes the complete input, even for short views.
+- A signature alone cannot identify a file. The third example checks a possible binary STL triangle count. Confirm the format and the length separately. Keep sensitive values out of shell history and process arguments. Treat decoded bytes as untrusted data.
