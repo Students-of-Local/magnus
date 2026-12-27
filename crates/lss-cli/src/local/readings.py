@@ -3,6 +3,7 @@ import argparse
 from collections import deque
 from itertools import chain
 import json
+import math
 import re
 import sys
 import unicodedata
@@ -31,7 +32,7 @@ def objects():
     raw = sys.stdin.buffer.read(4*MIB+1)
     require(len(raw) <= 4*MIB)
     text = raw.decode()
-    decoder = json.JSONDecoder(object_pairs_hook=unique, parse_constant=reject, parse_float=reject)
+    decoder = json.JSONDecoder(object_pairs_hook=unique, parse_constant=reject, parse_float=number)
     pos = 0
     while pos < len(text):
         if text[pos] in " \t\r\n":
@@ -47,20 +48,57 @@ def digest(value):
     return value
 
 
+def number(value):
+    result = float(value)
+    require(math.isfinite(result))
+    return result
+
+
+def repaired(meta, page, w, h, stem):
+    # Verify the claimed geometry, never open the files named in the manifest.
+    r = page["repair"]
+    turn, a = r["clockwise"], r["correction_ccw"]
+    require("views" not in page and type(turn) is int and turn in (0, 90, 180, 270))
+    require(type(a) in (float, int) and abs(a) <= 12 and r["deskewed"] is bool(a))
+    theta = math.radians(a-turn)
+    c, s = math.cos(theta), math.sin(theta)
+    rw = math.ceil(abs(c)*w + abs(s)*h - 1e-8)
+    rh = math.ceil(abs(s)*w + abs(c)*h - 1e-8)
+    require(r["pixels"] == [rw, rh] and all(type(i) is int for i in r["pixels"]))
+    require(rw*rh <= 16_000_000 and max(rw, rh) <= 16384)
+    x, y = (rw-1)/2, (rh-1)/2
+    transform = [[c, -s, (w-1)/2 - c*x + s*y], [s, c, (h-1)/2 - s*x - c*y]]
+    rows = r["source_from_repaired"]
+    require(isinstance(rows, list) and len(rows) == 2)
+    for row, wanted in zip(rows, transform):
+        require(isinstance(row, list) and len(row) == 3)
+        require(all(type(v) in (float, int) and abs(v-target) < 1e-7 for v, target in zip(row, wanted)))
+    raw, fixed = stem+".png", stem+"-repaired.png"
+    outputs = meta["outputs"]
+    require(r["file"] == fixed and set(outputs) == {raw, fixed} and outputs[raw] != outputs[fixed])
+    info = dict(page=page["page"], box_px=page["box_px"])
+    return digest(meta["source_sha256"]), {
+        digest(outputs[raw]): dict(**info, file=raw, clockwise=0),
+        digest(outputs[fixed]): dict(**info, file=fixed, clockwise=turn, correction_ccw=a),
+    }
+
+
 def capture(meta):
-    # Only one complete, uncropped page from capture --views is meaningful here.
+    # Only one complete, uncropped page can join different image digests.
     require(isinstance(meta["pages"], list) and isinstance(meta["outputs"], dict))
     page, = meta["pages"]
-    require(isinstance(page["views"], list) and len(page["views"]) in (4, 6))
     require(all(type(v) is int for v in [*meta["box_1000"], *page["pixels"]]))
     n = page["page"]
     w, h = page["full_pixels"]
     require(type(n) is int and 1 <= n <= 1_000_000)
     require(all(type(v) is int and 1 <= v <= 16384 for v in (w, h)) and w*h <= 16_000_000)
-    require(all(type(v) is int for v in meta["box_1000"]))
+    require(all(type(v) is int for v in page["box_px"]))
     require(meta["box_1000"] == [0, 0, 1000, 1000] and page["pixels"] == [w,h])
     require(page["box_px"] == [0, 0, w, h])
     stem = f"page-{n}"
+    if "repair" in page:
+        return repaired(meta, page, w, h, stem)
+    require(isinstance(page["views"], list) and len(page["views"]) in (4, 6))
     expected = {stem+".png": ([0, 0, w, h], 0)}
     if len(page["views"]) == 4:
         third, body = (h+2)//3, (3*h+4)//5

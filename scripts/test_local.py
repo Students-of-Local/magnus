@@ -263,6 +263,28 @@ def check_files(d, root, binary, private):
     assert many["exact"] == 100 == many["omitted"]+len(many["hits"]) and many["omitted"] > 50
     unreadable = readings("Café", pack(dict(sample, markdown="[?]"), sample))
     assert unreadable["readings"] == 2 and unreadable["matched_readings"] == 1
+    assert "box_px" not in found["hits"][0] and "page" not in found["hits"][0]
+    assert found["hits"][0]["reading"] == 2
+    same = readings("Café", pack(sample, sample))
+    assert [h["reading"] for h in same["hits"]] == [1, 2]
+    fixture = dict(file="page-5-repaired.png", pixels=[60, 50], clockwise=90, correction_ccw=0.0,
+                   deskewed=False, source_from_repaired=[[0.0, 1, 0], [-1, 0, 59.0]])
+    base = {k:v for k,v in page.items() if k != "views"}
+    repaired = dict(proof, pages=[dict(base, repair=fixture)],
+                    outputs={"page-5.png": "a"*64, "page-5-repaired.png": "e"*64})
+    hit, = readings("Kanely", pack(repaired, sample, crop))["hits"]
+    assert hit["clockwise"] == 90 and hit["box_px"] == [0, 0, 50, 60] and hit["correction_ccw"] == 0
+    for update in (dict(file="other"), dict(pixels=[50,60]), dict(correction_ccw=1),
+                   dict(deskewed=True), dict(clockwise=True), dict(source_from_repaired=[[0,1,0],[-1,0,60]]),
+                   dict(source_from_repaired=[[0,1,0],[-1,0,float("inf")]])):
+        bad = dict(repaired, pages=[dict(base, repair=dict(fixture, **update))])
+        readings("Café", pack(bad, sample, crop), fail=True)
+    readings("Café", pack(repaired, dict(sample, sha256="f"*64)), fail=True)
+    readings("Café", pack(dict(repaired,outputs=dict.fromkeys(repaired["outputs"], "a"*64)),sample),fail=True)
+    readings("Café", pack(repaired, sample)+b' {"x":1e999}', fail=True)
+    assert readings("a"*256, pack(dict(sample,markdown="a"*256)))["exact"] == 1
+    assert readings("x "*16, pack(dict(sample,markdown="x "*16)))["exact"] == 1
+    readings("x "*17, both, fail=True)
     page["views"][-1]["box_px"][1] += 1
     readings("Café", pack(proof, sample, crop), fail=True)
     readings("a"*257, both, fail=True)

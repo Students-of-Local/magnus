@@ -19,7 +19,9 @@ cat evidence/letter/provenance.json full.json top.json upper.json | ms local rea
 
 The command matches consecutive whole words within each reading. It ignores case and treats punctuation as a separator. Use this for space-separated writing. Exact matches come first. With `--edits 1`, one alphabetic word can differ by one character. Both spellings must have at least four letters. Numbers never get fuzzy matches. Check `observed` for what the model actually read.
 
-Line numbers start at one within that reading. For a view, `box_px` locates the entire crop on the source page. The recorded hashes link the inputs but cannot authenticate a manifest. Readings can disagree, overlap or repeat the same error.
+For a faded or tilted page, run `ms local capture letter.jpg evidence --repair` without extra outputs. Read both `page-1.png` and `page-1-repaired.png` with handwriting OCR. Pipe `provenance.json` followed by the two OCR JSON responses to the same command. It checks the declared transforms and hashes, without opening the images. The repaired result still refers to the original page. Check each image when the readings disagree.
+
+Line numbers start at one within that reading. Without a manifest, results omit locations on the page. For a view, `box_px` locates the entire crop on the source page. The recorded hashes link the inputs but cannot authenticate a manifest. Readings can disagree, overlap or repeat the same error.
 
 This offline command accepts up to 32 readings and 4 MiB total on stdin. Each transcript can use 1 MiB, with 100,000 words across all readings. Queries can use 16 words and 256 characters. The response counts all matches and reports how many it omitted to fit the limit or 32 KiB.
 
