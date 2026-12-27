@@ -243,15 +243,15 @@ fn checked_kind(path: &Path) -> Result<&'static str> {
 }
 
 pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
-    if paths.first().is_some_and(|p| lectures::caption(p)) {
-        validate_request(query, paths, limit)?;
+    if paths.iter().any(|p| lectures::caption(p)) {
+        validate_request(query, paths.len().min(64), limit)?;
         return lectures::find(query, paths, limit);
     }
     text_matches(query, paths, limit).map(|(hits, _)| hits)
 }
 
-fn validate_request(query: &str, paths: &[PathBuf], limit: usize) -> Result<()> {
-    if !(1..=64).contains(&paths.len())
+fn validate_request(query: &str, count: usize, limit: usize) -> Result<()> {
+    if !(1..=64).contains(&count)
         || !(1..=25).contains(&limit)
         || query.len() > 512
         || words(query).next().is_none()
@@ -264,7 +264,7 @@ fn validate_request(query: &str, paths: &[PathBuf], limit: usize) -> Result<()> 
 }
 
 fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit>, usize)> {
-    validate_request(query, paths, limit)?;
+    validate_request(query, paths.len(), limit)?;
     let mut files = vec![];
     let mut seen = std::collections::HashSet::new();
     let mut owners = std::collections::HashMap::new();

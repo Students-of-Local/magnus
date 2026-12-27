@@ -16,8 +16,41 @@ pub(super) fn caption(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("srt") || e.eq_ignore_ascii_case("vtt"))
 }
 
+// Test raw network prefixes before even looking at file metadata.
+fn local_path(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    if matches!(text.as_bytes(), [b'/' | b'\\', b'/' | b'\\', ..]) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        let Ok(full) = std::path::absolute(path) else {
+            return false;
+        };
+        let Some(Component::Prefix(prefix)) = full.components().next() else {
+            return false;
+        };
+        let Prefix::Disk(letter) = prefix.kind() else {
+            return false;
+        };
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDriveTypeW(root: *const u16) -> u32;
+        }
+        let root = [u16::from(letter), 58, 92, 0];
+        // SAFETY: the root is a NUL-terminated UTF-16 drive root, valid for this call.
+        matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 5 | 6)
+    }
+    #[cfg(not(windows))]
+    true
+}
+
 fn read(path: &Path, remaining: &mut u64) -> Option<String> {
-    if !caption(path)
+    if !local_path(path)
+        || !caption(path)
         || !regular(path)
         || sanitize_external_text(path.to_str()?, 4096) != path.to_str()?
     {
@@ -44,8 +77,11 @@ pub(super) fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<H
     let terms = caption_tokens(query);
     let mut ranked = Vec::new();
     for path in paths {
-        if !seen.insert(path) {
+        if !seen.insert(path.as_os_str()) {
             continue;
+        }
+        if seen.len() > 64 {
+            return Err(invalid("expected up to 64 distinct caption files"));
         }
         let raw = read(path, &mut remaining).ok_or_else(|| {
             invalid("expected regular UTF-8 SRT or VTT files up to 2 MiB each, 32 MiB total")
@@ -144,5 +180,58 @@ mod tests {
             std::os::unix::fs::symlink(&good, &link).unwrap();
             rejects(link);
         }
+    }
+
+    #[test]
+    fn lectures_check_local_spelling_and_file_count() {
+        for remote in [
+            r"\\server\share\lesson.vtt",
+            r"\\?\UNC\server\share\lesson.vtt",
+            r"\\.\UNC\server\share\lesson.vtt",
+            "//server/share/lesson.vtt",
+            r"\/host/file.srt",
+        ] {
+            assert!(!super::local_path(std::path::Path::new(remote)));
+        }
+        let d = tempfile::tempdir().unwrap();
+        let files: Vec<_> = (0..65)
+            .map(|i| {
+                let p = d.path().join(format!("{i}.vtt"));
+                fs::write(&p, "00:01.000 --> 00:02.000\nmatrix").unwrap();
+                p
+            })
+            .collect();
+        assert!(find("matrix", &files, 1).is_err());
+        let mut valid = files[..64].to_vec();
+        valid.push(files[0].clone());
+        assert_eq!(find("matrix", &valid, 1).unwrap().len(), 1);
+        #[cfg(unix)]
+        {
+            let slash = std::path::PathBuf::from(format!("{}/", files[0].display()));
+            let mut paths = [files[0].clone(), slash];
+            assert!(find("matrix", &paths, 1).is_err());
+            paths.reverse();
+            assert!(find("matrix", &paths, 1).is_err());
+        }
+    }
+
+    #[test]
+    fn lectures_enforce_combined_and_individual_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let cap = super::FILE_BYTES as usize;
+        let mut data = b"00:01.000 --> 00:02.000\nmatrix\n\n".to_vec();
+        data.resize(cap + 1, b' ');
+        let mut paths = Vec::new();
+        for i in 0..17 {
+            let path = d.path().join(format!("{i}.vtt"));
+            fs::write(&path, &data[..if i < 15 { cap } else { cap / 2 }]).unwrap();
+            paths.push(path);
+        }
+        paths.push(paths[0].clone());
+        assert!(find("matrix", &paths, 1).is_ok());
+        fs::write(&paths[16], &data[..cap / 2 + 1]).unwrap();
+        assert!(find("matrix", &paths, 1).is_err());
+        fs::write(&paths[0], data).unwrap();
+        assert!(find("matrix", &paths[..1], 1).is_err());
     }
 }
