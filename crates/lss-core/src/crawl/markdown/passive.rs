@@ -52,7 +52,12 @@ impl Text {
                     f.depth != self.depth()
                         || matches!(
                             (end, f.name.as_ref()),
-                            ("li", "ol" | "ul" | "menu") | ("td" | "th" | "tr" | "p", "table")
+                            ("li", "ol" | "ul" | "menu")
+                                | ("dt" | "dd", "dl")
+                                | (
+                                    "td" | "th" | "tr" | "p" | "thead" | "tbody" | "tfoot",
+                                    "table"
+                                )
                         )
                 })
             {
@@ -72,7 +77,10 @@ impl Text {
         if start
             && tag.self_closing
             && (matches!(name, "svg" | "math")
-                || self.stack.iter().any(|f| f.name.as_ref() == "svg"))
+                || self
+                    .stack
+                    .iter()
+                    .any(|f| matches!(f.name.as_ref(), "svg" | "math")))
         {
             return TokenSinkResult::Continue;
         }
@@ -86,24 +94,39 @@ impl Text {
                 self.close("optgroup");
             }
         }
-        if start {
-            if ends_paragraph(name) {
-                self.close("p");
-            }
-            if matches!(name, "li" | "tr") {
-                self.close(name);
-            }
-            if matches!(name, "th" | "td") {
-                self.close("td");
-                self.close("th");
-            }
-        }
-        // An optional paragraph end can immediately precede its parent end.
-        if !start
-            && let Some(i) = self.stack.iter().rposition(|f| f.name.as_ref() == name)
-            && self.stack[i + 1..].iter().any(|f| f.name.as_ref() == "p")
+        // End optional descendants before checking their owner's suppression
+        // depth. The close helper stops at nested lists, tables and hidden nodes.
+        let parent = self.stack.iter().rposition(|f| f.name.as_ref() == name);
+        if start && ends_paragraph(name)
+            || !start
+                && parent
+                    .is_some_and(|i| self.stack[i + 1..].iter().any(|f| f.name.as_ref() == "p"))
         {
             self.close("p");
+        }
+        if start || parent.is_some() {
+            match (name, start) {
+                ("li", true) | ("ol" | "ul" | "menu", false) => self.close("li"),
+                ("dt" | "dd", true) | ("dl", false) => {
+                    self.close("dt");
+                    self.close("dd");
+                }
+                ("td" | "th", true)
+                | ("tr" | "thead" | "tbody" | "tfoot", _)
+                | ("table", false) => {
+                    self.close("td");
+                    self.close("th");
+                    if !matches!(name, "td" | "th") && (start || name != "tr") {
+                        self.close("tr");
+                    }
+                    if name == "table" || start && matches!(name, "thead" | "tbody" | "tfoot") {
+                        for part in ["thead", "tbody", "tfoot"] {
+                            self.close(part);
+                        }
+                    }
+                }
+                _ => {}
+            }
         }
         let summary = start
             && name == "summary"
@@ -132,6 +155,7 @@ impl Text {
                 | "template"
                 | "object"
                 | "svg"
+                | "math"
                 | "audio"
                 | "video"
                 | "canvas"
@@ -144,43 +168,19 @@ impl Text {
                 "style" => super::hidden_style(Some(&attr.value)),
                 _ => false,
             });
-        let boundary = matches!(
-            name,
-            "p" | "div"
-                | "title"
-                | "body"
-                | "main"
-                | "article"
-                | "section"
-                | "aside"
-                | "footer"
-                | "header"
-                | "nav"
-                | "pre"
-                | "li"
-                | "ol"
-                | "ul"
-                | "dl"
-                | "dt"
-                | "dd"
-                | "h1"
-                | "h2"
-                | "h3"
-                | "h4"
-                | "h5"
-                | "h6"
-                | "blockquote"
-                | "figure"
-                | "figcaption"
-                | "table"
-                | "caption"
-                | "tr"
-                | "hr"
-                | "dialog"
-                | "details"
-                | "summary"
-                | "br"
-        );
+        let boundary = ends_paragraph(name)
+            || matches!(
+                name,
+                "title"
+                    | "body"
+                    | "caption"
+                    | "tr"
+                    | "thead"
+                    | "tbody"
+                    | "tfoot"
+                    | "summary"
+                    | "br"
+            );
         if boundary && depth == 0 && (!start || !suppress) {
             if name != "tr" && self.stack.iter().any(|f| f.name.as_ref() == "tr") {
                 self.line.push(' ');

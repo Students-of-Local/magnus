@@ -759,6 +759,14 @@ fn saved_page_honors_optional_tags_hidden_controls_and_foreign_icons() {
         ("<details hidden><summary>PRIVATE</summary></details><details open>visible</details>".into(), "visible"),
         ("<details><summary>visible</summary><summary>PRIVATE</summary><details><summary>PRIVATE</summary></details></details>".into(), "visible"),
         ("<form><details><summary>PRIVATE</summary></details></form>visible".into(), "visible"),
+        ("<ul><li hidden>PRIVATE</ul><p>Visible passage</p>".into(), "Visible passage"),
+        ("<table><tr><td hidden>PRIVATE</tr></table><p>Visible passage</p>".into(), "Visible passage"),
+        ("<math><semantics><mi>x</mi><annotation encoding=\"application/x-tex\">PRIVATE</annotation></semantics></math><p>Visible</p>".into(), "Visible"),
+        (format!("<math>{}</math>visible","<mi/>".repeat(200)), "visible"),
+        ("<dl><dt hidden>PRIVATE<dd>Visible definition</dl><p>After</p>".into(), "Visible definition|After"),
+        ("<dl><dd hidden><dl><dt>PRIVATE<dd>PRIVATE</dl>PRIVATE<dt>visible</dl>after".into(), "visible|after"),
+        ("<table><tr><td>Alpha</table>Beta".into(), "Alpha|Beta"),
+        ("<p>Alpha<address>Beta</address>Gamma".into(), "Alpha|Beta|Gamma"),
     ];
     for (html, words) in cases {
         let data: Value =
@@ -770,7 +778,12 @@ fn saved_page_honors_optional_tags_hidden_controls_and_foreign_icons() {
             .map(|x| x["text"].as_str().unwrap())
             .collect();
         assert_eq!(labels.join("|"), words);
-        for (query, n) in [("PRIVATE", 0), (labels[0], 1)] {
+        for (query, n) in [
+            ("PRIVATE", 0),
+            ("Alpha Beta", 0),
+            ("AlphaBeta", 0),
+            (labels[0], 1),
+        ] {
             let hits: Value = serde_json::from_slice(
                 &invoke(
                     LSS,
@@ -825,4 +838,49 @@ fn saved_page_limits_hold_across_writes_and_individually_valid_tags() {
             .status
             .success()
     );
+}
+
+#[test]
+fn saved_page_continuations_keep_filter_and_full_document_positions() {
+    use sha2::{Digest, Sha256};
+    let definitions = format!("<dl>{}</dl>", "<dt>term<dd>definition".repeat(200));
+    let raw = invoke(MS, &["page"], definitions.as_bytes());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw.stdout).unwrap()["blocks"],
+        400
+    );
+    let html = format!("<p>skip</p><p>mark{}</p>", "\"".repeat(2100)).repeat(80);
+    let sha = hex::encode(Sha256::digest(&html));
+    let mut after = 0;
+    let mut rows = Vec::new();
+    loop {
+        let pos = after.to_string();
+        let raw = invoke(
+            MS,
+            &[
+                "page",
+                "--query-stdin",
+                "--limit",
+                "100",
+                "--after",
+                &pos,
+                "--expect",
+                &sha,
+            ],
+            format!("mark\n{html}").as_bytes(),
+        );
+        assert!(raw.status.success() && raw.stdout.len() <= 65536);
+        let page: Value = serde_json::from_slice(&raw.stdout).unwrap();
+        for hit in page["hits"].as_array().unwrap() {
+            rows.push(hit["block"].as_u64().unwrap());
+        }
+        if page["more"] == false {
+            break;
+        }
+        let next = page["next_after"].as_u64().unwrap();
+        assert!(after < next && next < 160);
+        after = next;
+    }
+    assert!(after > 0);
+    assert_eq!(rows, (2..=160).step_by(2).collect::<Vec<_>>());
 }
