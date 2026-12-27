@@ -19,6 +19,8 @@ pub enum Tool {
     Genealogy,
     /// Track small motion in MP4 START_MS END_MS with OpenCV and FFmpeg.
     Motion,
+    /// Search STL faces, byte offsets and bounding boxes from binary stdin.
+    Mesh,
     /// Inspect csv FILE COLUMN, python FILE or stl FILE [--near X Y Z].
     Inspect,
     /// Run diff, integrate, series or factor on an expression in x with SymPy.
@@ -75,6 +77,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Events => include_str!("local/events.py"),
         Tool::Genealogy => include_str!("local/genealogy.py"),
         Tool::Motion => include_str!("local/motion.py"),
+        Tool::Mesh => include_str!("local/mesh.py"),
         Tool::Inspect => include_str!("local/inspect_data.py"),
         Tool::Math => include_str!("local/calculus.py"),
         Tool::Readings => include_str!("local/readings.py"),
@@ -123,6 +126,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
                 | Tool::Tree
                 | Tool::Provenance
                 | Tool::Readings
+                | Tool::Mesh
                 | Tool::Dataset
                 | Tool::Table
         ) {

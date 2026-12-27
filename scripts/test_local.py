@@ -928,6 +928,95 @@ def check_board(d, root, binary, private):
           "--source", "\U00010000"*512, "--owner", '"'*200, fail=True)
 
 
+def check_mesh(d, root, binary, private):
+    import struct
+
+    def mesh(data, *args, fail=False):
+        proc = subprocess.run([binary, "local", "mesh", "stl", *map(str, args)], input=data, cwd=root,
+                              env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable, PYTHONPATH=d),
+                              capture_output=True, timeout=10)
+        assert bool(proc.returncode) == fail and not proc.stderr and b"PRIVATE" not in proc.stdout
+        assert len(proc.stdout) <= 32768
+        result = json.loads(proc.stdout)
+        if fail:
+            assert set(result) == {"error"}
+        else:
+            assert result["sha256"] == hashlib.sha256(data).hexdigest() and result["size"] == len(data)
+        return result
+
+    def record(x):
+        return struct.pack("<12fH", 0, 0, 1, x, 0, 0, x+4, 0, 0, x, 4, 0, 65535)
+
+    header = b"solid PRIVATE\xff".ljust(80) + struct.pack("<I", 2)
+    raw = header + record(0) + record(5)
+    for tail in (b"", b"\n", b"\r\n"):
+        page = mesh(raw + tail, "--limit", 1)
+        assert page["encoding"] == "binary" and page["faces"] == page["matched"] == 2
+        assert page["trailer_bytes"] == len(tail) and page["more"] and page["next"] == 1
+        hit = page["hits"][0]
+        assert hit["offset"] == 84 and hit["length"] == 50 and hit["attribute"] == 65535
+        assert hit["normal"] == [0, 0, 1] and hit["vertices"] == [[0, 0, 0], [4, 0, 0], [0, 4, 0]]
+    assert mesh(raw, "--after", 1)["hits"] == mesh(raw, "--at", 134)["hits"]
+    assert mesh(raw, "--face", 1)["hits"] == [hit] and mesh(raw, "--at", 83)["matched"] == 0
+    assert mesh(raw, "--box", 1, 1, -1, 2, 2, 1)["hits"] == [hit]
+    assert mesh(raw, "--box", 2, 2, 0, 2, 2, 0)["hits"] == [hit]
+    assert not mesh(raw, "--box", 3, 3, -1, 4, 4, 1)["matched"]
+    assert not mesh(raw, "--box", -1e9, -1e9, "1e-1", 1e9, 1e9, 1e9)["matched"]
+    import itertools
+    for vertices, box in [
+        (((-4, 3, -4), (-2, 4, -4), (2, -6, 0)), (-2, -3, -2, -1, -1, 0)),
+        (((-11, -54, 9), (4, 21, -6), (6, 31, -8)), (0, 1, -2, 0, 1, -2)),
+    ]:
+        data = bytearray(bytes(80)+struct.pack("<I", 6))
+        for points in itertools.permutations(vertices):
+            data.extend(struct.pack("<12fH", 0, 0, 1, *sum(points, ()), 0))
+        assert mesh(data, "--box", *box)["matched"] == 6
+    for bad in (raw[:-1], raw+b"X", b"solid\n", header+record(0)+record(float("nan")),
+                header+record(0)+record(2e9), header+record(0)+record(float("inf"))):
+        mesh(bad, "--face", 1, fail=True)
+    for args in (("--box", 0, 0, 0, 1, 1, -1), ("--box", 0, 0, 0, 1, 1, "nan"),
+                 ("--face", 1, "--at", 84), ("--face", 0), ("--limit", 33),
+                 ("--limit", 1, "--limit", 2), ("--PRIVATE",), ("--at", -1)):
+        mesh(raw, *args, fail=True)
+
+    opening = "solid 月球\r\n\r\n".encode()
+    face = (b"  facet normal 0 0 1\r\nouter loop\r\nvertex 0 0 0\r\n\r\nvertex 4 0 0\r\n"
+            b"vertex 0 4 0\r\nendloop\r\n endfacet  \r\n")
+    text = opening + face + "\r\nendsolid 月球\r\n".encode() + b"solid B\n" + face + b"ENDSOLID"
+    first = mesh(text, "--at", len(opening))["hits"]
+    assert first[0]["length"] == len(face) and first[0]["name"] == "月球" and first[0]["solid"] == 1
+    assert first[0]["offset"] == len(opening) and first[0]["vertices"] == hit["vertices"]
+    assert mesh(text, "--at", len(opening+face)-1)["hits"] == first
+    for offset in (len(opening)-1, len(opening+face)):
+        assert not mesh(text, "--at", offset)["matched"]
+    assert mesh(text, "--face", 2)["hits"][0]["solid"] == 2
+    broken = opening+face+b"endsolid Moon.stl"
+    mesh(broken, fail=True)
+    result = mesh(broken, "--recover-labels")
+    assert result["label_mismatches"] == 1 and result["hits"] == first
+    assert result["first_mismatch"] == dict(solid=1, opening=0, closing=len(opening+face))
+    mesh(broken+b"\nsolid A\n"+face, "--recover-labels", fail=True)
+    assert mesh(text.replace(b"vertex 4", b"vertex 1e9"))["faces"] == 2
+    assert mesh(b" "*4094+b"\r\n"+text)["faces"] == 2
+    for bad in (text[:-3], text.replace(b"vertex 4", b"vertex 1000000000.00000001"),
+                text.replace(b"vertex 4", b"vertex 1e-400"),
+                text.replace(b"4 0 0", b"4 0 0 garbage"), b" "*4095+b"\r\n"+text,
+                b"solid \xff\n"+face+b"endsolid", b"solid "+b"x"*513+b"\n"+face+b"endsolid"):
+        mesh(bad, fail=True)
+
+    long_names = b"solid "+b'"'*512+b"\n"+face*71+b"endsolid"
+    seen = []
+    while True:
+        page = mesh(long_names, "--limit", 32, "--after", len(seen))
+        assert page["matched"] == 71 and 0 < len(page["hits"]) < 32
+        seen.extend(row["face"] for row in page["hits"])
+        if not page["more"]:
+            assert page["next"] is None
+            break
+        assert page["next"] == len(seen) <= 71
+    assert seen == list(range(1, 72))
+
+
 def run(check):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
@@ -945,7 +1034,7 @@ def run(check):
 # finish cleanup before reporting a failure from any of the workers.
 with ThreadPoolExecutor(max_workers=3) as pool:
     checks = (check_family_pages, check_places, check_board,
-              check_records, check_files, check_collection)
+              check_records, check_files, check_collection, check_mesh)
     # Keep a single list so a new check also runs in the copied CLI tests.
     if sys.argv[2:]:
         if sys.argv[2:] not in (["1/2"], ["2/2"]):
