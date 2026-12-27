@@ -142,7 +142,7 @@ async fn lookup_tweet_outcome_with_client(
     require_article: bool,
 ) -> Result<XLookupOutcome> {
     let (hint_handle, tweet_id) =
-        post_parts(tweet_id_or_url, false).ok_or_else(|| LssError::InvalidArgument {
+        post_parts(tweet_id_or_url).ok_or_else(|| LssError::InvalidArgument {
             field: "tweet".to_string(),
             message: "Expected a numeric post ID or an X or Twitter status link.".into(),
         })?;
@@ -1595,33 +1595,24 @@ pub fn parse_nitter_rss(xml: &str, limit: usize) -> Vec<XPost> {
         rest = &after[end + 7..];
 
         let link = extract_tag(block, "link").unwrap_or_default();
-        let creator = extract_tag(block, "dc:creator")
-            .unwrap_or_default()
-            .trim_start_matches('@')
-            .to_string();
         let desc = extract_tag(block, "description").unwrap_or_default();
         let clean = strip_simple_html_tags(&desc.replace("<![CDATA[", "").replace("]]>", ""));
         let pub_date = extract_tag(block, "pubDate");
-        let Some((fallback_handle, id)) = post_parts(&link, true) else {
+        // The permalink, not a creator label, supplies the canonical handle.
+        let Some((handle, id)) = post_parts(&link) else {
             continue;
         };
-        let handle = if creator.is_empty() {
-            fallback_handle.unwrap_or_default()
-        } else {
-            creator
-        };
-        if clean.trim().is_empty() {
+        if clean.trim().is_empty() || link.trim().bytes().all(|b| b.is_ascii_digit()) {
             continue;
         }
-        let canonical = if !id.is_empty() && !handle.is_empty() {
-            format!("https://x.com/{handle}/status/{id}")
-        } else {
-            link
-        };
+        let canonical = format!(
+            "https://x.com/{}/status/{id}",
+            handle.as_deref().unwrap_or("i")
+        );
         posts.push(XPost {
             id,
             url: canonical,
-            author_handle: handle,
+            author_handle: handle.unwrap_or_default(),
             text: sanitize_external_text(clean.trim(), 2000),
             created_at: pub_date,
             mode: "nitter_rss".to_string(),
@@ -1863,7 +1854,7 @@ pub(crate) fn social_path(input: &str) -> Option<(String, Vec<&str>)> {
     Some((host.to_ascii_lowercase(), parts))
 }
 
-fn post_parts(input: &str, feed: bool) -> Option<(Option<String>, String)> {
+fn post_parts(input: &str) -> Option<(Option<String>, String)> {
     let valid = |id: &str| {
         id.len() <= 20
             && id.bytes().all(|b| b.is_ascii_digit())
@@ -1873,7 +1864,7 @@ fn post_parts(input: &str, feed: bool) -> Option<(Option<String>, String)> {
         return Some((None, input.trim().to_owned()));
     }
     let (host, path) = social_path(input)?;
-    if !(matches!(
+    if !matches!(
         host.as_str(),
         "x.com"
             | "www.x.com"
@@ -1882,8 +1873,7 @@ fn post_parts(input: &str, feed: bool) -> Option<(Option<String>, String)> {
             | "www.twitter.com"
             | "mobile.twitter.com"
             | "m.twitter.com"
-    ) || (feed && host == "xcancel.com"))
-    {
+    ) {
         return None;
     }
     let path = match path.as_slice() {
@@ -1909,11 +1899,11 @@ fn post_parts(input: &str, feed: bool) -> Option<(Option<String>, String)> {
 }
 
 pub fn extract_tweet_id(input: &str) -> Option<String> {
-    post_parts(input, false).map(|(_, id)| id)
+    post_parts(input).map(|(_, id)| id)
 }
 
 fn parse_x_url_parts(url: &str) -> (String, String) {
-    let (user, id) = post_parts(url, false).unwrap_or_default();
+    let (user, id) = post_parts(url).unwrap_or_default();
     (user.unwrap_or_else(|| "unknown".into()), id)
 }
 
@@ -2234,6 +2224,35 @@ mod tests {
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].author_handle, "localstudio");
         assert_eq!(posts[0].id, "1900000000000000099");
+
+        let hit = |url: &str| crate::types::SearchHit {
+            title: "lead".into(),
+            url: url.into(),
+            snippet: "snippet".into(),
+            source: "ddg".into(),
+            category: "web".into(),
+            published_at: None,
+            author: None,
+            score: 1.0,
+            decisions: Default::default(),
+            meta: Default::default(),
+        };
+        let indexed = filter_web_index_x_hits(
+            vec![
+                hit("https://x.com/i/article/123"),
+                hit("https://x.com/demo/status/456"),
+            ],
+            1,
+        );
+        assert_eq!(indexed[0].id, "456");
+        let indexed = crate::reddit::filter_web_index_reddit_hits(
+            vec![
+                hit("https://reddit.com/r/demo/wiki/faq"),
+                hit("https://www.reddit.com/user/demo/comments/1abcde/title/"),
+            ],
+            1,
+        );
+        assert_eq!(indexed[0].id, "1abcde");
     }
 
     #[test]
@@ -2252,8 +2271,11 @@ mod tests {
 
     #[test]
     fn parses_nitter_rss_cleanly() {
-        let xml = r#"<rss><channel><item><title>Note</title><dc:creator>@alice</dc:creator><description><![CDATA[<p>Hello &amp; welcome</p>]]></description><link>https://xcancel.com/alice/status/1900000000000000123#m</link><pubDate>Tue, 01 Dec 2026 12:00:00 GMT</pubDate></item></channel></rss>"#;
-        let posts = parse_nitter_rss(xml, 5);
+        let xml = r#"<rss><channel><item><title>Note</title><dc:creator>@alice</dc:creator><description><![CDATA[<p>Hello &amp; welcome</p>]]></description><link>https://x.com/alice/status/1900000000000000123#m</link><pubDate>Tue, 01 Dec 2026 12:00:00 GMT</pubDate></item></channel></rss>"#;
+        for fake in ["xcancel.com", "external.invalid"] {
+            assert!(parse_nitter_rss(&xml.replace("x.com", fake), 5).is_empty());
+        }
+        let posts = parse_nitter_rss(&xml.replace("@alice", "bad-name"), 5);
         assert_eq!(posts.len(), 1);
         assert_eq!(posts[0].author_handle, "alice");
         assert_eq!(posts[0].id, "1900000000000000123");
@@ -2338,7 +2360,7 @@ mod permalink_tests {
             ("http://twitter.com/demo/statuses/20/video/2", Some("demo")),
         ] {
             assert_eq!(extract_tweet_id(target).as_deref(), Some("20"));
-            assert_eq!(post_parts(target, false).unwrap().0.as_deref(), handle);
+            assert_eq!(post_parts(target).unwrap().0.as_deref(), handle);
         }
     }
 
@@ -2362,7 +2384,7 @@ mod permalink_tests {
             "//x.com/status/1234567890",
         ] {
             assert_eq!(extract_tweet_id(input), None);
-            assert_eq!(post_parts(input, false), None);
+            assert_eq!(post_parts(input), None);
         }
     }
 }

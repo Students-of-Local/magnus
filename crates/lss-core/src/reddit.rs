@@ -1240,6 +1240,14 @@ pub fn parse_reddit_thread_target(input: &str) -> Option<(Option<String>, String
     }
     let (sub, id, tail) = match parts.as_slice() {
         ["comments", id, tail @ ..] => (None, *id, tail),
+        ["user", name, "comments", id, tail @ ..]
+            if name.len() <= 32
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
+        {
+            (None, *id, tail)
+        }
         ["r", sub, "comments", id, tail @ ..]
             if sub.len() <= 32 && clean_subreddit(sub) == *sub =>
         {
@@ -1247,7 +1255,15 @@ pub fn parse_reddit_thread_target(input: &str) -> Option<(Option<String>, String
         }
         _ => return None,
     };
-    if tail.len() > 2 {
+    if tail.len() > 2
+        || tail.get(1).is_some_and(|comment| {
+            let id = comment
+                .strip_suffix(".json")
+                .or_else(|| comment.strip_suffix(".rss"))
+                .unwrap_or(comment);
+            id.len() > 12 || id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+    {
         return None;
     }
     Some((sub, validate_reddit_post_id(id)?))
@@ -1591,6 +1607,8 @@ mod permalink_tests {
             "https://reddit.com/a?url=/comments/abcde",
             "https://reddit.com.example.org/comments/abcde",
             "https://reddit.com/r/demo/comments/abcde/title/comments/xyz12",
+            "https://reddit.com/r/demo/comments/abcde/title/bad-id!",
+            "https://reddit.com/user/invalid!/comments/abcde/title/",
         ] {
             assert!(parse_reddit_thread_target(target).is_none());
         }
