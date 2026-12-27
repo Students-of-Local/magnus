@@ -235,6 +235,16 @@ def check_files(d, root, binary, private):
                   model="reader", markdown="Café\nKamely 1907")
     other = dict(sample, markdown="Cafe\u0301\r\nKanely 1907", model="second")
     both = pack(sample, other)
+    unclear = dict(sample, markdown="Lily[?]Kanely\nMarch [?] 1907\nLily Kanely")
+    assert readings("Lily Kanely", pack(unclear))["hits"][0]["lines"] == [3,3]
+    assert not readings("March 1907", pack(unclear),"--edits","1")["hits"]
+    readings("Lily [?] Kanely", pack(unclear), fail=True)
+    for x,y in [("Maß","Mast"), ("Mast","Maß")]:
+        assert not readings(x, pack(dict(sample, markdown=y)), "--edits", "1")["hits"]
+    assert readings("café", pack(sample,dict(unclear, injection_warnings=["PRIVATE"])),
+                    "--limit","1")["flagged_readings"] == [2]
+    for updates in ({"page":39}, {"source_sha256":"f"*64}, {"file":"PRIVATE.png"}):
+        readings("Café",pack(sample,dict(other, **updates)), "--limit","1", fail=True)
     found = readings("CAFÉ Kanely", both, "--edits", "1", "--limit", "1")
     assert (found["exact"], found["variants"], found["omitted"], found["matched_readings"]) == (1, 1, 1, 2)
     hit, = found["hits"]

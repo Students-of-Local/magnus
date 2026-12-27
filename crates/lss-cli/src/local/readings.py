@@ -149,6 +149,8 @@ def words(text):
             word = text[start:i]
             yield word.casefold(), word, line
             start = None
+        if c == "[" and text.startswith("[?]", i):
+            yield None, None, line  # An unknown span interrupts any phrase.
         if c == "\n":
             line += 1
 
@@ -164,9 +166,10 @@ def near(a, b):
 
 def match(query, window, edits):
     distance = 0
-    for term, (token, _, _) in zip(query, window):
+    for (term, typed, _), (token, observed, _) in zip(query, window):
         if token != term:
-            if distance == edits or not near(term, token):
+            if (distance == edits or min(len(typed), len(observed)) < 4
+                    or not typed.isalpha() or not observed.isalpha() or not near(term, token)):
                 return None
             distance += 1
     return distance
@@ -174,7 +177,8 @@ def match(query, window, edits):
 
 def search(args):
     require(len(args.query) <= 256 and 1 <= args.limit <= 50)
-    query = [key for key, _, _ in words(args.query)]
+    require("[?]" not in args.query)
+    query = list(words(args.query))
     require(1 <= len(query) <= 16)
     stream = objects()
     first = next(stream)
@@ -185,11 +189,16 @@ def search(args):
         stream = chain([first], stream)
     matches, counts = [[], []], [0, 0]
     tokens = total = matched = 0
+    flagged = []
     for total, item in enumerate(stream, 1):
-        require("error" not in item and type(item["elapsed_ms"]) is int and item["elapsed_ms"] >= 0)
+        require(item.keys() == {"elapsed_ms", "engine", "injection_warnings", "markdown", "mode",
+                                "model", "pages_processed", "safety_notice", "sha256", "unverified"})
+        require(type(item["elapsed_ms"]) is int and item["elapsed_ms"] >= 0)
         require(isinstance(item["safety_notice"], str) and item["safety_notice"].strip())
         require(isinstance(item["injection_warnings"], list) and
                 all(isinstance(w, str) for w in item["injection_warnings"]))
+        if item["injection_warnings"]:
+            flagged.append(total)
         require(total <= 32 and item["mode"] == "handwriting" and item["engine"] == "local_vlm")
         require(item["unverified"] is True and type(item["pages_processed"]) is int and item["pages_processed"] == 1)
         require(re.fullmatch(r"[A-Za-z0-9._/:+-]{1,200}", item["model"]))
@@ -201,6 +210,9 @@ def search(args):
         for token in words(item["markdown"]):
             tokens += 1
             require(tokens <= 100_000)
+            if token[0] is None:
+                window.clear()
+                continue
             window.append(token)
             if len(window) < len(query):
                 continue
@@ -219,7 +231,7 @@ def search(args):
     hits = (matches[0]+matches[1])[:args.limit]
     result = dict(source_sha256=source, readings=total, matched_readings=matched,
                   exact=counts[0], variants=counts[1], hits=hits,
-                  unverified=True, safety_notice=NOTICE)
+                  unverified=True, flagged_readings=flagged, safety_notice=NOTICE)
     while hits or not sum(counts):
         result["omitted"] = sum(counts)-len(hits)
         data = json.dumps(result, separators=(",", ":")).encode("ascii")
