@@ -6,12 +6,93 @@ on:
   pull_request:
 
 jobs:
+  # Every OS job depends on this root. A partial retry must not switch hosts.
+  attempt:
+    name: Record verification attempt
+    permissions: {}
+    runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.run.outputs.number }}
+    steps:
+      - id: run
+        run: echo "number=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  mac:
+    name: Choose hosted macOS runner
+    needs: attempt
+    permissions:
+      actions: read
+      checks: read
+    runs-on: ubuntu-latest
+    outputs:
+      label: ${{ steps.host.outputs.label }}
+    steps:
+      # No checkout or third-party action in this job.
+      - id: host
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_HEAD: ${{ github.event.pull_request.head.sha || github.sha }}
+          FULL_ATTEMPT: ${{ needs.attempt.outputs.number }}
+        shell: python
+        run: |
+          import json
+          import os
+          import subprocess
+
+          arm, intel = "macos-latest", "macos-26-intel"
+
+          def api(path):
+              return json.loads(subprocess.check_output(
+                  ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"]
+              ))
+
+          def choose():
+              attempt = int(os.environ["GITHUB_RUN_ATTEMPT"])
+              if attempt == 1:
+                  return arm
+              if int(os.environ["FULL_ATTEMPT"]) != attempt:
+                  raise SystemExit("Re-run all jobs to reselect the Mac.")
+              run = int(os.environ["GITHUB_RUN_ID"])
+              data = api(f"actions/runs/{run}/jobs?filter=all&per_page=100")
+              jobs = data["jobs"]
+              if len(jobs) != data["total_count"]:
+                  raise SystemExit("Incomplete job history")
+              acquired = False
+              used_intel = False
+              for number in range(1, attempt):
+                  job, = [j for j in jobs if j["run_attempt"] == number
+                          and j["name"] in (f"verify ({arm})", f"verify ({intel})")]
+                  label, = job["labels"]
+                  if (job["run_id"] != run or job["head_sha"] != os.environ["RUN_HEAD"]
+                          or job["name"] != f"verify ({label})" or job["status"] != "completed"):
+                      raise SystemExit("Inconsistent Mac job history")
+                  if label == intel:
+                      if number == 1 or acquired:
+                          raise SystemExit("Missing hosted runner capacity evidence")
+                      used_intel = True
+                      continue
+                  if used_intel:
+                      raise SystemExit("Inconsistent Mac architecture")
+                  if (job["conclusion"] != "cancelled" or job["steps"] != []
+                          or job["runner_id"] != 0 or job["runner_name"] != ""):
+                      acquired = True
+                      continue
+                  notes = api(f"check-runs/{int(job['id'])}/annotations")
+                  reason = "The job was not acquired by Runner of type hosted even after multiple attempts"
+                  if not any(note["message"] == reason for note in notes):
+                      acquired = True
+              return arm if acquired else intel
+
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print("label=" + choose(), file=output)
+
   verify-os:
+    needs: mac
     name: verify (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [ubuntu-latest, '${{ needs.mac.outputs.label }}', windows-latest]
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -34,6 +115,16 @@ jobs:
       - name: Install MCP package dependencies
         working-directory: packages/mcp
         run: npm ci
+
+      - name: Check the Mac selection rules
+        if: matrix.os == 'ubuntu-latest'
+        run: python3 -I scripts/test-ci-mac.py
+
+      - name: Check Apple Silicon compilation on an Intel fallback
+        if: matrix.os == 'macos-26-intel'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo check --locked --workspace --all-targets --target aarch64-apple-darwin
 
       - name: Run full verification suite
         run: ./check.sh
