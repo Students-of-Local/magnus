@@ -371,7 +371,10 @@ fn reference_limits(source: &str, network: &mut crate::config::NetworkConfig) {
     let cap = if source == discovery::catalogs::CAD {
         // The catalog also applies its tighter cap before each request.
         network.max_body_bytes
-    } else if source == discovery::phase::SOURCE || discovery::terms::selected(source) {
+    } else if source == discovery::phase::SOURCE
+        || discovery::terms::selected(source)
+        || discovery::health::selected(source)
+    {
         1_000_000
     } else if discovery::catalogs::selected(source)
         || discovery::opportunities::selected(source)
@@ -436,7 +439,8 @@ pub async fn meta_search(
             message: "Use owner/repo#42 and terms without search operators.".into(),
         });
     }
-    let terminology = discovery && discovery::terms::selected(&sources[0]);
+    let terminology = discovery
+        && (discovery::terms::selected(&sources[0]) || discovery::health::selected(&sources[0]));
     if terminology
         && (opts.with_highlights
             || opts.rerank_with_liquid

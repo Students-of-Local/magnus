@@ -595,6 +595,22 @@ A bare domain includes subdomains. Use a full HTTP or HTTPS prefix to require th
 
 A result can match any included prefix. Exclusions always win. The same rules apply to `--include-domains` and `--exclude-domains`. Web engines receive your public query. The CLI checks returned links before ranking them, even when a provider ignores the filters. A missing result can mean the provider never returned that page.
 
+### Look up public health data and compound references
+
+```sh
+ms search 'life expectancy at birth' --sources builtin:who --json
+ms search 'WHOSIS_000001 CAN 2019' --sources builtin:who --json
+ms search 'chronic disease indicators' --sources builtin:cdc --json
+ms search 'caffeine' --sources builtin:pubchem --json
+ms search 'CID 2519' --sources builtin:pubchem --json
+```
+
+Choose one source in the CLI or full MCP. Use public terms only. Each lookup makes at most one catalog request. Check `diagnostics` before interpreting an empty page.
+
+* **WHO** matches all words locally against the [indicator list](https://ghoapi.azureedge.net/api/Indicator). Try `topic DTP3 coverage` if the first word resembles a code. Copy the indicator code and add a three-letter uppercase country and four-digit year to request up to 25 observations. Cite the row link, reported range and dimensions together. Check the indicator definition for units and avoid combining subgroups.
+* **CDC** searches a sample of up to 12 [official catalog](https://data.cdc.gov/) datasets. Use `meta.schema_url` to check definitions and `meta.data_url` for the data endpoint. Check observation periods, geography, suppression and units before comparing values. The catalog update time describes the dataset.
+* **PubChem** returns candidate compound identities for names. Verify the formula and InChIKey, then repeat with `CID` and a positive integer for an exact [compound record](https://pubchem.ncbi.nlm.nih.gov/compound/2519). Reuse one process for paced requests. Separate processes do not share a rate limit.
+
 ### Find a cell type or an organism
 
 ```sh

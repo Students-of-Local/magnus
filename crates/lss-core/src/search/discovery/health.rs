@@ -1,0 +1,491 @@
+//! One public catalog per request. Construct citations from verified identifiers.
+use super::{SearchHit, Url, Value, clean, hit, json};
+use std::time::Duration;
+use tokio::{sync::Mutex, time::Instant};
+
+const WHO: &str = "builtin:who";
+const CDC: &str = "builtin:cdc";
+const CHEM: &str = "builtin:pubchem";
+const GHO: &str = "https://ghoapi.azureedge.net/api";
+
+pub(crate) fn selected(s: &str) -> bool {
+    [WHO, CDC, CHEM].iter().any(|p| s.starts_with(p))
+}
+
+pub(super) async fn reserve(source: &str) {
+    if source == CHEM {
+        static LAST: Mutex<Option<Instant>> = Mutex::const_new(None);
+        let mut last = LAST.lock().await;
+        if let Some(t) = *last {
+            tokio::time::sleep_until(t + Duration::from_millis(260)).await;
+        }
+        *last = Some(Instant::now());
+    }
+}
+
+fn code(s: &str) -> bool {
+    s.len() <= 80
+        && s.starts_with(|c: char| c.is_ascii_alphabetic())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+fn cid(q: &str) -> Option<u64> {
+    let id = q.split_whitespace().last()?;
+    let n: u64 = id.parse().ok()?;
+    (n > 0 && n <= u32::MAX.into() && id == n.to_string()).then_some(n)
+}
+
+fn text(s: &str, max: usize) -> Option<&str> {
+    (!s.is_empty() && s.len() <= max && !s.chars().any(char::is_control) && clean(s, max) == s)
+        .then_some(s)
+}
+
+fn observation(q: &str) -> Option<(&str, &str, u64)> {
+    if q.starts_with("topic ") {
+        return None;
+    }
+    let mut it = q.split_whitespace();
+    let (id, country, year) = (it.next()?, it.next()?, it.next()?);
+    (it.next().is_none()
+        && code(id)
+        && !id.eq_ignore_ascii_case("Indicator")
+        && country.len() == 3
+        && country.bytes().all(|c| c.is_ascii_uppercase())
+        && year.len() == 4
+        && !year.starts_with('0')
+        && year.bytes().all(|c| c.is_ascii_digit()))
+    .then_some((id, country, year.parse().ok()?))
+}
+
+pub(super) fn request(source: &str, q: &str) -> Option<String> {
+    text(q, 160)?;
+    let first = q.split_whitespace().next()?;
+    let plain = q.chars().any(char::is_alphanumeric)
+        && q.chars()
+            .all(|c| c.is_alphanumeric() || " .,_()-".contains(c));
+    match source {
+        WHO => {
+            if let Some((id, cc, year)) = observation(q) {
+                let mut url = Url::parse(&format!("{GHO}/{id}")).ok()?;
+                url.query_pairs_mut()
+                    .append_pair(
+                        "$filter",
+                        &format!("SpatialDim eq '{cc}' and TimeDim eq {year}"),
+                    )
+                    .append_pair("$top", "25");
+                return Some(url.into());
+            }
+            let selector = first.contains('_')
+                || (first.bytes().any(|c| c.is_ascii_digit())
+                    && first.bytes().all(|c| !c.is_ascii_lowercase()));
+            if !plain || (selector && first != q) {
+                return None;
+            }
+            Some(format!("{GHO}/Indicator"))
+        }
+        CDC if plain => {
+            let mut url = Url::parse("https://api.us.socrata.com/api/catalog/v1").ok()?;
+            url.query_pairs_mut()
+                .append_pair("domains", "data.cdc.gov")
+                .append_pair("search_context", "data.cdc.gov")
+                .append_pair("only", "datasets")
+                .append_pair("q", q)
+                .append_pair("limit", "12");
+            Some(url.into())
+        }
+        CHEM => {
+            let mut url = Url::parse("https://pubchem.ncbi.nlm.nih.gov/rest/pug/compound/").ok()?;
+            let mut path = url.path_segments_mut().ok()?;
+            path.pop_if_empty();
+            if first.eq_ignore_ascii_case("cid") {
+                if q.split_whitespace().count() != 2 {
+                    return None;
+                }
+                path.push("cid").push(&cid(q)?.to_string());
+            } else if plain
+                && q.chars().any(char::is_alphabetic)
+                && !first.get(..3).is_some_and(|p| {
+                    p.eq_ignore_ascii_case("cid")
+                        && first[3..].starts_with(|c: char| !c.is_ascii_alphabetic())
+                })
+            {
+                path.push("name").push(q);
+            } else {
+                return None;
+            }
+            path.extend([
+                "property",
+                "Title,MolecularFormula,MolecularWeight,InChIKey",
+                "JSON",
+            ]);
+            drop(path);
+            Some(url.into())
+        }
+        _ => None,
+    }
+}
+
+fn indicators(q: &str, rows: &[Value]) -> Option<Vec<SearchHit>> {
+    let terms: Vec<_> = q.split_whitespace().map(str::to_lowercase).collect();
+    let mut matches = Vec::new();
+    for r in rows {
+        let id = r["IndicatorCode"].as_str()?;
+        if !code(id) {
+            return None;
+        }
+        let title = r["IndicatorName"].as_str()?;
+        let name = title.to_lowercase();
+        if id.eq_ignore_ascii_case(q)
+            || (!q.contains('_') && terms.iter().all(|t| name.contains(t)))
+        {
+            let mut h = hit(
+                WHO,
+                "indicator",
+                title,
+                format!("{GHO}/{id}"),
+                &format!("WHO indicator {id}. Check the definition and reporting units."),
+            )?;
+            h.meta.insert("indicator".into(), json!(id));
+            if id.eq_ignore_ascii_case(q) {
+                return Some(vec![h]);
+            }
+            matches.push(h);
+        }
+    }
+    matches.sort_by_key(|h| (!h.title.eq_ignore_ascii_case(q), h.title.len()));
+    Some(matches)
+}
+
+fn observed(r: &Value, id: &str, cc: &str, year: u64) -> Option<SearchHit> {
+    if r["IndicatorCode"] != id
+        || r["SpatialDimType"] != "COUNTRY"
+        || r["SpatialDim"] != cc
+        || r["TimeDimType"] != "YEAR"
+        || r["TimeDim"] != year
+    {
+        return None;
+    }
+    let row = r["Id"].as_u64()?;
+    let value = text(r["Value"].as_str()?, 180)?;
+    let mut dims = Vec::new();
+    for key in ["Dim1", "Dim2", "Dim3", "DataSourceDim"] {
+        let kind = &r[format!("{key}Type")];
+        if !r[key].is_null() || !kind.is_null() {
+            dims.push(format!(
+                "{}={}",
+                text(kind.as_str()?, 60)?,
+                text(r[key].as_str()?, 80)?
+            ));
+        }
+    }
+    let mut h = hit(
+        WHO,
+        "observation",
+        &format!("{id} {cc} {year} {}", dims.join(", ")),
+        format!("{GHO}/{id}?%24filter=Id%20eq%20{row}"),
+        &format!("WHO reported {value}. Sample only. Verify units and subgroup definitions."),
+    )?;
+    h.meta.extend([
+        ("indicator".into(), json!(id)),
+        ("country".into(), json!(cc)),
+        ("year".into(), json!(year)),
+        ("dimensions".into(), json!(dims)),
+        ("reported".into(), json!(value)),
+        ("sample".into(), json!(true)),
+    ]);
+    Some(h)
+}
+
+fn dataset(r: &Value) -> Option<SearchHit> {
+    let item = &r["resource"];
+    let id = item["id"].as_str()?;
+    if r["metadata"]["domain"] != "data.cdc.gov"
+        || item["type"] != "dataset"
+        || id.len() != 9
+        || !id.bytes().enumerate().all(|(i, c)| {
+            if i == 4 {
+                c == b'-'
+            } else {
+                c.is_ascii_lowercase() || c.is_ascii_digit()
+            }
+        })
+    {
+        return None;
+    }
+    let mut h = hit(
+        CDC,
+        "dataset",
+        item["name"].as_str()?,
+        format!("https://data.cdc.gov/d/{id}"),
+        &format!(
+            "CDC catalog sample. {}",
+            item["description"].as_str().unwrap_or("")
+        ),
+    )?;
+    h.meta.insert("sample".into(), json!(true));
+    h.meta.insert("dataset_id".into(), json!(id));
+    h.meta.insert(
+        "schema_url".into(),
+        json!(format!("https://data.cdc.gov/api/views/{id}.json")),
+    );
+    h.meta.insert(
+        "data_url".into(),
+        json!(format!("https://data.cdc.gov/resource/{id}.json")),
+    );
+    if let Some(t) = item["data_updated_at"].as_str() {
+        h.meta.insert(
+            "data_updated_at".into(),
+            json!(chrono::DateTime::parse_from_rfc3339(t).ok()?.to_rfc3339()),
+        );
+    }
+    Some(h)
+}
+
+fn compound(r: &Value, exact: Option<u64>) -> Option<SearchHit> {
+    let id = r["CID"].as_u64()?;
+    if id == 0 || id > u32::MAX.into() || exact.is_some_and(|n| n != id) {
+        return None;
+    }
+    let formula = text(r["MolecularFormula"].as_str()?, 128)?;
+    let weight = text(r["MolecularWeight"].as_str()?, 40)?;
+    let key = text(r["InChIKey"].as_str()?, 27)?;
+    let mass = weight.parse::<f64>().ok()?;
+    if !mass.is_finite()
+        || mass <= 0.0
+        || key.len() != 27
+        || !key.bytes().enumerate().all(|(i, c)| {
+            if matches!(i, 14 | 25) {
+                c == b'-'
+            } else {
+                c.is_ascii_uppercase()
+            }
+        })
+    {
+        return None;
+    }
+    let mut h = hit(
+        CHEM,
+        "compound",
+        r["Title"].as_str()?,
+        format!("https://pubchem.ncbi.nlm.nih.gov/compound/{id}"),
+        &format!(
+            "PubChem {}CID {id}. Formula {formula}. Molecular weight {weight}. InChIKey {key}.",
+            if exact.is_none() { "candidate, " } else { "" }
+        ),
+    )?;
+    h.meta.extend([
+        ("cid".into(), json!(id)),
+        ("formula".into(), json!(formula)),
+        ("molecular_weight".into(), json!(weight)),
+        ("inchikey".into(), json!(key)),
+        ("candidate".into(), json!(exact.is_none())),
+    ]);
+    Some(h)
+}
+
+pub(super) fn parse(source: &str, q: &str, body: &[u8]) -> Option<Vec<SearchHit>> {
+    if body.len() > 1_000_000 {
+        return None;
+    }
+    let d: Value = serde_json::from_slice(body).ok()?;
+    if !d["error"].is_null() {
+        return None;
+    }
+    match source {
+        WHO => {
+            let rows = d["value"].as_array()?;
+            if let Some((id, cc, yr)) = observation(q) {
+                if rows.len() > 25 {
+                    return None;
+                }
+                rows.iter().map(|r| observed(r, id, cc, yr)).collect()
+            } else {
+                if !d["@odata.nextLink"].is_null() || rows.len() > 10000 {
+                    return None;
+                }
+                indicators(q.strip_prefix("topic ").unwrap_or(q), rows)
+            }
+        }
+        CDC => {
+            let rows = d["results"].as_array()?;
+            if rows.len() > 12 {
+                return None;
+            }
+            rows.iter().map(dataset).collect()
+        }
+        CHEM => {
+            let rows = d["PropertyTable"]["Properties"].as_array()?;
+            let exact = if q.split_whitespace().next()?.eq_ignore_ascii_case("cid") {
+                Some(cid(q)?)
+            } else {
+                None
+            };
+            if rows.len() > 50 || (exact.is_some() && rows.len() != 1) {
+                return None;
+            }
+            rows.iter().map(|r| compound(r, exact)).collect()
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{FetchedBody, plan, search};
+    use super::*;
+
+    #[test]
+    fn validate_before_fetch() {
+        for (src, q) in [
+            (WHO, "DTP3 usa 2019"),
+            (WHO, "WHOSIS_000001 CAN"),
+            (WHO, "WHOSIS_000001 CAN 0000"),
+            (WHO, "WHOSIS_000001 US 2020"),
+            (WHO, "../CAN CAN 2019"),
+            (CDC, "q&domains=evil"),
+            (CHEM, "CID 0"),
+            (CHEM, "CID 02"),
+            (CHEM, "CID 42,43"),
+            (CHEM, "CID 4294967296"),
+            (CHEM, "CID2519"),
+            (CHEM, "/name/abc"),
+            ("builtin:whoever", "topic"),
+        ] {
+            assert!(plan(&[src.into()], q).is_err(), "{q}");
+        }
+        assert!(plan(&[WHO.into(), CDC.into()], "topic").is_err());
+        assert!(request(CDC, &"a".repeat(161)).is_none());
+        assert_eq!(
+            request(WHO, "birth expectancy").unwrap(),
+            format!("{GHO}/Indicator")
+        );
+        assert!(request(WHO, "anc4 CAN 2019").unwrap().contains("/anc4?"));
+        assert!(
+            request(CHEM, "citric acid")
+                .unwrap()
+                .contains("/name/citric%20acid/")
+        );
+        assert!(
+            request(CDC, "survey")
+                .unwrap()
+                .contains("domains=data.cdc.gov&")
+        );
+    }
+
+    #[test]
+    fn check_catalog_and_observation_scope() {
+        let data=br#"{"value":[{"IndicatorCode":"TEST_1","IndicatorName":"Life expectancy at birth (years)"}]}"#;
+        for q in ["birth expectancy", "TEST_1"] {
+            assert_eq!(parse(WHO, q, data).unwrap()[0].meta["indicator"], "TEST_1");
+        }
+        assert!(parse(WHO, "birth income", data).unwrap().is_empty());
+        assert!(parse(WHO, "birth", br#"{"value":[],"@odata.nextLink":"next"}"#).is_none());
+        let mut row = json!({"Id":77,"IndicatorCode":"TEST_1","SpatialDim":"CAN","SpatialDimType":"COUNTRY","TimeDimType":"YEAR","TimeDim":2019,"Dim1":"A","Dim1Type":"SEX","Dim2":"B","Dim2Type":"AGE","Value":"42 [41-43]"});
+        let lookup = |r: &Value| {
+            parse(
+                WHO,
+                "TEST_1 CAN 2019",
+                json!({"value":[r]}).to_string().as_bytes(),
+            )
+        };
+        let hits = lookup(&row).unwrap();
+        assert_eq!(hits[0].meta["dimensions"], json!(["SEX=A", "AGE=B"]));
+        assert_eq!(hits[0].meta["reported"], "42 [41-43]");
+        assert_eq!(hits[0].meta["sample"], true);
+        assert!(hits[0].url.ends_with("Id%20eq%2077"));
+        for (key, value) in [
+            ("SpatialDim", json!("USA")),
+            ("IndicatorCode", json!("TEST_2")),
+            ("SpatialDimType", json!("REGION")),
+            ("TimeDim", json!(2020)),
+            ("Dim1Type", Value::Null),
+        ] {
+            let old = row[key].take();
+            row[key] = value;
+            assert!(lookup(&row).is_none());
+            row[key] = old;
+        }
+    }
+
+    #[tokio::test]
+    async fn catalog_links_never_use_supplied_destinations() {
+        let mut r = json!({"resource":{"id":"abcd-1234","name":"Survey","type":"dataset","data_updated_at":"2020-05-02T12:00:00Z"},"metadata":{"domain":"data.cdc.gov"},"permalink":"https://example.org/"});
+        let h = dataset(&r).unwrap();
+        assert_eq!(h.url, "https://data.cdc.gov/d/abcd-1234");
+        assert_eq!(
+            h.meta["data_url"],
+            "https://data.cdc.gov/resource/abcd-1234.json"
+        );
+        assert_eq!(h.meta["sample"], true);
+        r["resource"]["type"] = json!("chart");
+        assert!(dataset(&r).is_none());
+        r["resource"]["type"] = json!("dataset");
+        r["metadata"]["domain"] = json!("other");
+        assert!(dataset(&r).is_none());
+        r["metadata"]["domain"] = json!("data.cdc.gov");
+        r["resource"]["id"] = json!("../x-1234");
+        assert!(dataset(&r).is_none());
+        assert!(
+            search(CDC, "survey", 2, async |_| Ok(FetchedBody {
+                status: 200,
+                final_url: "https://example.org/".into(),
+                content_type: "application/json".into(),
+                bytes: br#"{"results":[]}"#.to_vec()
+            }))
+            .await
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn simultaneous_lookups_share_one_pacing_window() {
+        let start = Instant::now();
+        futures::future::join_all((0..5).map(|_| reserve(CHEM))).await;
+        assert!(start.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn failures_are_not_empty_results() {
+        assert!(
+            search(WHO, "birth", 5, async |_| Err(
+                super::super::LssError::Upstream {
+                    provider: WHO.into(),
+                    message: "timeout".into()
+                }
+            ))
+            .await
+            .is_err()
+        );
+        let q = "topic DTP3 coverage";
+        assert!(plan(&[WHO.into()], q).is_ok());
+        let bytes =
+            br#"{"value":[{"IndicatorCode":"TEST_1","IndicatorName":"Reported DTP3 coverage"}]}"#;
+        assert_eq!(parse(WHO, q, bytes).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn names_are_candidates_and_cids_must_agree() {
+        let row = |n| json!({"CID":n,"Title":"Reference","MolecularFormula":"H2O","MolecularWeight":"18.015","InChIKey":"XLYOFNOQVPJJNP-UHFFFAOYSA-N"});
+        let lookup = |query: &str, rows: Vec<Value>| {
+            parse(
+                CHEM,
+                query,
+                json!({"PropertyTable":{"Properties":rows}})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        let hits = lookup("water", vec![row(962), row(963)]).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(hits.iter().all(|h| h.meta["candidate"] == true));
+        assert_eq!(
+            lookup("CID 962", vec![row(962)]).unwrap()[0].meta["candidate"],
+            false
+        );
+        assert!(lookup("CID 962", vec![row(963)]).is_none());
+        assert!(lookup("CID 962", vec![row(962), row(963)]).is_none());
+        assert!(lookup("water", vec![row(962); 51]).is_none());
+        assert!(parse(CHEM, "water", &vec![b' '; 1_000_001]).is_none());
+    }
+}
