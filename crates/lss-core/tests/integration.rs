@@ -1806,3 +1806,53 @@ async fn site_discovery_sends_hostnames_and_followups_to_the_selected_socks_list
         ]
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn permitted_loopback_pages_use_the_requested_chromium_proxy() {
+    use lss_core::crawl::browser::fetch_via_browser_escalation_with_transport;
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let recorder = dir.path().join("record-arguments");
+    std::fs::write(
+        &recorder,
+        "#!/bin/sh\nprintf '%0240d\\n' 0\nprintf '%s\\n' \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&recorder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cfg = Config::default();
+    cfg.browser.auto_detect_local = false;
+    cfg.browser.chrome_bin = Some(recorder.display().to_string());
+    cfg.network.allow_private_urls = true;
+    let url = "http://127.0.0.1:8080/fixture";
+    for proxy in [Some("http://127.0.0.1:8081"), None] {
+        let (record, tier) = fetch_via_browser_escalation_with_transport(
+            url,
+            &cfg.browser,
+            &cfg.network,
+            proxy,
+            false,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(tier, "headless_chromium");
+        assert_eq!(record.lines().last(), Some(url));
+        let options: Vec<_> = record
+            .lines()
+            .filter(|s| s.starts_with("--proxy-"))
+            .collect();
+        if proxy.is_some() {
+            assert_eq!(
+                options,
+                [
+                    "--proxy-server=http://127.0.0.1:8081",
+                    "--proxy-bypass-list=<-loopback>"
+                ]
+            );
+        } else {
+            assert!(options.is_empty());
+        }
+    }
+}
