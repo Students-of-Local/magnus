@@ -884,3 +884,121 @@ fn saved_page_continuations_keep_filter_and_full_document_positions() {
     assert!(after > 0);
     assert_eq!(rows, (2..=160).step_by(2).collect::<Vec<_>>());
 }
+
+#[test]
+fn data_attributes_can_be_long_without_becoming_visible_or_relaxing_other_tags() {
+    use sha2::{Digest, Sha256};
+    let blob = " { &quot;x&quot; : 'PRIVATE >' } ".repeat(400);
+    let attr = format!(r#" data-props="{blob}""#);
+    let div = format!("<div{attr}>read</div>");
+    let yes = format!(
+        "<p>begin</p><section hidden>{div}</section>{}<p>end</p>",
+        div.repeat(15)
+    );
+    let fake = format!("<!--{attr}-->");
+    for binary in [LSS, MS] {
+        let output = invoke(binary, &["page"], yes.as_bytes());
+        assert!(output.status.success());
+        let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(data["sha256"], hex::encode(Sha256::digest(yes.as_bytes())));
+        assert_eq!(data["blocks"], 17);
+        assert_eq!(data["hits"][1]["text"], "read");
+        assert_eq!(data["hits"][16]["text"], "end");
+        assert!(!data.to_string().contains("PRIVATE"));
+        for rejected in [
+            format!("{yes}{div}"),
+            format!("{div}{fake}"),
+            format!("{div}<script>{attr}</script>"),
+            format!("<div data-props='earlier'{attr}>"),
+            format!("<div title=\"{blob}\">"),
+            format!("<p data-props=\"msProbe00\">{div}"),
+            format!("<div{attr}{}>", " a".repeat(2000)),
+        ] {
+            let bad = invoke(binary, &["page"], rejected.as_bytes());
+            assert!(!bad.status.success() && bad.stderr.is_empty());
+            let error: Value = serde_json::from_slice(&bad.stdout).unwrap();
+            assert_eq!(error["ok"], false);
+            assert!(error.get("hits").is_none() && !error.to_string().contains("PRIVATE"));
+        }
+    }
+}
+
+#[test]
+fn page_probes_preserve_control_budgets_and_match_only_whole_markers() {
+    let page = |s: &str| {
+        let out = invoke(MS, &["page"], s.as_bytes());
+        assert!(out.stderr.is_empty());
+        let mut value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if out.status.success() {
+            value.as_object_mut().unwrap().remove("sha256");
+            Some(value)
+        } else {
+            assert_eq!(value["ok"], false);
+            assert!(value.get("hits").is_none());
+            None
+        }
+    };
+    for (offset, allowed) in [(482, false), (488, true)] {
+        let tail = format!(
+            "{}<!--{}-->{}",
+            "x".repeat(offset),
+            " ".repeat(1017),
+            " ".repeat(30)
+        );
+        let control = page(&format!(r#"<div data-x=""></div>{tail}"#));
+        assert_eq!(control.is_some(), allowed);
+        let actual = format!(r#"<div data-x="{}"></div>{tail}"#, " ".repeat(4096));
+        assert_eq!(page(&actual), control);
+    }
+    let make = |n| {
+        format!(
+            r#"<div id="msProbeResults" data-x="{}">read</div>"#,
+            " ".repeat(n)
+        )
+    };
+    let control = page(&make(0)).unwrap();
+    for (n, valid) in [(4095, false), (4096, true), (262144, true), (262145, false)] {
+        assert_eq!(page(&make(n)).as_ref(), valid.then_some(&control));
+    }
+    for bait in ["msProbe00", "msProbe10", "msProbe&#48;0"] {
+        for html in [
+            format!(r#"<p data-x="{bait}">{}"#, make(4096)),
+            format!(r#"{}<p data-x="{bait}">"#, make(4096)),
+        ] {
+            assert!(page(&html).is_none());
+        }
+    }
+    let forged = format!(
+        r#"<b data-x="msProbe00"></b><i data-x="msProbe10"></i><!-- data-x="{}" -->"#,
+        " ".repeat(4096)
+    );
+    assert!(page(&forged).is_none());
+}
+
+#[test]
+fn data_probe_scan_keeps_real_openers_after_short_lookalikes() {
+    let example = |value: &str| format!(r#"<div title=' data-a="' data-x="{value}">read</div>"#);
+    let repeated = " ".repeat(4096);
+    let short = example("");
+    let large = example(&repeated);
+    let compare = |s: &str| {
+        let ok = invoke(MS, &["page"], s.as_bytes());
+        assert!(ok.status.success());
+        let mut page: Value = serde_json::from_slice(&ok.stdout).unwrap();
+        page.as_object_mut().unwrap().remove("sha256");
+        page
+    };
+    assert_eq!(compare(&large), compare(&short));
+    let sixteen = format!(r#"<div data-x="{repeated}">read</div>"#).repeat(16);
+    for rejected in [
+        format!("{sixteen}{}", example(&"a".repeat(4096))),
+        format!(r#"<b data-x="msProbe00"></b><!-- data-x="{repeated}" -->"#),
+        format!(r#"<b data-x="msProbe10"></b><!-- data-x="{repeated}" -->"#),
+    ] {
+        let out = invoke(MS, &["page"], rejected.as_bytes());
+        assert!(!out.status.success() && out.stderr.is_empty());
+        let error: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(error["ok"], false);
+        assert!(error.get("hits").is_none());
+    }
+}
