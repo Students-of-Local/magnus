@@ -41,16 +41,31 @@ pub(super) fn parts(
     limit: usize,
 ) -> Option<Vec<SearchHit>> {
     let query = q.to_lowercase();
-    let groups: Vec<_> = query
+    let mut groups: Vec<Vec<&str>> = Vec::new();
+    for group in query
         .split_whitespace()
         .map(tokens)
-        .filter(|v| !v.is_empty())
-        .collect();
+        .filter(|g| !g.is_empty())
+    {
+        // Keep a spaced size prefix next to its digits, but leave descriptive
+        // terms such as "bearing 608ZZ" free to match a different path segment.
+        if let Some(prev) = groups.last_mut()
+            && let [prefix] = prev.as_slice()
+            && (matches!(*prefix, "nema" | "din" | "iso" | "iec" | "en" | "sae")
+                || (prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphabetic()))
+            && group[0].as_bytes()[0].is_ascii_digit()
+        {
+            prev.extend(group);
+        } else {
+            groups.push(group);
+        }
+    }
     let exact = tokens(&query);
-    let matches = |terms: &[&str]| {
+    let coverage = |terms: &[&str]| {
         groups
             .iter()
-            .all(|group| terms.windows(group.len()).any(|w| w == group))
+            .filter(|group| terms.windows(group.len()).any(|w| w == group.as_slice()))
+            .count()
     };
     let mut sizes = BTreeMap::new();
     let mut variants = BTreeMap::new();
@@ -88,17 +103,17 @@ pub(super) fn parts(
         let lower = stem.to_lowercase();
         let name = lower.rsplit('/').next()?;
         let terms = tokens(name);
-        let in_name = matches(&terms);
+        let missing = groups.len() - coverage(&terms);
         // A group such as M3 must not bridge a directory separator.
         let mut path_terms = Vec::new();
-        if !in_name {
+        if missing != 0 {
             for part in lower.split('/') {
                 path_terms.extend(tokens(part));
                 path_terms.push("");
             }
         }
-        if in_name || matches(&path_terms) {
-            ranked.push((!in_name, terms != exact, name.len(), choice));
+        if missing == 0 || coverage(&path_terms) == groups.len() {
+            ranked.push((missing, terms != exact, name.len(), choice));
         }
     }
     ranked.sort_unstable();
@@ -153,6 +168,40 @@ mod tests {
             parts("a/b", "commit", &tree, "M3", None, 10).unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn spaced_part_numbers_do_not_borrow_dimensions() {
+        let tree = json!({"truncated":false,"tree":[
+            blob("M30x3.step",30),blob("M3x12.step",33),blob("NEMA23-17.step",34),
+            blob("NEMA_17_motor.step",35),
+            blob("M3x14.step",36)]});
+        for query in ["M3", "M-3", "M 3"] {
+            for limit in [1, 2] {
+                let rows = parts("a/b", "commit", &tree, query, None, limit).unwrap();
+                assert_eq!(rows.len(), limit);
+                assert_eq!(rows[0].title, "M3x12.step");
+                assert!(rows.iter().all(|h| !h.title.starts_with("M30x3")));
+            }
+        }
+        assert_eq!(
+            parts("a/b", "commit", &tree, "NEMA 17", None, 1).unwrap()[0].title,
+            "NEMA_17_motor.step"
+        );
+    }
+
+    #[test]
+    fn prefer_part_in_filename_over_folder_only_hits() {
+        let tree = json!({"truncated":false,"tree":[
+            {"path":"Bearing","mode":"040000","type":"tree","sha":"a".repeat(40)},
+            {"path":"Bearing/608ZZ","mode":"040000","type":"tree","sha":"b".repeat(40)},
+            blob("Bearing/608ZZ.step",30),blob("Bearing/608ZZ/1.step",33)]});
+        for q in ["608ZZ bearing", "bearing 608ZZ"] {
+            assert_eq!(
+                parts("a/b", "commit", &tree, q, None, 1).unwrap()[0].title,
+                "Bearing/608ZZ.step"
+            );
+        }
     }
 
     #[test]
