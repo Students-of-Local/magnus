@@ -796,7 +796,7 @@ enum MediaAction {
     },
     Search {
         query: String,
-        /// Platform: ytsearch (default), scsearch, ytsearchdate, rumble, twitch, odysee, podcasts
+        /// Platform: ytsearch (default), scsearch, rumble, twitch, odysee, podcasts, ytsearchdate (newest estimates first within 25 YouTube matches)
         #[arg(long, default_value = "ytsearch")]
         platform: String,
         #[arg(long, short, default_value_t = 8)]
