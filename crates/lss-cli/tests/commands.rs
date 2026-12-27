@@ -6,6 +6,10 @@ const LSS: &str = env!("CARGO_BIN_EXE_lss");
 const MS: &str = env!("CARGO_BIN_EXE_ms");
 
 fn invoke(binary: &str, args: &[&str], stdin: &[u8]) -> Output {
+    invoke_parts(binary, args, &[stdin])
+}
+
+fn invoke_parts(binary: &str, args: &[&str], parts: &[&[u8]]) -> Output {
     let mut child = Command::new(binary)
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .env_remove("PATH")
@@ -15,7 +19,11 @@ fn invoke(binary: &str, args: &[&str], stdin: &[u8]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(stdin).unwrap();
+    let mut writer = child.stdin.take().unwrap();
+    for part in parts {
+        writer.write_all(part).unwrap();
+    }
+    drop(writer);
     child.wait_with_output().unwrap()
 }
 
@@ -730,4 +738,91 @@ fn saved_page_limits_follow_tokens_instead_of_document_density() {
         let text = format!("<img{attributes}{tail}>");
         assert_eq!(invoke(LSS, &["page"], text.as_bytes()).status.success(), ok);
     }
+}
+
+#[test]
+fn saved_page_honors_optional_tags_hidden_controls_and_foreign_icons() {
+    let choices = "<optgroup><option>PRIVATE<option>PRIVATE".repeat(200);
+    let icons = "<svg/><svg><path/><path/></svg>".repeat(200);
+    let cases = [
+        (format!("<select>{choices}</select><p>visible"), "visible"),
+        ("<select><option>PRIVATE</select><p>visible".into(), "visible"),
+        ("<datalist>PRIVATE<b>PRIVATE</b><option>PRIVATE</datalist><p>visible".into(), "visible"),
+        (format!("{icons}<p>visible"), "visible"),
+        ("<p hidden>PRIVATE<div>visible</div><p hidden>PRIVATE<h3>next</h3><p hidden>PRIVATE<ul><li>last".into(), "visible|next|last"),
+        ("<dialog>PRIVATE</dialog><p>visible</p><dialog open>public</dialog>".into(), "visible|public"),
+        ("<p>find<br hidden>ing<br>visible</p>".into(), "finding|visible"),
+        ("<p>head<form></p>PRIVATE</form><p>end".into(), "head|end"),
+        ("<div hidden/>PRIVATE</div><p>visible".into(), "visible"),
+        ("<div><p hidden>PRIVATE</div>visible".into(), "visible"),
+        ("<div popover>PRIVATE</div><details><summary>visible</summary>PRIVATE</details><p>end".into(), "visible|end"),
+        ("<details hidden><summary>PRIVATE</summary></details><details open>visible</details>".into(), "visible"),
+        ("<details><summary>visible</summary><summary>PRIVATE</summary><details><summary>PRIVATE</summary></details></details>".into(), "visible"),
+        ("<form><details><summary>PRIVATE</summary></details></form>visible".into(), "visible"),
+    ];
+    for (html, words) in cases {
+        let data: Value =
+            serde_json::from_slice(&invoke(MS, &["page"], html.as_bytes()).stdout).unwrap();
+        let labels: Vec<_> = data["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(labels.join("|"), words);
+        for (query, n) in [("PRIVATE", 0), (labels[0], 1)] {
+            let hits: Value = serde_json::from_slice(
+                &invoke(
+                    LSS,
+                    &["page", "--query-stdin"],
+                    format!("{query}\n{html}").as_bytes(),
+                )
+                .stdout,
+            )
+            .unwrap();
+            assert_eq!(hits["matched"], n);
+        }
+    }
+}
+
+#[test]
+fn saved_page_match_count_only_includes_the_requested_suffix() {
+    use sha2::{Digest, Sha256};
+    let html = "<p>alpha shared</p><p>beta shared</p>";
+    let sha = hex::encode(Sha256::digest(html));
+    let args = ["page", "--after", "1", "--query-stdin", "--expect", &sha];
+    for (query, n) in [("alpha", 0), ("shared", 1)] {
+        let result = invoke(LSS, &args, format!("{query}\n{html}").as_bytes());
+        let data: Value = serde_json::from_slice(&result.stdout).unwrap();
+        assert_eq!(data["matched"], n);
+        assert_eq!(data["hits"].as_array().unwrap().len(), n);
+    }
+    let changed = html.replace("beta", "zeta");
+    let input = format!("zeta\n{changed}");
+    assert!(!invoke(MS, &args, input.as_bytes()).status.success());
+    let new_sha = hex::encode(Sha256::digest(&changed));
+    let mut fresh = args;
+    fresh[5] = &new_sha;
+    assert!(invoke(MS, &fresh, input.as_bytes()).status.success());
+}
+
+#[test]
+fn saved_page_limits_hold_across_writes_and_individually_valid_tags() {
+    for html in [
+        format!("<a{}>x</a>", " ".repeat(1025)),
+        format!("<a title=\"{}\">x</a>", " ".repeat(1021)),
+    ] {
+        let (a, b) = html.as_bytes().split_at(511);
+        for pieces in [vec![html.as_bytes()], vec![a, b]] {
+            assert!(!invoke_parts(MS, &["page"], &pieces).status.success());
+        }
+    }
+    let attrs = (0..128).map(|i| format!(" a{i}")).collect::<String>();
+    let html = format!("<img{attrs}>").repeat(512);
+    assert!(invoke(MS, &["page"], html.as_bytes()).status.success());
+    assert!(
+        !invoke(MS, &["page"], format!("{html}<img a>").as_bytes())
+            .status
+            .success()
+    );
 }

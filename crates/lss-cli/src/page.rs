@@ -67,12 +67,12 @@ pub fn run(args: &Args, mut input: impl BufRead) -> Result<Value> {
     let mut size = 512;
     let mut last = 0;
     let mut more = false;
-    for (i, text) in lines.iter().enumerate() {
+    for (i, text) in lines.iter().enumerate().skip(after) {
         let Some(at) = text.find(&query) else {
             continue;
         };
         matched += 1;
-        if i < after || more {
+        if more {
             continue;
         }
         let start = text.ceil_char_boundary(at.saturating_sub(256));

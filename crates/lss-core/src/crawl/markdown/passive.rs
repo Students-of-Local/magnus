@@ -9,9 +9,15 @@ use std::cell::RefCell;
 
 pub const MAX_BYTES: usize = 2 << 20;
 
+struct Frame {
+    name: LocalName,
+    depth: usize,
+    show_summary: bool,
+}
+
 #[derive(Default)]
 struct Text {
-    stack: Vec<(LocalName, usize)>,
+    stack: Vec<Frame>,
     emitted: bool,
     attributes: usize,
     blocks: Vec<String>,
@@ -21,7 +27,7 @@ struct Text {
 
 impl Text {
     fn depth(&self) -> usize {
-        self.stack.last().map_or(0, |(_, depth)| *depth)
+        self.stack.last().map_or(0, |f| f.depth)
     }
 
     fn hidden(&self) -> bool {
@@ -39,14 +45,15 @@ impl Text {
     }
 
     fn close(&mut self, end: &str) {
-        if let Some(i) = self.stack.iter().rposition(|(tag, _)| tag.as_ref() == end) {
+        if let Some(i) = self.stack.iter().rposition(|f| f.name.as_ref() == end) {
             // A stray end tag inside a form or hidden node must not unhide its tail.
-            if self.stack[i].1 == self.depth()
-                && !self.stack[i + 1..].iter().any(|(tag, _)| {
-                    matches!(
-                        (end, tag.as_ref()),
-                        ("li", "ol" | "ul" | "menu") | ("td" | "th" | "tr" | "p", "table")
-                    )
+            if self.stack[i].depth == self.depth()
+                && !self.stack[i + 1..].iter().any(|f| {
+                    f.depth != self.depth()
+                        || matches!(
+                            (end, f.name.as_ref()),
+                            ("li", "ol" | "ul" | "menu") | ("td" | "th" | "tr" | "p", "table")
+                        )
                 })
             {
                 self.stack.truncate(i);
@@ -61,6 +68,82 @@ impl Text {
             return TokenSinkResult::Continue;
         }
         let name = tag.name.as_ref();
+        let start = tag.kind != EndTag;
+        if start
+            && tag.self_closing
+            && (matches!(name, "svg" | "math")
+                || self.stack.iter().any(|f| f.name.as_ref() == "svg"))
+        {
+            return TokenSinkResult::Continue;
+        }
+        if (start && matches!(name, "option" | "optgroup" | "hr"))
+            || (!start
+                && matches!(name, "select" | "optgroup" | "datalist")
+                && self.stack.iter().rev().any(|f| f.name.as_ref() == name))
+        {
+            self.close("option");
+            if name != "option" {
+                self.close("optgroup");
+            }
+        }
+        if start {
+            if ends_paragraph(name) {
+                self.close("p");
+            }
+            if matches!(name, "li" | "tr") {
+                self.close(name);
+            }
+            if matches!(name, "th" | "td") {
+                self.close("td");
+                self.close("th");
+            }
+        }
+        // An optional paragraph end can immediately precede its parent end.
+        if !start
+            && let Some(i) = self.stack.iter().rposition(|f| f.name.as_ref() == name)
+            && self.stack[i + 1..].iter().any(|f| f.name.as_ref() == "p")
+        {
+            self.close("p");
+        }
+        let summary = start
+            && name == "summary"
+            && self
+                .stack
+                .last_mut()
+                .is_some_and(|f| std::mem::take(&mut f.show_summary));
+        let depth = if summary { 0 } else { self.depth() };
+        let closed = matches!(name, "dialog" | "details")
+            && !tag.attrs.iter().any(|a| a.name.local.as_ref() == "open");
+        let raw = match name {
+            "title" | "textarea" => Some(RawKind::Rcdata),
+            "style" | "iframe" | "noembed" | "noframes" | "xmp" | "noscript" => {
+                Some(RawKind::Rawtext)
+            }
+            "script" => Some(RawKind::ScriptData),
+            _ => None,
+        };
+        let suppress = matches!(
+            name,
+            "form"
+                | "select"
+                | "datalist"
+                | "option"
+                | "button"
+                | "template"
+                | "object"
+                | "svg"
+                | "audio"
+                | "video"
+                | "canvas"
+                | "plaintext"
+        ) || (name == "dialog" && closed)
+            || (raw.is_some() && name != "title")
+            || tag.attrs.iter().any(|attr| match attr.name.local.as_ref() {
+                "hidden" | "inert" | "popover" => true,
+                "aria-hidden" => attr.value.trim().eq_ignore_ascii_case("true"),
+                "style" => super::hidden_style(Some(&attr.value)),
+                _ => false,
+            });
         let boundary = matches!(
             name,
             "p" | "div"
@@ -93,10 +176,13 @@ impl Text {
                 | "caption"
                 | "tr"
                 | "hr"
+                | "dialog"
+                | "details"
+                | "summary"
                 | "br"
         );
-        if !self.hidden() && boundary {
-            if name != "tr" && self.stack.iter().any(|(t, _)| t.as_ref() == "tr") {
+        if boundary && depth == 0 && (!start || !suppress) {
+            if name != "tr" && self.stack.iter().any(|f| f.name.as_ref() == "tr") {
                 self.line.push(' ');
             } else {
                 self.flush();
@@ -125,53 +211,62 @@ impl Text {
         ) {
             return TokenSinkResult::Continue;
         }
-        // Honor common optional closing tags without reconstructing formatting trees.
-        if matches!(name, "p" | "li" | "tr") {
-            self.close(name);
-        }
-        if matches!(name, "td" | "th") {
-            self.close("td");
-            self.close("th");
-            if !self.hidden() {
-                self.line.push(' ');
-            }
+        if matches!(name, "td" | "th") && !self.hidden() && !suppress {
+            self.line.push(' ');
         }
         if self.stack.len() >= 128 {
             self.rejected = true;
             return TokenSinkResult::Continue;
         }
-        let raw = match name {
-            "title" | "textarea" => Some(RawKind::Rcdata),
-            "style" | "iframe" | "noembed" | "noframes" | "xmp" | "noscript" => {
-                Some(RawKind::Rawtext)
-            }
-            "script" => Some(RawKind::ScriptData),
-            _ => None,
-        };
-        let suppress = matches!(
-            name,
-            "form"
-                | "select"
-                | "option"
-                | "button"
-                | "template"
-                | "object"
-                | "svg"
-                | "audio"
-                | "video"
-                | "canvas"
-                | "plaintext"
-        ) || (raw.is_some() && name != "title")
-            || tag.attrs.iter().any(|attr| match attr.name.local.as_ref() {
-                "hidden" | "inert" => true,
-                "aria-hidden" => attr.value.trim().eq_ignore_ascii_case("true"),
-                "style" => super::hidden_style(Some(&attr.value)),
-                _ => false,
-            });
-        self.stack
-            .push((tag.name, self.depth() + usize::from(suppress)));
+        self.stack.push(Frame {
+            show_summary: name == "details" && closed && depth == 0 && !suppress,
+            depth: depth + usize::from(suppress || closed),
+            name: tag.name,
+        });
         raw.map_or(TokenSinkResult::Continue, TokenSinkResult::RawData)
     }
+}
+
+// Start tags that implicitly end a paragraph in HTML.
+fn ends_paragraph(name: &str) -> bool {
+    matches!(
+        name,
+        "address"
+            | "article"
+            | "aside"
+            | "blockquote"
+            | "details"
+            | "dialog"
+            | "div"
+            | "dl"
+            | "fieldset"
+            | "figcaption"
+            | "figure"
+            | "footer"
+            | "form"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "header"
+            | "hgroup"
+            | "hr"
+            | "main"
+            | "menu"
+            | "nav"
+            | "ol"
+            | "p"
+            | "pre"
+            | "search"
+            | "section"
+            | "table"
+            | "ul"
+            | "li"
+            | "dt"
+            | "dd"
+    )
 }
 
 struct Reader(RefCell<Text>);
