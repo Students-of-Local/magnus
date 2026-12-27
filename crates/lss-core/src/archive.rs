@@ -38,15 +38,13 @@ pub(crate) fn directory(
         .enumerate()
         .rev()
         .filter(|(_, h)| h.starts_with(b"PK\x05\x06"));
-    let (at, end) = candidates
-        .find(|(i, h)| i + 22 + word(h, 20) as usize <= tail.len())
-        .ok_or(Invalid)?;
     let framed = |i: usize, h: &[u8]| {
         i + 22 + word(h, 20) as usize == tail.len()
             && long(h, 4) == 0
             && long(h, 16) as u64 + long(h, 12) as u64 == (data.len() - tail.len() + i) as u64
     };
-    if !framed(at, end) || candidates.any(|(i, h)| framed(i, h)) {
+    let (_, end) = candidates.find(|(i, h)| framed(*i, h)).ok_or(Invalid)?;
+    if candidates.any(|(i, h)| framed(i, h)) {
         return Err(Invalid);
     }
     let start = long(end, 16) as usize;
@@ -86,9 +84,9 @@ pub(crate) fn directory(
 
 // Only fields with known payload layouts. Info-ZIP's central UT flags
 // describe the local record, but only the modification time is repeated.
-fn extra(mut bytes: &[u8], central: bool) -> Option<Option<u32>> {
+fn extra(mut bytes: &[u8], central: bool) -> Option<Option<(u8, u32)>> {
     let mut seen = Vec::new();
-    let mut modified = None;
+    let mut stamp = None;
     while !bytes.is_empty() {
         let header = bytes.get(..4)?;
         let id = word(header, 0);
@@ -104,9 +102,7 @@ fn extra(mut bytes: &[u8], central: bool) -> Option<Option<u32>> {
                     flags.count_ones() as usize
                 };
                 need(flags < 8 && times.len() == 4 * n)?;
-                if flags & 1 != 0 {
-                    modified = Some(long(times, 0));
-                }
+                stamp = Some((flags, if flags & 1 != 0 { long(times, 0) } else { 0 }));
             }
             0x7875 => {
                 let mut ids = body.strip_prefix(&[1])?;
@@ -126,7 +122,7 @@ fn extra(mut bytes: &[u8], central: bool) -> Option<Option<u32>> {
         }
         bytes = next;
     }
-    Some(modified)
+    Some(stamp)
 }
 
 fn name(header: &[u8]) -> Option<&str> {
@@ -404,6 +400,37 @@ mod tests {
         let only_dir = package(&[("d/", b"")]);
         assert_eq!(scan(&package(&[("a.zip", &only_dir)]), 1).1.len(), 1);
         assert_eq!(scan(&many(1000), 1000).0, 1000);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        gz.write_all(b"research").unwrap();
+        let mixed = package(&[("article.gz", &gz.finish().unwrap()), ("b", b"x")]);
+        let (count, findings) = scan(&mixed, 2);
+        assert_eq!(count, 2);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.container_path.as_deref() == Some("book!article.gz")
+                    && f.rule == "Archive.Unpack.Incomplete")
+        );
+        let (count, findings) = scan(&mixed, 3);
+        assert_eq!(count, 3);
+        assert!(findings.is_empty());
+        let pdf = b"%PDF-1.5\nstream\none\nendstream\nstream\ntwo\nendstream";
+        let mut tar = tar::Builder::new(Vec::new());
+        for name in ["one", "two"] {
+            let mut h = tar::Header::new_ustar();
+            h.set_size(1);
+            h.set_mode(0o600);
+            tar.append_data(&mut h, name, &b"t"[..]).unwrap();
+        }
+        for member in [pdf.as_slice(), &tar.into_inner().unwrap()] {
+            let nested = package(&[("doc", member)]);
+            let (count, findings) = scan(&nested, 2);
+            assert_eq!(count, 2);
+            assert_eq!(findings[0].rule, "Archive.Unpack.Incomplete");
+            let (count, findings) = scan(&nested, 3);
+            assert_eq!(count, 3);
+            assert!(findings.is_empty());
+        }
         let (count, findings) = scan(&many(1001), 1000);
         assert_eq!(count, 0);
         assert_eq!(findings[0].rule, "Archive.ZipBomb.ExcessiveRatio");
@@ -448,12 +475,54 @@ mod tests {
     }
 
     #[test]
+    fn ignore_impossible_end_records_in_the_comment() {
+        let mut d = package(&[("file", b"yes")]);
+        let len = d.len();
+        d[len - 2] = 23;
+        d.extend_from_slice(b"PK\x05\x06");
+        d.extend_from_slice(&[0; 19]);
+        assert_eq!(documents(&d).unwrap()["file"], b"yes");
+    }
+
+    #[test]
+    fn check_aggregate_before_allocating_the_next_member() {
+        let page = vec![0; MEMBER];
+        let mut files: Vec<_> = ["a", "b", "c", "d", "e", "f"]
+            .into_iter()
+            .map(|n| (n, page.as_slice()))
+            .collect();
+        assert_eq!(documents(&package(&files)).unwrap().len(), 6);
+        files.push(("g", b"x"));
+        assert!(documents(&package(&files)).is_err());
+    }
+
+    #[test]
+    fn central_timestamp_must_describe_the_local_fields() {
+        let mut d = package(&[("word/document.xml", b"early"), ("b", b"x")]);
+        let (at, headers) = directory(&d, 2).unwrap();
+        let local = long(headers[1], 42) as usize;
+        let central = at + headers[0].len();
+        let start = local + 30 + word(&d, local + 26) as usize;
+        let end = d.len() - 22;
+        d[end + 12..end + 16].copy_from_slice(&((end - at + 9) as u32).to_le_bytes());
+        d[end + 16..end + 20].copy_from_slice(&((at + 9) as u32).to_le_bytes());
+        d[central + 30] = 9;
+        d[local + 28] = 9;
+        let ut = *b"UT\x05\0\x01\x07\0\0\0";
+        d.splice(end..end, ut);
+        d.splice(start..start, ut);
+        assert!(read(&d).is_some());
+        d[end + 9 + 4] = 3;
+        assert!(read(&d).is_none());
+    }
+
+    #[test]
     fn malformed_timestamp_in_a_later_member_refuses_an_early_paragraph() {
         assert_eq!(
             extra(b"UT\x09\0\x03\x07\0\0\0\0\0\0\0", false),
-            Some(Some(7))
+            Some(Some((3, 7)))
         );
-        assert_eq!(extra(b"UT\x05\0\x03\x07\0\0\0", true), Some(Some(7)));
+        assert_eq!(extra(b"UT\x05\0\x03\x07\0\0\0", true), Some(Some((3, 7))));
         assert_eq!(extra(b"UT\x05\0\x03\x07\0\0\0", false), None);
         assert_eq!(extra(b"\x20\xa2\x05\0\x28\xa0\x20\0\0", false), Some(None));
         assert_eq!(extra(b"\x20\xa2\x05\0\x28\xa0\x20\0X", false), None);
