@@ -25,10 +25,11 @@ fn invoke_parts(binary: &str, args: &[&str], parts: &[&[u8]]) -> Output {
     let output = child.wait_with_output().unwrap();
     if let Err(error) = sent {
         assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
-        assert!(
-            output.status.code().is_some_and(|code| code != 0),
-            "successful child closed stdin early"
-        );
+        let code = output
+            .status
+            .code()
+            .expect("child terminated without an exit code");
+        assert_ne!(code, 0, "successful child closed stdin early");
     }
     output
 }
