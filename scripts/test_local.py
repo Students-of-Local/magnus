@@ -341,6 +341,9 @@ def check_files(d, root, binary, private):
     changed = dict(q, cursor=a["next"])
     genealogy(changed, namesakes.replace("book2", "book3"), fail=True)
     genealogy(dict(changed, year=1910), namesakes, fail=True)
+    alternate = dict(q, aliases=["Unused"])
+    assert genealogy(alternate, namesakes)["matches"] == a["matches"]
+    genealogy(dict(alternate, cursor=a["next"]), namesakes, fail=True)
     genealogy(dict(changed, cursor="9"+a["next"][1:]), namesakes, fail=True)
     genealogy(dict(changed, cursor=None), namesakes, fail=True)
     genealogy(q, namesakes+"bad,PRIVATE\n", fail=True)
@@ -357,7 +360,10 @@ def check_files(d, root, binary, private):
     assert not genealogy(dict(typed, focus=4), variants)["leads"]
     assert not genealogy(dict(name="Zed",patterns=["abc*x"]), other+"abc123x,1920,A,p,Oak,1\n")["matches"]
     for pattern, value, expected in [("Stra?e","Straße",True), ("Strass?","Straße",True),
-            ("İst*","İstanbul",True), ("A?bc","a\u0345bc",False), ("Gro?e","Grosse",False),
+            ("İst*","İstanbul",True), ("İst*","i\u0307stanbul",True),
+            ("i\u0307st*","İstanbul",True), ("?stan*","i\u0307stanbul",True),
+            ("राजधा*","राजधानी",True), ("राजध*","राजधानी",False), ("a?bcd","a\u0345bcd",False),
+            ("A?bc","a\u0345bc",False), ("Gro?e","Grosse",False),
             ("f?é*e","Free\u0301e",False), ("A?b*c","azbdc",True), ("Stra*e","Stra123e",False),
             ("abc*x","abcabcdefghx", True), ("abc*x","abcabcdefghix",False)]:
         response = genealogy({"name":"Zed","patterns":[pattern]}, other+f"{value},1920,A,X,Elm,1\n")
@@ -368,6 +374,24 @@ def check_files(d, root, binary, private):
     crowded += "".join(f"R{i},1920,A,doc{i},Oak,1\n" for i in range(40))
     links = [(r["row"],l["seed"]) for page in pages(q,crowded) for r in page["leads"] for l in r["links"]]
     assert sorted(links) == [(i,j) for i in range(11,51) for j in range(1,11)]
+    # Force the byte limit to split each support group before the count limit.
+    long_field = ('字\\' + '""') * 50
+    wide = other.rstrip()+",image,role\n"
+    wide += "".join(f"Éva,1920,A,{i},Oak,1,,\n" for i in range(10))
+    wide += "".join(f'R{i},1920,A,"{long_field}{i}",Oak,1,{"字"*150},{"字"*150}\n' for i in range(40))
+    expected = list(range(11,51))
+    pending = []
+    groups = []
+    for page in pages(q, wide):
+        seeds = [r["row"] for r in page["matches"]]
+        if not pending:
+            groups.append(seeds)
+            pending = expected.copy()
+        assert seeds == groups[-1] and 0 < len(page["leads"]) < 16
+        for lead in page["leads"]:
+            assert lead["row"] == pending.pop(0)
+            assert [link["seed"] for link in lead["links"]] == seeds
+    assert not pending and groups == [list(range(1,9)), [9,10]]
     assert [r["row"] for page in pages(q,big) for r in page["matches"]] == list(range(1,9))
     assert genealogy(dict(q,focus=20000),dense)["matches"][0]["row"] == 20000
 

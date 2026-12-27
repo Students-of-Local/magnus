@@ -48,25 +48,38 @@ def unique(items):
     return dict(items)
 
 
+def letters(text):
+    # A mark belongs to its original letter. It cannot fill a gap on its own.
+    units = []
+    for c in unicodedata.normalize("NFC", text):
+        if units and units[-1][0].isalpha() and unicodedata.category(c).startswith("M"):
+            units[-1] += c
+        else:
+            units.append(c)
+    return units
+
+
 def spelling(pattern):
     require(isinstance(pattern, str) and 1 <= len(pattern) <= 120 and pattern.isprintable())
     require(pattern == " ".join(pattern.split()))
-    pattern = unicodedata.normalize("NFC", pattern)
-    require(sum(c.isalpha() for c in pattern) >= 3 and all(c.isalpha() or c in " -'’*?" for c in pattern))
+    units = letters(pattern)
+    require(sum(u[0].isalpha() for u in units) >= 3 and all(u[0].isalpha() or u in " -'’*?" for u in units))
     require(1 <= pattern.count("?")+pattern.count("*") <= 2 and not re.search(r"[?*]{2}", pattern))
-    return re.split(r"([?*])", pattern.casefold())
+    return re.split(r"([?*])", key(pattern))
 
 
 def variant(name, patterns):
-    word = unicodedata.normalize("NFC", " ".join(name.split()))
-    if not word or word.casefold() in MISSING or not all(c.isalpha() or c in " -'’" for c in word):
+    word = letters(" ".join(name.split()))
+    if not word or not all(u[0].isalpha() or u in " -'’" for u in word):
         return False
     # Compare literal spans folded, but count the original letters at each gap.
     # For example, ß consumes one placeholder and folds to two letters.
-    folded = word.casefold()
+    folded = key(name)
+    if folded in MISSING:
+        return False
     offsets = [0]
-    for c in word:
-        offsets.append(offsets[-1] + len(c.casefold()))
+    for u in word:
+        offsets.append(offsets[-1] + len(unicodedata.normalize("NFC", u.casefold())))
     boundary = {offset: i for i, offset in enumerate(offsets)}
 
     def matches(parts, pos=0):
@@ -79,7 +92,7 @@ def variant(name, patterns):
         hole, *tail = rest
         start = boundary[end]
         for width in ([1] if hole == "?" else range(9)):
-            if start+width > len(word) or (width and not word[start+width-1].isalpha()):
+            if start+width > len(word) or (width and not word[start+width-1][0].isalpha()):
                 break
             if matches(tail, offsets[start+width]):
                 return True
