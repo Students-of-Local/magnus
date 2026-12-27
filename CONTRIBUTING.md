@@ -31,6 +31,12 @@ Rebuild after a Rust edit. If you have multiple builds, point `LSS_BIN` at the i
 
 Describe the user-visible change, the test that would catch a regression, the command you ran and any untested platforms. Keep private paths, queries, credentials and personal data out of reports. Follow [private disclosure instructions](SECURITY.md) for security issues.
 
+## When a hosted Mac never starts
+
+If GitHub reports that no hosted runner acquired the macOS job, select **Re-run all jobs**. A job-only retry can reuse the previous choice. Both independent scope checks must run again before switching hosts. A retry of only Windows, Linux or the aggregate supplies no new Mac evidence. Every run starts on `macos-latest`. A full retry can use `macos-26-intel` after one confirmed capacity cancellation with no assigned runner or steps. That runner checks Apple Silicon compilation and runs all native tests and the release build on Intel. The job name shows the actual platform. A test or build failure stays on its original architecture. If the selector itself fails, retry all jobs. A failed selection supplies no capacity evidence. Missing or contradictory job records can block selection. The aggregate check rejects a failed selector or a skipped platform matrix.
+
+Run `python3 -I scripts/test-ci-mac.py` to replay the decision offline. Revert the workflow change to restore the fixed macOS runner.
+
 ## When cutting a release
 
 Match workspace, CLI, SDK, lockfile and regular MCP versions. Check `npm pack --dry-run` from `packages/mcp` after building. Confirm the package contains its README and compiled entry points. Test the extracted CLI and generated configuration from a different directory with an empty home. Verify checksums before extraction and compare the public downloads with the artifacts from the merged commit.
