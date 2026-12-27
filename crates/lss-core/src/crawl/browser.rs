@@ -7,7 +7,7 @@ use tokio::process::Command;
 use crate::config::{BrowserConfig, NetworkConfig};
 use crate::crawl::urlencoding_component;
 use crate::error::{LssError, Result};
-use crate::http::build_client;
+use crate::http::service_client;
 
 /// Summary of available browser escalation tiers detected on this host or configured by env/config.
 #[derive(Debug, Clone)]
@@ -283,10 +283,7 @@ async fn fetch_via_browserless(
     token: Option<&str>,
     net: &NetworkConfig,
 ) -> Result<String> {
-    let mut local_net = net.clone();
-    local_net.allow_private_urls = true;
-    local_net.max_redirects = 0;
-    let client = build_client(&local_net, None)?;
+    let client = service_client(net)?;
 
     let mut endpoint = format!("{}/content", browserless_base.trim_end_matches('/'));
     if let Some(tok) = token.filter(|s| !s.is_empty()) {
@@ -462,10 +459,7 @@ async fn fetch_via_custom_renderer(
     renderer_base: &str,
     net: &NetworkConfig,
 ) -> Result<String> {
-    let mut local_net = net.clone();
-    local_net.allow_private_urls = true;
-    local_net.max_redirects = 0;
-    let client = build_client(&local_net, None)?;
+    let client = service_client(net)?;
 
     let encoded = urlencoding_component(target_url);
     let endpoint = if renderer_base.contains("{url}") {

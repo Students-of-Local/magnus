@@ -351,6 +351,318 @@ async fn liquid_d1_systemone_multimodal_and_rerank() {
 }
 
 #[tokio::test]
+async fn health_checks_reject_a_truncated_success_body() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", socket.local_addr().unwrap());
+    let job = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut stream, _) = socket.accept().await.unwrap();
+            assert!(stream.read(&mut [0; 4096]).await.unwrap() > 0);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\nx")
+                .await
+                .unwrap();
+        }
+    });
+    let mut cfg = Config::default();
+    cfg.qdrant.url = Some(base.clone());
+    cfg.liquid.base_url = base;
+    let vectors = lss_core::vector::check_qdrant_health(&cfg.qdrant).await;
+    let decisions = liquid::check_health(&cfg.liquid).await;
+    assert_eq!((vectors, decisions), (false, false));
+    tokio::time::timeout(std::time::Duration::from_secs(3), job)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn indexing_stops_at_the_first_unconfirmed_operation() {
+    use std::sync::{Arc, Mutex};
+    let absent = r#"{"status":"ok","result":{"exists":false}}"#;
+    let present = r#"{"status":"ok","result":{"exists":true}}"#;
+    let created = r#"{"status":"ok","result":true}"#;
+    let done = r#"{"status":"ok","result":{"status":"completed"}}"#;
+    let input = tempfile::tempdir().unwrap();
+    let path = input.path().join("source.txt");
+    std::fs::write(&path, "a document for the collection").unwrap();
+    for (responses, ok) in [
+        (vec![absent, created, done], true),
+        (vec![r#"{"status":"ok","result":[false]}"#], false),
+        (vec![r#"["ok",{"exists":false}]"#], false),
+        (
+            vec![r#"{"status":"ok","result":{"exists":true,"exists":false}}"#],
+            false,
+        ),
+        (vec![absent, r#"["ok",true]"#], false),
+        (
+            vec![absent, "conflict", r#"{"status":"ok","result":[true]}"#],
+            false,
+        ),
+        (
+            vec![present, r#"{"status":"ok","result":["completed"]}"#],
+            false,
+        ),
+        (vec![present, r#"["ok",{"status":"completed"}]"#], false),
+        (vec![absent, "conflict", present, done], true),
+        (vec![absent, "conflict", absent], false),
+        (vec![absent, "conflict", "{}"], false),
+        (vec![absent, r#"{"status":"ok","result":false}"#], false),
+        (vec![absent, "broken"], false),
+        (vec![absent, created, "broken"], false),
+        (
+            vec![
+                present,
+                r#"{"status":"ok","result":{"status":"acknowledged"}}"#,
+            ],
+            false,
+        ),
+        (
+            vec![
+                present,
+                r#"{"status":"error","result":{"status":"completed"}}"#,
+            ],
+            false,
+        ),
+    ] {
+        let count = Arc::new(Mutex::new(0));
+        let calls = count.clone();
+        let expected = responses.len();
+        let server = start_test_server(Router::new().fallback(move || {
+            let mut n = calls.lock().unwrap();
+            let reply = responses.get(*n).copied().unwrap_or("unexpected");
+            *n += 1;
+            async move {
+                let code = if reply == "conflict" {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::OK
+                };
+                (code, reply)
+            }
+        }))
+        .await;
+        let mut cfg = Config::default();
+        cfg.qdrant.url = Some(format!("http://{server}"));
+        let result = lss_core::vector::index_target_into_qdrant(
+            path.to_str().unwrap(),
+            Some("records"),
+            &cfg,
+            None,
+            &Default::default(),
+        )
+        .await;
+        assert_eq!(result.is_ok(), ok);
+        assert_eq!(*count.lock().unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn configured_services_ignore_proxy_environment_and_do_not_replay_redirects() {
+    use lss_core::{crawl::browser::fetch_via_browser_escalation, vector};
+    use std::sync::{Arc, Mutex};
+    if std::env::var_os("LSS_TEST_PROXY_CHILD").is_none() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let log = calls.clone();
+        let proxy = start_test_server(Router::new().fallback(move |uri: axum::http::Uri| {
+            log.lock().unwrap().push(uri.path().to_string());
+            async { StatusCode::IM_A_TEAPOT }
+        }))
+        .await;
+        let route = format!("http://{proxy}");
+        let output = tokio::time::timeout(
+            std::time::Duration::from_secs(25),
+            tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "configured_services_ignore_proxy_environment_and_do_not_replay_redirects",
+                ])
+                .env("LSS_TEST_PROXY_CHILD", "1")
+                .envs(["http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY"].map(|k| (k, &route)))
+                .env("NO_PROXY", "")
+                .env("no_proxy", "")
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert_eq!(*calls.lock().unwrap(), ["/control", "/control"]);
+        return;
+    }
+    let blocked = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dest = format!("http://{}", blocked.local_addr().unwrap());
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let log = calls.clone();
+    let listener = start_test_server(Router::new().fallback(
+        move |method: axum::http::Method, uri: axum::http::Uri| {
+            let dest = dest.clone();
+            let path = uri.path();
+            log.lock().unwrap().push(format!("{method} {path}"));
+            let status = match path.split('/').nth(1).unwrap() {
+                "redirect" => StatusCode::TEMPORARY_REDIRECT,
+                "auth" => StatusCode::UNAUTHORIZED,
+                "fail" => StatusCode::INTERNAL_SERVER_ERROR,
+                "unknown" => StatusCode::NOT_FOUND,
+                _ => StatusCode::OK,
+            };
+            let msg = match path {
+                "/v1/embeddings" => r#"{"data":[{"index":0,"embedding":[1.0,0.0]}]}"#,
+                "/v1/systemone" => r#"{"answers":{}}"#,
+                "/collections/notes/exists" => r#"{"status":"ok","result":{"exists":true}}"#,
+                "/collections/notes/points" => r#"{"status":"ok","result":{"status":"completed"}}"#,
+                "/collections/notes/points/query" => r#"{"status":"ok","result":{"points":[]}}"#,
+                "/content" | "/render" => "rendered",
+                _ => "response-sentinel",
+            };
+            async move { (status, [("location", dest)], msg) }
+        },
+    ))
+    .await;
+    let host = format!("http://{listener}");
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    cfg.network.max_redirects = 0;
+    cfg.browser.auto_detect_local = false;
+    cfg.qdrant.collection = "notes".into();
+    cfg.qdrant.url = Some(host.clone());
+    cfg.qdrant.embed_url = Some(host.clone());
+    cfg.liquid.base_url = host.clone();
+    let target = "https://example.org/query-sentinel";
+    // Same pool settings apart from the service bit, in both construction orders.
+    for web_first in [true, false] {
+        cfg.network.timeout_secs = if web_first { 2 } else { 4 };
+        let web = || async {
+            assert_eq!(
+                build_client(&cfg.network, None)
+                    .unwrap()
+                    .get(format!("{host}/control"))
+                    .send()
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::IM_A_TEAPOT
+            )
+        };
+        if web_first {
+            web().await;
+        }
+        cfg.browser.browserless_url = web_first.then(|| host.clone());
+        cfg.browser.renderer_url = Some(format!("{host}/render"));
+        assert_eq!(
+            fetch_via_browser_escalation(target, &cfg.browser, &cfg.network)
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+            "rendered"
+        );
+        if !web_first {
+            web().await;
+        }
+    }
+    let query = "query-sentinel";
+    let decision = DecisionRequest {
+        state: json!(query),
+        images: vec![],
+        files: vec![],
+        questions: BTreeMap::new(),
+    };
+    let input = tempfile::tempdir().unwrap();
+    let file = input.path().join("public.txt");
+    std::fs::write(&file, query).unwrap();
+    let index = async |cfg: &Config| {
+        vector::index_target_into_qdrant(
+            file.to_str().unwrap(),
+            None,
+            cfg,
+            None,
+            &Default::default(),
+        )
+        .await
+    };
+    let recall = async |cfg: &Config| vector::recall_from_qdrant(query, None, None, 2, cfg).await;
+    assert!(vector::check_qdrant_health(&cfg.qdrant).await);
+    assert!(liquid::check_health(&cfg.liquid).await);
+    assert_eq!(
+        liquid::decide(&decision, &cfg.liquid).await.unwrap().raw,
+        json!({"answers":{}})
+    );
+    assert!(index(&cfg).await.unwrap().hybrid_dense);
+    assert!(recall(&cfg).await.unwrap().hybrid_dense);
+    let take = || std::mem::take(&mut *calls.lock().unwrap());
+    assert_eq!(
+        take(),
+        [
+            "POST /content",
+            "GET /render",
+            "GET /readyz",
+            "GET /health",
+            "POST /v1/systemone",
+            "POST /v1/embeddings",
+            "GET /collections/notes/exists",
+            "PUT /collections/notes/points",
+            "POST /v1/embeddings",
+            "POST /collections/notes/points/query"
+        ]
+    );
+    let check = |e: LssError| assert!(!format!("{e:?} {e}").contains("sentinel"));
+    for name in [
+        "..",
+        "%2E%2e",
+        "data/points",
+        "data?wait=false",
+        "data#fragment",
+        r"data\other",
+    ] {
+        cfg.qdrant.collection = name.into();
+        check(index(&cfg).await.unwrap_err());
+        check(recall(&cfg).await.unwrap_err());
+        assert!(take().is_empty());
+    }
+    cfg.qdrant.collection = "notes".into();
+    cfg.qdrant.embed_url = Some(format!("{host}/redirect"));
+    check(index(&cfg).await.unwrap_err());
+    check(recall(&cfg).await.unwrap_err());
+    assert_eq!(
+        take(),
+        [
+            "POST /redirect/v1/embeddings",
+            "POST /redirect/v1/embeddings"
+        ]
+    );
+    cfg.qdrant.embed_url = None;
+    for path in ["redirect", "auth", "fail", "unknown"] {
+        let base = format!("{host}/{path}/endpoint-sentinel");
+        cfg.qdrant.url = Some(base.clone());
+        cfg.liquid.base_url = base.clone();
+        cfg.browser.browserless_url = Some(base);
+        assert!(!vector::check_qdrant_health(&cfg.qdrant).await);
+        assert!(!liquid::check_health(&cfg.liquid).await);
+        check(liquid::decide(&decision, &cfg.liquid).await.unwrap_err());
+        check(
+            fetch_via_browser_escalation(target, &cfg.browser, &cfg.network)
+                .await
+                .unwrap_err(),
+        );
+        check(recall(&cfg).await.unwrap_err());
+        check(index(&cfg).await.unwrap_err());
+        assert!(!take().iter().any(|s| s.starts_with("PUT ")));
+    }
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), blocked.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
 async fn searxng_fails_over_from_dead_instance_to_healthy_instance() {
     let app = Router::new().route(
         "/search",
@@ -829,8 +1141,12 @@ async fn vlm_ocr_speaks_lightonocr3_and_glm_ocr_and_qdrant_runs_hybrid_rrf() {
             }),
         )
         .route(
+            "/collections/lss_test/exists",
+            get(|| async { Json(json!({"status":"ok","result":{"exists":false}})) }),
+        )
+        .route(
             "/collections/lss_test",
-            get(|| async { axum::http::StatusCode::NOT_FOUND }).put(
+            axum::routing::put(
                 |Json(body): Json<serde_json::Value>| async move {
                     assert_eq!(body["sparse_vectors"]["bm25"]["modifier"], "idf");
                     assert_eq!(body["vectors"]["dense"]["size"], 4);
@@ -846,7 +1162,7 @@ async fn vlm_ocr_speaks_lightonocr3_and_glm_ocr_and_qdrant_runs_hybrid_rrf() {
                     if let Some(pts) = body["points"].as_array() {
                         st.lock().unwrap().extend(pts.iter().cloned());
                     }
-                    Json(serde_json::json!({ "result": { "status": "completed" } }))
+                    Json(serde_json::json!({ "status":"ok", "result": { "status": "completed" } }))
                 }
             }),
         )
@@ -868,7 +1184,7 @@ async fn vlm_ocr_speaks_lightonocr3_and_glm_ocr_and_qdrant_runs_hybrid_rrf() {
                             })
                         })
                         .collect();
-                    Json(serde_json::json!({ "result": { "points": pts } }))
+                    Json(serde_json::json!({ "status":"ok","result": { "points": pts } }))
                 }
             }),
         );

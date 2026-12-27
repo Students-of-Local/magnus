@@ -20,11 +20,36 @@ fn invoke_parts(binary: &str, args: &[&str], parts: &[&[u8]]) -> Output {
         .spawn()
         .unwrap();
     let mut writer = child.stdin.take().unwrap();
-    for part in parts {
-        writer.write_all(part).unwrap();
-    }
+    let sent = parts.iter().try_for_each(|part| writer.write_all(part));
     drop(writer);
-    child.wait_with_output().unwrap()
+    let output = child.wait_with_output().unwrap();
+    if let Err(error) = sent {
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
+        let code = output
+            .status
+            .code()
+            .expect("child terminated without an exit code");
+        assert_ne!(code, 0, "successful child closed stdin early");
+    }
+    output
+}
+
+#[test]
+fn early_rejection_still_checks_the_error_response() {
+    // Invalid arguments can close stdin before the parent gets a turn to write.
+    let out = same_json(
+        &["bytes", "records", "0:u8=PRIVATE", "--stride", "8"],
+        &vec![0; 8 << 20],
+        1,
+    );
+    assert_eq!(out["code"], "config_error");
+    assert!(!out.to_string().contains("PRIVATE"));
+}
+
+#[test]
+#[should_panic(expected = "successful child closed stdin early")]
+fn early_success_must_not_hide_a_short_write() {
+    invoke(MS, &["--version"], &vec![0; 8 << 20]);
 }
 
 #[test]

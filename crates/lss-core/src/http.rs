@@ -223,10 +223,62 @@ pub fn build_client_with_privacy(
     proxy_url: Option<&str>,
     private_mode: bool,
 ) -> Result<Client> {
+    pooled(net, proxy_url, private_mode, false)
+}
+
+// Service endpoints receive page addresses, query text or document fragments.
+// They are chosen by the operator. An inherited proxy is a different recipient.
+pub(crate) fn service_client(net: &NetworkConfig) -> Result<Client> {
+    let mut service = net.clone();
+    service.allow_private_urls = true;
+    service.max_redirects = 0;
+    pooled(&service, None, net.private_mode, true)
+}
+
+pub(crate) async fn service_body(mut response: reqwest::Response, cap: usize) -> Option<Vec<u8>> {
+    if !response.status().is_success()
+        || response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+        || response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE)
+        || response.content_length().is_some_and(|n| n > cap as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(part) = response.chunk().await.ok()? {
+        if part.len() > cap - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&part);
+    }
+    Some(bytes)
+}
+
+pub(crate) async fn service_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    provider: &str,
+    cap: usize,
+) -> Result<T> {
+    service_body(response, cap)
+        .await
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| LssError::Upstream {
+            provider: provider.into(),
+            message: "Service response was incomplete, invalid or too large".into(),
+        })
+}
+
+fn pooled(
+    net: &NetworkConfig,
+    proxy_url: Option<&str>,
+    private_mode: bool,
+    service: bool,
+) -> Result<Client> {
     let via_tor = proxy_url.is_some_and(|p| p.starts_with("socks5h://"));
     let automatic = AUTOMATIC_READ.try_with(|_| ()).is_ok();
     let pool_key = format!(
-        "{automatic}|{}|{}|{}|{}|{}|{}|{}",
+        "{service}|{automatic}|{}|{}|{}|{}|{}|{}|{}",
         net.timeout_secs,
         net.max_redirects,
         net.allow_private_urls,
@@ -290,6 +342,10 @@ pub fn build_client_with_privacy(
         .gzip(true)
         .brotli(true)
         .deflate(true);
+
+    if service {
+        builder = builder.no_proxy().redirect(redirect::Policy::none());
+    }
 
     // Attach connect-time SSRF/DNS-rebinding guard for all non-private clients.
     if !allow_private {
@@ -573,6 +629,52 @@ pub async fn fetch_bounded_with_transport(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn service_replies_require_complete_bounded_json() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let client = service_client(&NetworkConfig::default()).unwrap();
+        for (status, framing, body, ok) in [
+            (
+                200,
+                "Transfer-Encoding: chunked",
+                "1\r\n{\r\n1\r\n}\r\n0\r\n\r\n",
+                true,
+            ),
+            (
+                200,
+                "Transfer-Encoding: chunked",
+                "2\r\n{}\r\n1\r\n \r\n0\r\n\r\n",
+                false,
+            ),
+            (200, "Content-Length: 3", "{} ", false),
+            (200, "Content-Length: 2", "{", false),
+            (200, "Content-Length: 2", "}{", false),
+            (206, "Content-Length: 2", "{}", false),
+            (
+                200,
+                "Content-Length: 2\r\nContent-Range: bytes 0-1/3",
+                "{}",
+                false,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/request-sentinel", listener.local_addr().unwrap());
+            let job = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+                let reply = format!(
+                    "HTTP/1.1 {status} test\r\n{framing}\r\nConnection: close\r\n\r\n{body}"
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let res = client.get(url).send().await.unwrap();
+            let data = service_json::<serde_json::Value>(res, "fixture", 2).await;
+            assert_eq!(data.is_ok(), ok, "{status} {framing} {body:?}");
+            assert!(!format!("{data:?}").contains("sentinel"));
+            job.await.unwrap();
+        }
+    }
 
     #[test]
     fn automatic_reads_and_redirects_respect_platform_boundaries() {

@@ -1,5 +1,6 @@
 pub mod browser;
 pub mod markdown;
+mod recovery;
 
 use futures::stream::{self, StreamExt};
 use reqwest::header::{HeaderMap, HeaderValue};
@@ -15,7 +16,7 @@ use crate::http::{
 use crate::proxy::ProxyPool;
 use crate::security::{
     UNTRUSTED_DATA_NOTICE, detect_prompt_injection_signals, sanitize_external_text,
-    validate_remote_url, validate_remote_url_with_transport,
+    validate_remote_url_with_transport,
 };
 use crate::types::{CrawlResponse, MapResponse, ScrapeResult};
 
@@ -144,13 +145,8 @@ async fn read_page(
     opts: &ScrapeOptions,
     started: Instant,
 ) -> Result<ScrapeResult> {
-    let recover = allow_recovery(opts, &transport);
-    let chosen_proxy = transport.proxy_url.clone();
-    let client = build_client_with_privacy(
-        &cfg.network,
-        chosen_proxy.as_deref(),
-        transport.private_mode,
-    )?;
+    let chosen_proxy = transport.proxy_url.as_deref();
+    let client = build_client_with_privacy(&cfg.network, chosen_proxy, transport.private_mode)?;
 
     // Optional direct browser mode when requested.
     if opts.use_browser
@@ -158,7 +154,7 @@ async fn read_page(
             validated.as_str(),
             &cfg.browser,
             &cfg.network,
-            chosen_proxy.as_deref(),
+            chosen_proxy,
             transport.private_mode,
         )
         .await?
@@ -188,39 +184,39 @@ async fn read_page(
     )
     .await;
 
+    if let (Some(proxy), Some(pool)) = (chosen_proxy, proxy_pool) {
+        let success = fetch_res.as_ref().is_ok_and(|body| body.status < 500);
+        let elapsed = fetch_res
+            .is_ok()
+            .then(|| started.elapsed().as_millis() as u64);
+        pool.report(proxy, success, elapsed).await;
+    }
+    finish_read(
+        validated,
+        &transport,
+        cfg,
+        opts,
+        started,
+        fetch_res,
+        recovery::ARCHIVE,
+    )
+    .await
+}
+
+async fn finish_read(
+    validated: &Url,
+    transport: &ResolvedTransport,
+    cfg: &Config,
+    opts: &ScrapeOptions,
+    started: Instant,
+    fetch_res: Result<crate::http::FetchedBody>,
+    archive: &str,
+) -> Result<ScrapeResult> {
+    let recover = || recovery::page(validated, transport, cfg, opts, started, archive);
     let fetched = match fetch_res {
-        Ok(body) => {
-            if let Some(p) = chosen_proxy.as_deref()
-                && let Some(pool) = proxy_pool
-            {
-                pool.report(
-                    p,
-                    body.status < 500,
-                    Some(started.elapsed().as_millis() as u64),
-                )
-                .await;
-            }
-            body
-        }
+        Ok(body) => body,
         Err(err) => {
-            if let Some(p) = chosen_proxy.as_deref()
-                && let Some(pool) = proxy_pool
-            {
-                pool.report(p, false, None).await;
-            }
-            // Try Wayback Machine snapshot recovery if enabled and direct fetch failed.
-            if recover
-                && let Ok(Some(archived)) = try_wayback_recovery(
-                    validated.as_str(),
-                    &client,
-                    &transport,
-                    cfg,
-                    opts.max_markdown_chars,
-                    opts.include_raw_html,
-                    started,
-                )
-                .await
-            {
+            if let Some(archived) = recover().await {
                 return Ok(archived);
             }
             return Err(err);
@@ -312,18 +308,7 @@ async fn read_page(
     // If a CAPTCHA / anti-bot gate was encountered, NEVER bypass it.
     // Either recover an archived public snapshot (if enabled) or fail closed with ChallengeBlocked.
     if let Some(challenge_kind) = extracted.challenge_detected.as_deref() {
-        if recover
-            && let Ok(Some(archived)) = try_wayback_recovery(
-                validated.as_str(),
-                &client,
-                &transport,
-                cfg,
-                opts.max_markdown_chars,
-                opts.include_raw_html,
-                started,
-            )
-            .await
-        {
+        if let Some(archived) = recover().await {
             return Ok(archived);
         }
         return Err(LssError::ChallengeBlocked {
@@ -338,17 +323,7 @@ async fn read_page(
         || fetched.status == 404
         || fetched.status == 410
         || fetched.status == 503)
-        && recover
-        && let Ok(Some(archived)) = try_wayback_recovery(
-            validated.as_str(),
-            &client,
-            &transport,
-            cfg,
-            opts.max_markdown_chars,
-            opts.include_raw_html,
-            started,
-        )
-        .await
+        && let Some(archived) = recover().await
     {
         return Ok(archived);
     }
@@ -368,7 +343,7 @@ async fn read_page(
         product: extracted.product,
         fetch_tier: if transport.via_tor {
             "rust_http_tor_socks5h".to_string()
-        } else if chosen_proxy.is_some() {
+        } else if transport.proxy_url.is_some() {
             "rust_http_proxy".to_string()
         } else {
             "rust_http_direct".to_string()
@@ -397,7 +372,10 @@ fn build_scrape_result(
     include_raw_html: bool,
     started: Instant,
 ) -> Result<ScrapeResult> {
-    let extracted = markdown::extract_html(html, final_url, max_chars);
+    // Raw archive captures preserve the publisher's relative links. The
+    // snapshot URL identifies the evidence, not the original document base.
+    let base = if used_archive { url } else { final_url };
+    let extracted = markdown::extract_html(html, base, max_chars);
     if let Some(kind) = extracted.challenge_detected {
         return Err(LssError::ChallengeBlocked {
             url: final_url.into(),
@@ -426,76 +404,6 @@ fn build_scrape_result(
         untrusted_source: true,
         raw_html: include_raw_html.then(|| html.to_string()),
     })
-}
-
-/// Recover previously unreachable, deleted, or blocked pages via Internet Archive Wayback Machine CDX.
-/// Only for opted-in public reads. Skip private hosts and onion addresses.
-async fn try_wayback_recovery(
-    target_url: &str,
-    client: &reqwest::Client,
-    transport: &crate::http::ResolvedTransport,
-    cfg: &Config,
-    max_chars: usize,
-    include_raw_html: bool,
-    started: Instant,
-) -> Result<Option<ScrapeResult>> {
-    // Do not query Wayback for private/local test hosts or .onion hidden services.
-    if target_url.to_ascii_lowercase().contains(".onion")
-        || validate_remote_url(target_url, false).await.is_err()
-    {
-        return Ok(None);
-    }
-    let cdx = format!(
-        "https://web.archive.org/cdx/search/cdx?url={}&output=json&limit=1&filter=statuscode:200&fastLatest=true",
-        urlencoding_component(target_url)
-    );
-    let resp = match client.get(&cdx).send().await {
-        Ok(r) if r.status().is_success() => r,
-        _ => return Ok(None),
-    };
-    let rows: serde_json::Value = match resp.json().await {
-        Ok(v) => v,
-        Err(_) => return Ok(None),
-    };
-    let Some(arr) = rows.as_array() else {
-        return Ok(None);
-    };
-    if arr.len() < 2 {
-        return Ok(None);
-    }
-    let timestamp = arr[1].get(1).and_then(|v| v.as_str()).unwrap_or("");
-    let original = arr[1].get(2).and_then(|v| v.as_str()).unwrap_or(target_url);
-    if timestamp.is_empty() {
-        return Ok(None);
-    }
-
-    let snapshot_url = format!("https://web.archive.org/web/{timestamp}id_/{original}");
-    let fetched = fetch_bounded_with_transport(
-        client,
-        &snapshot_url,
-        &cfg.network,
-        None,
-        transport.via_tor,
-        transport.private_mode,
-    )
-    .await?;
-    if fetched.status >= 400 {
-        return Ok(None);
-    }
-    let html = String::from_utf8_lossy(&fetched.bytes).into_owned();
-    Ok(Some(build_scrape_result(
-        target_url,
-        &snapshot_url,
-        fetched.status,
-        &fetched.content_type,
-        &html,
-        "wayback_archive_recovery",
-        false,
-        true,
-        max_chars,
-        include_raw_html,
-        started,
-    )?))
 }
 
 /// Return one result per input URL in request order, including failures.

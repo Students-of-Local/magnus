@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Config, NetworkConfig, QdrantConfig};
 use crate::error::{LssError, Result};
-use crate::http::build_client;
+use crate::http::{service_body, service_client, service_json};
 use crate::ingest::{IngestOptions, ingest_target};
 use crate::proxy::ProxyPool;
 use crate::security::{UNTRUSTED_DATA_NOTICE, sanitize_external_text};
@@ -56,7 +56,7 @@ pub async fn check_qdrant_health(cfg: &QdrantConfig) -> bool {
         timeout_secs: 3,
         ..Default::default()
     };
-    let Ok(client) = build_client(&net, None) else {
+    let Ok(client) = service_client(&net) else {
         return false;
     };
     let base = base.trim_end_matches('/');
@@ -68,7 +68,7 @@ pub async fn check_qdrant_health(cfg: &QdrantConfig) -> bool {
             req = req.header("api-key", key);
         }
         if let Ok(resp) = req.send().await
-            && resp.status().is_success()
+            && service_body(resp, net.max_body_bytes).await.is_some()
         {
             return true;
         }
@@ -86,28 +86,23 @@ pub async fn index_target_into_qdrant(
     ingest_opts: &IngestOptions,
 ) -> Result<IndexResult> {
     let started = Instant::now();
-    let base = require_qdrant_url(&cfg.qdrant)?;
-    let collection = collection_override
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&cfg.qdrant.collection);
+    let (base, collection) = collection_route(&cfg.qdrant, collection_override)?;
 
     let mut full_ingest = ingest_opts.clone();
     full_ingest.top_chunks = 256;
     let doc = ingest_target(target, cfg, proxy_pool, &full_ingest).await?;
     if doc.chunks.is_empty() {
         return Err(LssError::Parse {
-            source_name: target.to_string(),
+            source_name: "index input".into(),
             message: "document yielded zero text chunks to index".to_string(),
         });
     }
 
-    let mut net = cfg.network.clone();
-    net.allow_private_urls = true;
-    let client = build_client(&net, None)?;
+    let client = service_client(&cfg.network)?;
 
     // Optional dense embeddings if LSS_EMBED_URL is configured (e.g. llama-server --embeddings).
     let texts: Vec<String> = doc.chunks.iter().map(|c| c.text.clone()).collect();
-    let dense_vecs = fetch_embeddings_batch(&client, &cfg.qdrant, &texts).await;
+    let dense_vecs = embeddings(&client, cfg, &texts).await?;
     let dense_dim = dense_vecs
         .as_ref()
         .and_then(|v| v.first())
@@ -120,6 +115,7 @@ pub async fn index_target_into_qdrant(
         collection,
         cfg.qdrant.api_key.as_deref(),
         dense_dim,
+        cfg.network.max_body_bytes,
     )
     .await?;
 
@@ -157,17 +153,17 @@ pub async fn index_target_into_qdrant(
     if let Some(key) = cfg.qdrant.api_key.as_deref().filter(|s| !s.is_empty()) {
         req = req.header("api-key", key);
     }
-    let resp = req.send().await.map_err(|e| LssError::Upstream {
+    let resp = req.send().await.map_err(|_| LssError::Upstream {
         provider: "qdrant".to_string(),
-        message: format!("failed to upsert points into Qdrant: {e}"),
+        message: "failed to upsert points into Qdrant".into(),
     })?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return Err(LssError::Upstream {
-            provider: "qdrant".to_string(),
-            message: format!("Qdrant upsert HTTP {status}: {body}"),
-        });
+    #[derive(Deserialize)]
+    struct Update {
+        status: String,
+    }
+    let Object(update): Object<Update> = qdrant_result(resp, cfg.network.max_body_bytes).await?;
+    if update.status != "completed" {
+        return Err(unconfirmed());
     }
 
     Ok(IndexResult {
@@ -193,18 +189,13 @@ pub async fn recall_from_qdrant(
     cfg: &Config,
 ) -> Result<RecallResult> {
     let started = Instant::now();
-    let base = require_qdrant_url(&cfg.qdrant)?;
-    let collection = collection_override
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or(&cfg.qdrant.collection);
+    let (base, collection) = collection_route(&cfg.qdrant, collection_override)?;
 
-    let mut net = cfg.network.clone();
-    net.allow_private_urls = true;
-    let client = build_client(&net, None)?;
+    let client = service_client(&cfg.network)?;
 
     let (indices, values) = text_to_sparse_bm25(query);
-    let dense_q = fetch_embeddings_batch(&client, &cfg.qdrant, &[query.to_string()])
-        .await
+    let dense_q = embeddings(&client, cfg, &[query.to_string()])
+        .await?
         .and_then(|mut v| v.pop());
     let hybrid_dense = dense_q.is_some();
 
@@ -251,30 +242,16 @@ pub async fn recall_from_qdrant(
     if let Some(key) = cfg.qdrant.api_key.as_deref().filter(|s| !s.is_empty()) {
         req = req.header("api-key", key);
     }
-    let resp = req.send().await.map_err(|e| LssError::Upstream {
+    let resp = req.send().await.map_err(|_| LssError::Upstream {
         provider: "qdrant".to_string(),
-        message: format!("Qdrant query failed: {e}"),
+        message: "Qdrant query failed".into(),
     })?;
-    if !resp.status().is_success() {
-        let status = resp.status();
-        let err_body = resp.text().await.unwrap_or_default();
-        return Err(LssError::Upstream {
-            provider: "qdrant".to_string(),
-            message: format!("Qdrant query HTTP {status}: {err_body}"),
-        });
-    }
-
-    let val: Value = resp.json().await.map_err(|e| LssError::Parse {
-        source_name: "qdrant".to_string(),
-        message: e.to_string(),
-    })?;
-
-    let points = val
-        .get("result")
-        .and_then(|r| r.get("points").or(Some(r)))
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let result: Value = qdrant_result(resp, cfg.network.max_body_bytes).await?;
+    let points = result
+        .get("points")
+        .unwrap_or(&result)
+        .as_array()
+        .ok_or_else(unconfirmed)?;
 
     let mut hits = Vec::new();
     for pt in points {
@@ -324,6 +301,28 @@ pub async fn recall_from_qdrant(
     })
 }
 
+fn collection_route<'a>(
+    cfg: &'a QdrantConfig,
+    name: Option<&'a str>,
+) -> Result<(&'a str, &'a str)> {
+    let base = require_qdrant_url(cfg)?;
+    let name = name
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&cfg.collection);
+    // The same collection must receive the probe and write, including wait=true.
+    if base.contains(['?', '#'])
+        || name.trim() != name
+        || matches!(name, "" | "." | "..")
+        || name.contains(['/', '\\', '?', '#', '%'])
+        || name.chars().any(char::is_control)
+    {
+        return Err(LssError::Config(
+            "Expected a Qdrant base URL and one collection name".into(),
+        ));
+    }
+    Ok((base, name))
+}
+
 fn require_qdrant_url(cfg: &QdrantConfig) -> Result<&str> {
     cfg.url
         .as_deref()
@@ -335,21 +334,81 @@ fn require_qdrant_url(cfg: &QdrantConfig) -> Result<&str> {
         ))
 }
 
+fn unconfirmed() -> LssError {
+    LssError::Upstream {
+        provider: "qdrant".into(),
+        message: "Qdrant did not confirm the requested operation".into(),
+    }
+}
+
+// Derived structs also accept positional JSON arrays. Require named fields
+// without losing duplicate-field checks by collecting into a generic Value.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::{MapAccess, Visitor, value::MapAccessDeserializer};
+        struct Fields<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for Fields<T> {
+            type Value = Object<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON object")
+            }
+            fn visit_map<M: MapAccess<'de>>(
+                self,
+                map: M,
+            ) -> std::result::Result<Self::Value, M::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        de.deserialize_map(Fields(std::marker::PhantomData))
+    }
+}
+
+async fn qdrant_result<T: serde::de::DeserializeOwned>(
+    resp: reqwest::Response,
+    cap: usize,
+) -> Result<T> {
+    #[derive(Deserialize)]
+    struct Reply<T> {
+        status: String,
+        result: T,
+    }
+    if resp.status() != reqwest::StatusCode::OK {
+        return Err(unconfirmed());
+    }
+    let Object(reply): Object<Reply<T>> = service_json(resp, "qdrant", cap).await?;
+    if reply.status != "ok" {
+        return Err(unconfirmed());
+    }
+    Ok(reply.result)
+}
+
 async fn ensure_collection(
     client: &Client,
     base: &str,
     collection: &str,
     api_key: Option<&str>,
     dense_dim: Option<usize>,
+    cap: usize,
 ) -> Result<()> {
-    let url = format!("{base}/collections/{collection}");
-    let mut check = client.get(&url);
-    if let Some(key) = api_key.filter(|s| !s.is_empty()) {
-        check = check.header("api-key", key);
+    #[derive(Deserialize)]
+    struct Collection {
+        exists: bool,
     }
-    if let Ok(resp) = check.send().await
-        && resp.status().is_success()
-    {
+
+    let url = format!("{base}/collections/{collection}");
+    let exists = || async {
+        let mut check = client.get(format!("{url}/exists"));
+        if let Some(key) = api_key.filter(|s| !s.is_empty()) {
+            check = check.header("api-key", key);
+        }
+        let response = check.send().await.map_err(|_| unconfirmed())?;
+        qdrant_result::<Object<Collection>>(response, cap)
+            .await
+            .map(|Object(value)| value)
+    };
+    if exists().await?.exists {
         return Ok(());
     }
 
@@ -373,23 +432,43 @@ async fn ensure_collection(
     if let Some(key) = api_key.filter(|s| !s.is_empty()) {
         create = create.header("api-key", key);
     }
-    let resp = create.send().await.map_err(|e| LssError::Upstream {
-        provider: "qdrant".to_string(),
-        message: format!("failed to create Qdrant collection '{collection}': {e}"),
-    })?;
-    if !resp.status().is_success() && resp.status().as_u16() != 409 {
-        return Err(LssError::Upstream {
-            provider: "qdrant".to_string(),
-            message: format!("Qdrant create collection HTTP {}", resp.status()),
-        });
+    let resp = create.send().await.map_err(|_| unconfirmed())?;
+    // Another writer may have created it after our first read. Recheck once.
+    let confirmed = if resp.status() == reqwest::StatusCode::CONFLICT {
+        exists().await?.exists
+    } else {
+        qdrant_result::<bool>(resp, cap).await?
+    };
+    confirmed.then_some(()).ok_or_else(unconfirmed)
+}
+
+async fn embeddings(
+    client: &Client,
+    cfg: &Config,
+    texts: &[String],
+) -> Result<Option<Vec<Vec<f32>>>> {
+    if cfg
+        .qdrant
+        .embed_url
+        .as_deref()
+        .is_none_or(|s| s.trim().is_empty())
+    {
+        return Ok(None);
     }
-    Ok(())
+    fetch_embeddings_batch(client, &cfg.qdrant, texts, cfg.network.max_body_bytes)
+        .await
+        .map(Some)
+        .ok_or_else(|| LssError::Upstream {
+            provider: "embeddings".into(),
+            message: "Configured embeddings unavailable or incomplete".into(),
+        })
 }
 
 async fn fetch_embeddings_batch(
     client: &Client,
     cfg: &QdrantConfig,
     texts: &[String],
+    cap: usize,
 ) -> Option<Vec<Vec<f32>>> {
     let embed_url = cfg.embed_url.as_deref()?.trim();
     if embed_url.is_empty() || texts.is_empty() {
@@ -411,10 +490,7 @@ async fn fetch_embeddings_batch(
         req = req.bearer_auth(key);
     }
     let resp = req.send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let val: Value = resp.json().await.ok()?;
+    let val: Value = service_json(resp, "embeddings", cap).await.ok()?;
     let arr = val.get("data")?.as_array()?;
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
@@ -422,9 +498,13 @@ async fn fetch_embeddings_batch(
             .get("embedding")?
             .as_array()?
             .iter()
-            .filter_map(|n| n.as_f64().map(|f| f as f32))
-            .collect();
-        if vec.is_empty() {
+            .map(|n| n.as_f64().map(|f| f as f32).filter(|v| v.is_finite()))
+            .collect::<Option<_>>()?;
+        if vec.is_empty()
+            || out
+                .first()
+                .is_some_and(|first: &Vec<f32>| first.len() != vec.len())
+        {
             return None;
         }
         out.push(vec);
