@@ -1698,3 +1698,111 @@ async fn ordinary_scrapes_do_not_use_renderers_on_errors_or_script_shells() {
     assert!(scrape_url(&app, &cfg, None, &opts).await.is_err());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
 }
+
+#[tokio::test]
+async fn site_discovery_sends_hostnames_and_followups_to_the_selected_socks_listener() {
+    use lss_core::crawl::map_site_with_options;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::{Duration, timeout};
+
+    // This listener never forwards. The destination names require remote resolution.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = Config::default();
+    cfg.proxy.tor_socks_url = format!("socks5h://{}", listener.local_addr().unwrap());
+    cfg.network.timeout_secs = 3;
+    let recorder = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while seen.len() < 8 {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut conn = BufReader::new(stream);
+            if conn.read_u8().await.is_err() {
+                continue; // Local listener availability check.
+            }
+            let count = conn.read_u8().await.unwrap();
+            conn.read_exact(&mut vec![0; count.into()]).await.unwrap();
+            conn.write_all(&[5, 0]).await.unwrap();
+            let mut req = [0; 5];
+            conn.read_exact(&mut req).await.unwrap();
+            assert_eq!(&req[..4], &[5, 1, 0, 3]);
+            let mut name = vec![0; req[4].into()];
+            conn.read_exact(&mut name).await.unwrap();
+            assert_eq!(conn.read_u16().await.unwrap(), 80);
+            conn.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut line = String::new();
+            conn.read_line(&mut line).await.unwrap();
+            let path = line.split_whitespace().nth(1).unwrap().to_owned();
+            let host = String::from_utf8(name).unwrap();
+            seen.push(format!("{host}{path}"));
+            loop {
+                line.clear();
+                assert!(conn.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let status = if path == "/next" {
+                "302 Found\r\nLocation: http://books.example/final"
+            } else {
+                "200 OK"
+            };
+            let body = match path.as_str() {
+                "/" => r#"<main><a href="/next">Next page</a></main>"#,
+                "/robots.txt" => "Sitemap: http://index.example/more.xml",
+                "/more.xml" => "<urlset><url><loc>http://atlas.example/item</loc></url></urlset>",
+                "/final" => "<p>Second edition.</p>",
+                _ => "",
+            };
+            let text = format!(
+                "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            conn.write_all(text.as_bytes()).await.unwrap();
+        }
+        seen.sort();
+        seen
+    });
+    let root = "http://atlas.example/";
+    let opts = ScrapeOptions {
+        use_tor: true,
+        ..Default::default()
+    };
+    let map = map_site_with_options(root, &cfg, None, 10, &opts)
+        .await
+        .unwrap();
+    assert_eq!(
+        map.urls,
+        ["http://atlas.example/item", "http://atlas.example/next"]
+    );
+    let crawl = crawl_site(
+        root,
+        &cfg,
+        None,
+        &CrawlOptions {
+            scrape: opts,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(crawl.pages_crawled, 2);
+    assert!(crawl.pages[1].markdown.contains("Second edition"));
+    let seen = timeout(Duration::from_secs(3), recorder)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        seen,
+        [
+            "atlas.example/",
+            "atlas.example/",
+            "atlas.example/llms.txt",
+            "atlas.example/next",
+            "atlas.example/robots.txt",
+            "atlas.example/sitemap.xml",
+            "books.example/final",
+            "index.example/more.xml"
+        ]
+    );
+}

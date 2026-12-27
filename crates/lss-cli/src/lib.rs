@@ -15,7 +15,7 @@ use lss_core::answer::{AnswerOptions, SimilarOptions, answer_query, find_similar
 use lss_core::cache;
 use lss_core::config::Config;
 use lss_core::crawl::{
-    CrawlOptions, ScrapeOptions, crawl_site, map_site, scrape_batch, scrape_url,
+    CrawlOptions, ScrapeOptions, crawl_site, map_site_with_options, scrape_batch, scrape_url,
 };
 use lss_core::debrid;
 use lss_core::download::{self, DownloadOptions};
@@ -55,7 +55,7 @@ struct Cli {
 
     /// Fail-closed private mode across search/scrape/crawl/archive/research:
     /// requires Tor SOCKS5h or a verified proxy, disables disk cache, strips tracking params, and sends DNT/Sec-GPC
-    #[arg(long = "private", global = true)]
+    #[arg(long = "private", alias = "site-private-v1", global = true)]
     private_mode: bool,
 
     /// Route requests over Tor SOCKS5h (127.0.0.1:9050/9150, DNS-leak-safe, enables .onion, implies --private)
@@ -68,6 +68,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Advertise private map and crawl support before receiving a site name.
+    #[command(hide = true)]
+    SiteRoute,
     /// Search raw stdin for exact bytes or read a verified slice. Always offline.
     Bytes(bytes::Args),
     /// Read static UTF-8 HTML from stdin offline. No browser, scripts or network access.
@@ -258,6 +261,8 @@ Use lss local events models to see the offline model files and their checksums."
         url: String,
         #[arg(long, default_value_t = 100)]
         limit: usize,
+        #[arg(long)]
+        proxy: bool,
     },
 
     /// X recent search via official API. Individual post lookups can use third parties
@@ -1028,6 +1033,21 @@ fn is_command(name: &str, mut args: impl Iterator<Item = std::ffi::OsString>) ->
 }
 
 #[test]
+fn private_site_protocol_works_with_both_program_names() {
+    for name in ["lss", "ms"] {
+        let probe = Cli::try_parse_from([name, "--json", "site-route"]).unwrap();
+        assert!(probe.json && matches!(probe.command, Commands::SiteRoute));
+        for action in ["map", "crawl"] {
+            let flags = [name, action, "https://manual.example", "--site-private-v1"];
+            let cli = Cli::try_parse_from(flags).unwrap();
+            assert!(cli.private_mode && !cli.use_tor);
+            let cli = Cli::try_parse_from(flags.into_iter().chain(["--tor"])).unwrap();
+            assert!(cli.private_mode && cli.use_tor);
+        }
+    }
+}
+
+#[test]
 fn files_requires_exactly_one_query_source() {
     for args in ["files . --batch", "files . word", "files . -- --batch"] {
         assert!(Cli::try_parse_from(["lss"].into_iter().chain(args.split_whitespace())).is_ok());
@@ -1109,6 +1129,9 @@ pub fn start(name: &'static str) {
                 }
                 Err(e) => e.exit(),
             };
+            if let Commands::SiteRoute = cli.command {
+                return json_exit(Ok(json!({"private_sites": 1})));
+            }
             if let Commands::Page(args) = &cli.command {
                 return json_exit(page::run(args, std::io::stdin().lock()));
             }
@@ -1245,6 +1268,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Commands::CheckSource
+        | Commands::SiteRoute
         | Commands::Page(_)
         | Commands::Bytes(_)
         | Commands::Files { .. }
@@ -1588,8 +1612,14 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Commands::Map { url, limit } => {
-            let res = map_site(&url, &cfg, limit).await?;
+        Commands::Map { url, limit, proxy } => {
+            let opts = ScrapeOptions {
+                private_mode: global_private,
+                use_tor: global_tor,
+                use_proxy: proxy,
+                ..Default::default()
+            };
+            let res = map_site_with_options(&url, &cfg, Some(&proxies), limit, &opts).await?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             } else {
@@ -2893,7 +2923,7 @@ async fn run(cli: Cli) -> Result<()> {
         },
 
         Commands::Serve { bind } => {
-            server::run_server(bind, cfg).await?;
+            server::run_server(bind, cfg, global_tor).await?;
         }
 
         Commands::Setup { force, mcp } => {

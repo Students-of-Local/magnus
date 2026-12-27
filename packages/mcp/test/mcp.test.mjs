@@ -2601,3 +2601,72 @@ test("scrape passes private routing and requires archive opt-in on both transpor
     assert.equal(args.includes("--no-archive"), !wantArchive);
   }
 });
+
+test("private site discovery preserves the route and never resends a rejected request", async (t) => {
+  const probe = new LssClient({ configPath: path.join(here, "absent.toml") });
+  assert.deepEqual(await probe.execJson(["site-route"]), { private_sites: 1 });
+  const calls = [];
+  const url = "https://manual.example/edition";
+  let status = 200;
+  let forwarded = 0;
+  const listen = async (handler) => {
+    const server = http.createServer(handler);
+    t.after(() => { server.close(); server.closeAllConnections(); });
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    return "http://127.0.0.1:" + server.address().port;
+  };
+  const other = await listen((req, res) => { forwarded++; res.end("{}"); });
+  const serverUrl = await listen(async (req, res) => {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    calls.push([req.url, JSON.parse(raw)]);
+    res.writeHead(status, { "Content-Type": "application/json", Location: other });
+    res.end("{}");
+  });
+  const env = { LSS_SERVER_URL: serverUrl, LSS_SERVER_TOKEN: "" };
+  const daemon = new LssClient({ serverUrl, env });
+  const cli = new LssClient();
+  cli.execJson = async args => args[0] === "site-route" ? { private_sites: 1 } : args;
+  const mcp = new Client({ name: "site-route", version: "1" });
+  t.after(() => mcp.close());
+  await mcp.connect(new StdioClientTransport({ command: process.execPath, args: [cliEntry], env }));
+  for (const mode of ["map", "crawl"]) {
+    const read = (client, opts) => mode === "map"
+      ? client.map(url, 9, opts) : client.crawl({ url, maxPages: 9, ...opts });
+    for (const opts of [{}, { privateMode: true }, { tor: true }, { tor: true, useProxy: true }]) {
+      const path = (opts.privateMode || opts.tor ? "/v1/private/" : "/v1/") + mode;
+      status = 200;
+      const args = await read(cli, opts);
+      const reply = await mcp.callTool({ name: "crawl", arguments: { mode, url, maxPages: 9, ...opts } });
+      assert.ok(!reply.isError);
+      const [endpoint, body] = calls.pop();
+      assert.equal(endpoint, path);
+      assert.equal(body.url, url);
+      assert.equal(args.includes("--site-private-v1"), !!(opts.privateMode || opts.tor));
+      for (const [key, field, flag] of [
+        ["privateMode", "private_mode", "--private"],
+        ["tor", "use_tor", "--tor"],
+        ["useProxy", "use_proxy", "--proxy"],
+      ]) {
+        if (key !== "privateMode") assert.equal(args.includes(flag), !!opts[key]);
+        assert.equal(body[field], !!opts[key]);
+      }
+    }
+    for (const opts of [{ privateMode: true }, { tor: true }]) {
+      const legacy = new LssClient();
+      const seen = [];
+      legacy.execJson = async args => { seen.push(args); return { private_sites: "1" }; };
+      await assert.rejects(read(legacy, opts), { code: "site_route_unsupported" });
+      assert.deepEqual(seen, [["site-route"]]);
+      legacy.execJson = async args => { seen.push(args); throw new Error("unknown command"); };
+      await assert.rejects(read(legacy, opts), { code: "site_route_unsupported" });
+      assert.deepEqual(seen, [["site-route"], ["site-route"]]);
+    }
+    for (status of [404, 307, 308]) {
+      await assert.rejects(read(daemon, { tor: true }));
+      assert.deepEqual(calls.map(([endpoint]) => endpoint), ["/v1/private/" + mode]);
+      calls.length = 0;
+      assert.equal(forwarded, 0);
+    }
+  }
+});

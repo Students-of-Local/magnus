@@ -10,8 +10,7 @@ use url::Url;
 use crate::config::Config;
 use crate::error::{LssError, Result};
 use crate::http::{
-    build_client, build_client_with_privacy, fetch_bounded, fetch_bounded_with_transport,
-    resolve_transport,
+    ResolvedTransport, build_client_with_privacy, fetch_bounded_with_transport, resolve_transport,
 };
 use crate::proxy::ProxyPool;
 use crate::security::{
@@ -94,7 +93,7 @@ fn browser_profile_headers() -> HeaderMap {
 
 // Decide this before archive lookup, which also validates the target through DNS.
 // The resolved route includes privacy enabled in the configuration file.
-fn allow_recovery(opts: &ScrapeOptions, route: &crate::http::ResolvedTransport) -> bool {
+fn allow_recovery(opts: &ScrapeOptions, route: &ResolvedTransport) -> bool {
     opts.fallback_archive && !route.private_mode && !route.via_tor
 }
 
@@ -109,6 +108,18 @@ pub async fn scrape_url(
     opts: &ScrapeOptions,
 ) -> Result<ScrapeResult> {
     let started = Instant::now();
+    let (target, route) = page_route(url, cfg, proxy_pool, opts).await?;
+    read_page(&target, route, cfg, proxy_pool, opts, started).await
+}
+
+// Select the transport before validating the host. In particular, resolving
+// a root locally and then fetching it via SOCKS5h discloses the site to DNS.
+async fn page_route(
+    url: &str,
+    cfg: &Config,
+    proxy_pool: Option<&ProxyPool>,
+    opts: &ScrapeOptions,
+) -> Result<(Url, ResolvedTransport)> {
     let transport = resolve_transport(
         opts.private_mode,
         opts.use_tor,
@@ -122,6 +133,17 @@ pub async fn scrape_url(
         validate_remote_url_with_transport(url, cfg.network.allow_private_urls, transport.via_tor)
             .await?;
 
+    Ok((validated, transport))
+}
+
+async fn read_page(
+    validated: &Url,
+    transport: ResolvedTransport,
+    cfg: &Config,
+    proxy_pool: Option<&ProxyPool>,
+    opts: &ScrapeOptions,
+    started: Instant,
+) -> Result<ScrapeResult> {
     let recover = allow_recovery(opts, &transport);
     let chosen_proxy = transport.proxy_url.clone();
     let client = build_client_with_privacy(
@@ -510,25 +532,25 @@ pub async fn crawl_site(
     opts: &CrawlOptions,
 ) -> Result<CrawlResponse> {
     let started = Instant::now();
-    let root = validate_remote_url(start_url, cfg.network.allow_private_urls).await?;
+    let (root, route) = page_route(start_url, cfg, proxy_pool, &opts.scrape).await?;
     let root_host = root.host_str().unwrap_or_default().to_ascii_lowercase();
     let max_pages = opts.max_pages.clamp(1, 200);
     let concurrency = opts.concurrency.clamp(1, 16);
 
     // Reserve distinct targets before fetching, including those that fail.
     let mut visited = HashSet::from([normalize_crawl_url(&root)]);
-    let mut level = vec![root.to_string()];
+    let mut results = vec![
+        read_page(&root, route, cfg, proxy_pool, &opts.scrape, started)
+            .await
+            .map_err(|e| format!("{root}: {e}")),
+    ];
     let mut pages = Vec::new();
     let mut errors = Vec::new();
 
     // Refill slots across all siblings, then admit children in discovery
     // order so response times never decide which links fit the page budget.
     for depth in 0..=opts.max_depth {
-        if level.is_empty() {
-            break;
-        }
-        let results = scrape_batch(&level, concurrency, cfg, proxy_pool, &opts.scrape).await;
-        level.clear();
+        let mut level = Vec::new();
         for res in results {
             match res {
                 Ok(page) => {
@@ -566,6 +588,10 @@ pub async fn crawl_site(
                 Err(e) => errors.push(e),
             }
         }
+        if level.is_empty() {
+            break;
+        }
+        results = scrape_batch(&level, concurrency, cfg, proxy_pool, &opts.scrape).await;
     }
 
     Ok(CrawlResponse {
@@ -582,53 +608,48 @@ pub async fn crawl_site(
 /// Discover URLs from `/sitemap.xml`, sitemaps listed in `/robots.txt`,
 /// `/llms.txt` (AI agent index), and root page links concurrently.
 pub async fn map_site(start_url: &str, cfg: &Config, limit: usize) -> Result<MapResponse> {
+    map_site_with_options(start_url, cfg, None, limit, &ScrapeOptions::default()).await
+}
+
+/// Use only the requested transport options. Discovery never renders a page
+/// or sends it to an archive, even if a caller reuses its scrape settings.
+pub async fn map_site_with_options(
+    start_url: &str,
+    cfg: &Config,
+    proxy_pool: Option<&ProxyPool>,
+    limit: usize,
+    opts: &ScrapeOptions,
+) -> Result<MapResponse> {
     let started = Instant::now();
-    let root = validate_remote_url(start_url, cfg.network.allow_private_urls).await?;
-    let client = build_client(&cfg.network, None)?;
+    let (root, route) = page_route(start_url, cfg, proxy_pool, opts).await?;
+    let client =
+        build_client_with_privacy(&cfg.network, route.proxy_url.as_deref(), route.private_mode)?;
 
     let mut urls = Vec::new();
     let mut seen = HashSet::new();
     let mut sitemap_urls_found = 0usize;
-
-    // 1. Concurrently probe /sitemap.xml, /robots.txt (for Sitemap: directives), and /llms.txt.
-    let sitemap_target = root.join("/sitemap.xml").ok();
-    let robots_target = root.join("/robots.txt").ok();
-    let llms_target = root.join("/llms.txt").ok();
-
+    let fetch = async |url: &str| {
+        fetch_bounded_with_transport(
+            &client,
+            url,
+            &cfg.network,
+            None,
+            route.via_tor,
+            route.private_mode,
+        )
+        .await
+        .ok()
+        .filter(|page| page.status < 400)
+    };
+    let probe = async |path: &str| fetch(root.join(path).ok()?.as_str()).await;
     let (sm_res, robots_res, llms_res) = tokio::join!(
-        async {
-            if let Some(u) = sitemap_target {
-                fetch_bounded(&client, u.as_str(), &cfg.network, None)
-                    .await
-                    .ok()
-            } else {
-                None
-            }
-        },
-        async {
-            if let Some(u) = robots_target {
-                fetch_bounded(&client, u.as_str(), &cfg.network, None)
-                    .await
-                    .ok()
-            } else {
-                None
-            }
-        },
-        async {
-            if let Some(u) = llms_target {
-                fetch_bounded(&client, u.as_str(), &cfg.network, None)
-                    .await
-                    .ok()
-            } else {
-                None
-            }
-        },
+        probe("/sitemap.xml"),
+        probe("/robots.txt"),
+        probe("/llms.txt")
     );
 
     // Extract URLs from /llms.txt first (highest-signal agent-curated doc URLs).
-    if let Some(fetched) = llms_res
-        && fetched.status < 400
-    {
+    if let Some(fetched) = llms_res {
         let body = String::from_utf8_lossy(&fetched.bytes);
         for u in extract_markdown_urls(&body) {
             if seen.insert(u.clone()) {
@@ -643,7 +664,6 @@ pub async fn map_site(start_url: &str, cfg: &Config, limit: usize) -> Result<Map
     // Extract URLs from /sitemap.xml.
     if urls.len() < limit
         && let Some(fetched) = sm_res
-        && fetched.status < 400
     {
         let body = String::from_utf8_lossy(&fetched.bytes);
         for loc in extract_sitemap_locs(&body) {
@@ -660,7 +680,6 @@ pub async fn map_site(start_url: &str, cfg: &Config, limit: usize) -> Result<Map
     // Follow any extra `Sitemap:` entries declared in /robots.txt if we still need URLs.
     if urls.len() < limit
         && let Some(fetched) = robots_res
-        && fetched.status < 400
     {
         let body = String::from_utf8_lossy(&fetched.bytes);
         for line in body.lines().take(60) {
@@ -670,8 +689,7 @@ pub async fn map_site(start_url: &str, cfg: &Config, limit: usize) -> Result<Map
                 .or_else(|| trimmed.strip_prefix("sitemap:"))
                 .map(str::trim)
                 && !sm_url.ends_with("/sitemap.xml")
-                && let Ok(sm_fetch) = fetch_bounded(&client, sm_url, &cfg.network, None).await
-                && sm_fetch.status < 400
+                && let Some(sm_fetch) = fetch(sm_url).await
             {
                 let sm_body = String::from_utf8_lossy(&sm_fetch.bytes);
                 for loc in extract_sitemap_locs(&sm_body) {
@@ -692,7 +710,15 @@ pub async fn map_site(start_url: &str, cfg: &Config, limit: usize) -> Result<Map
 
     // 2. Also scrape root page links to catch non-sitemap URLs.
     if urls.len() < limit
-        && let Ok(page) = scrape_url(root.as_str(), cfg, None, &ScrapeOptions::default()).await
+        && let Ok(page) = read_page(
+            &root,
+            route,
+            cfg,
+            proxy_pool,
+            &ScrapeOptions::default(),
+            Instant::now(),
+        )
+        .await
     {
         let root_host = root.host_str().unwrap_or_default().to_ascii_lowercase();
         for link in page.links {
