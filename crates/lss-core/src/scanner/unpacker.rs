@@ -191,8 +191,8 @@ fn unpack_zip(
         .limits
         .max_entries
         .saturating_sub(budget.entries_seen);
-    let entry_count = match directory(data, remaining) {
-        Ok((_, headers)) => headers.len(),
+    let (central, headers) = match directory(data, remaining) {
+        Ok(layout) => layout,
         Err(Refusal::Count(count)) => {
             return flag_zip_bomb(
                 parent_path,
@@ -214,6 +214,7 @@ fn unpack_zip(
         }
     };
     // Reserve siblings, folders and even unreadable entries before any recursion.
+    let entry_count = headers.len();
     budget.entries_seen += entry_count;
     let incomplete = |findings: &mut Vec<ThreatFinding>| {
         findings.push(ThreatFinding {
@@ -236,12 +237,19 @@ fn unpack_zip(
     let mut total_actual_unpacked = 0u64;
 
     let mut partial = false;
+    let mut folders = None;
     for idx in 0..entry_count {
         let Ok(file) = archive.by_index(idx) else {
             partial = true;
             continue;
         };
         if file.is_dir() {
+            // A trailing slash is not evidence of emptiness. Check folders
+            // once, only in archives that contain them, and consume each proof.
+            let verified = folders.get_or_insert_with(|| {
+                crate::archive::empty_folders(data, central, &headers).unwrap_or_default()
+            });
+            partial |= !verified.remove(&(file.central_header_start(), file.header_start()));
             continue;
         }
         let name = file

@@ -2,7 +2,7 @@
 //! Only the importer promises complete validation of every member's contents.
 use crate::error::{LssError, Result};
 use flate2::{Crc, Decompress, FlushDecompress, Status};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const MEMBER: usize = 8 << 20;
 const TOTAL: usize = 48 << 20;
@@ -202,6 +202,52 @@ fn unpack(local: &[u8], central: &[u8], path: &str, size: usize) -> Option<Vec<u
     crc.update(&data);
     need(crc.sum() == long(central, 16))?;
     Some(data)
+}
+
+// Only the scanner may skip folders. Bind each proof to both physical records,
+// even if the central directory lists entries in a different order from disk.
+pub(crate) fn empty_folders(
+    data: &[u8],
+    mut stop: usize,
+    headers: &[&[u8]],
+) -> Option<HashSet<(u64, u64)>> {
+    let mut at = stop;
+    let mut records = Vec::with_capacity(headers.len());
+    for &header in headers {
+        records.push((long(header, 42) as usize, at, header));
+        at += header.len();
+    }
+    records.sort_unstable_by_key(|r| r.0);
+    let mut verified = HashSet::new();
+    for (start, offset, header) in records.into_iter().rev() {
+        let local = data.get(start..stop)?;
+        stop = start;
+        // No sibling may share or reach into another member's local span.
+        need(local.len() >= 30 && local.starts_with(b"PK\x03\x04"))?;
+        let first = 30 + word(local, 26) as usize + word(local, 28) as usize;
+        let packed = long(header, 20) as usize;
+        let tail = local.get(first..)?.get(packed..)?;
+        need(word(local, 6) & 8 == word(header, 8) & 8)?;
+        if word(header, 8) & 8 != 0 {
+            let expected = &header[16..28];
+            need(
+                tail.starts_with(expected)
+                    || tail
+                        .strip_prefix(b"PK\x07\x08")
+                        .is_some_and(|d| d.starts_with(expected)),
+            )?;
+        }
+        if long(header, 24) == 0
+            && let Some(path) = name(header)
+            && path.ends_with('/')
+            // Never size the buffer from the archive. A single spare byte
+            // suffices to disprove an empty DEFLATE stream.
+            && unpack(local, header, path, 0).is_some()
+        {
+            verified.insert((offset as u64, start as u64));
+        }
+    }
+    Some(verified)
 }
 
 fn read(data: &[u8]) -> Option<HashMap<String, Vec<u8>>> {
@@ -439,6 +485,80 @@ mod tests {
         let large = many(1025);
         assert_eq!(scan(&large, 2000).0, 1025);
         assert!(read(&large).is_none());
+    }
+
+    #[test]
+    fn scan_verifies_skipped_folders_and_still_reads_siblings() {
+        use crate::scanner::{UnpackLimits, unpacker::unpack_recursive};
+        let scan = |bytes: &[u8], max_entries| {
+            let mut findings = vec![];
+            let files = unpack_recursive(
+                bytes,
+                "book",
+                UnpackLimits {
+                    max_entries,
+                    ..Default::default()
+                },
+                &mut findings,
+                &mut Default::default(),
+            );
+            (
+                files,
+                findings.into_iter().map(|f| f.rule).collect::<Vec<_>>(),
+            )
+        };
+        let folder = |data: &[u8], sibling| {
+            let mut raw = package(&[("d/", data), (sibling, b"notes")]);
+            let (at, _) = directory(&raw, 2).unwrap();
+            // start_file writes a regular file. Make the first member a folder.
+            raw[at + 38..at + 42].copy_from_slice(&0x41ed0010u32.to_le_bytes());
+            raw
+        };
+        let mut good = folder(b"", "a");
+        assert_eq!(scan(&good, 1).1, ["Archive.ZipBomb.ExcessiveRatio"]);
+        let (at, headers) = directory(&good, 2).unwrap();
+        let (first, len) = (headers[0].len(), headers[0].len() + headers[1].len());
+        good[at..at + len].rotate_left(first);
+        assert!(scan(&good, 2).1.is_empty());
+        for contents in [b"note".as_slice(), &vec![1; 1 << 20]] {
+            let mut raw = folder(contents, "word/vbaProject.bin");
+            let (at, _) = directory(&raw, 2).unwrap();
+            for forged in [false, true] {
+                if forged {
+                    for pos in [14, at + 16] {
+                        raw[pos..pos + 4].fill(0);
+                        raw[pos + 8..pos + 12].fill(0);
+                    }
+                }
+                let (files, findings) = scan(&raw, 2);
+                assert_eq!(files.len(), 1);
+                assert_eq!(files[0].bytes, b"notes");
+                assert_eq!(
+                    findings,
+                    ["Macro.Office.EmbeddedVbaProject", "Archive.Zip.Incomplete"]
+                );
+            }
+        }
+        let mut corrupt = folder(b"", "a");
+        let (at, headers) = directory(&corrupt, 2).unwrap();
+        let next = long(headers[1], 42) as usize;
+        let offset = at + headers[0].len() + 42;
+        // The empty stream must account for every compressed byte.
+        let end = corrupt.len() - 6;
+        corrupt[end..end + 4].copy_from_slice(&((at + 1) as u32).to_le_bytes());
+        corrupt[offset..offset + 4].copy_from_slice(&((next + 1) as u32).to_le_bytes());
+        corrupt[18] += 1;
+        corrupt[at + 20] += 1;
+        corrupt.insert(next, 0);
+        assert_eq!(scan(&corrupt, 2).1, ["Archive.Zip.Incomplete"]);
+        // A second record cannot reuse the same folder, even when the first is valid.
+        good[at + 42..at + 46].fill(0);
+        assert!(
+            scan(&good, 2)
+                .1
+                .iter()
+                .any(|r| r == "Archive.Zip.Incomplete")
+        );
     }
 
     #[test]
