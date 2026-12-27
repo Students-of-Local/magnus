@@ -556,7 +556,7 @@ ms search "ocean temperature" --sources builtin:datacite --timeout-ms 15000 --js
 ms search "10.57760/sciencedb.35026" --sources builtin:datacite --timeout-ms 15000 --json
 ```
 
-Use one public title query or a DOI in the CLI or full MCP. Magnus checks up to ten [DataCite](https://support.datacite.org/docs/api-queries) dataset records and keeps titles containing every word, including translated titles. Use up to 12 words. Hyphens and underscores separate words. Only plain DOI suffixes with letters, digits and `-._;()/` are supported.
+Use one public title query or a DOI in the CLI or full MCP. The search checks up to ten [DataCite](https://support.datacite.org/docs/api-queries) dataset records and keeps titles containing every word, including translated titles. Use up to 12 words. Hyphens and underscores separate words. Only plain DOI suffixes with letters, digits and `-._;()/` are supported.
 
 Check the publisher, publication year, version and DOI. The catalog total precedes local title checks and your result limit. A small sample can miss real datasets. Check diagnostics for failures, then try fewer words or a known DOI. Confirm access and reuse terms at the source before downloading. This lookup only reads catalog metadata.
 
