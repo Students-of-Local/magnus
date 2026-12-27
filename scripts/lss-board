@@ -361,7 +361,36 @@ def documents():
 
 
 STATUS = re.compile(r"(?i:https://(?:www\.)?(?:x|twitter)\.com)/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([1-9][0-9]{0,19})/?", re.ASCII)
-WEB = re.compile(r"https?://[^\s<>\"']+", re.ASCII | re.I)
+WEB = re.compile(r"https?://\S+", re.I)
+WRAPPERS = {"(": ")", "[": "]", "<": ">", "'": "'", '"': '"', "“": "”", "‘": "’"}
+
+
+def status_reference(m):
+    raw = m[0]
+    before = m.string[m.start()-1] if m.start() else " "
+    if before in WRAPPERS:
+        raw = raw.rstrip(".,;:!?")
+        if not raw.endswith(WRAPPERS[before]):
+            return None
+        raw = raw[:-1]
+    elif not before.isspace():
+        return None
+    elif raw.rstrip(".,;:!?").endswith(")"):
+        # A parenthetical can contain a label before its final citation.
+        context = m.string[max(0, m.start()-256):m.start()].rsplit("\n", 1)[-1]
+        if context.rfind("(") > context.rfind(")"):
+            raw = raw.rstrip(".,;:!?")[:-1]
+    found = STATUS.fullmatch(re.split("[?#]", raw, 1)[0])
+    return found[1] if found and int(found[1]) < 1 << 64 else None
+
+
+def article_text(article):
+    if article is None:
+        return "", ""
+    require(type(article) is dict)
+    for field in ("title", "plain_text", "preview_text"):
+        require(article.get(field) is None or type(article[field]) is str)
+    return article.get("title") or "", article.get("plain_text") or article.get("preview_text") or ""
 
 
 def locator(url):
@@ -376,27 +405,28 @@ def locator(url):
 
 def brief_rows(doc):
     group, = doc.keys() & {"hits", "post", "posts"}
+    outer = article_text(doc.get("article"))
     rows = [doc[group]] if group == "post" else doc[group]
     require(type(rows) is list)
     for row in rows:
         url = locator(row["url"])
         if group == "hits":
-            yield "Search snippet", url, row.get("published_at"), [row["title"], row["snippet"]], None
+            yield "Search snippet", url, row.get("published_at"), [row["title"], row["snippet"]], [], None
         elif "subreddit" in row:
-            yield "Reddit post", url, row.get("created_at"), [row["title"], row.get("selftext", "")], None
+            yield "Reddit post", url, row.get("created_at"), [row["title"]], [row.get("selftext", "")], None
             if group == "post":
                 comments = doc.get("comments", [])
                 require(type(comments) is list)
                 for comment in comments:
                     cid = comment["id"]
                     require(re.fullmatch("[A-Za-z0-9]{1,32}", cid))
-                    yield "Reddit comment", url + " comment " + cid, comment.get("created_at"), [comment["body"]], None
+                    yield "Reddit comment", url + " comment " + cid, comment.get("created_at"), [], [comment["body"]], None
         else:
             match = STATUS.fullmatch(url)
             require(match and row["id"] == match[1] and int(match[1]) < 1 << 64)
-            article = (doc.get("article") if group == "post" else None) or row.get("article") or {}
-            content = [row["text"], article.get("title") or "", article.get("plain_text") or article.get("preview_text") or ""]
-            yield "X post", "https://x.com/i/status/" + match[1], row.get("created_at"), content, match[1]
+            embedded = article_text(row.get("article"))
+            title, body = outer if group == "post" and any(outer) else embedded
+            yield "X post", "https://x.com/i/status/" + match[1], row.get("created_at"), [title], [row["text"], body], match[1]
 
 
 def brief():
@@ -410,7 +440,8 @@ def brief():
     cards, supplied, references = {}, defaultdict(set), {}
     rows = 0
     for doc in documents():
-        for source, url, date, parts, status in brief_rows(doc):
+        for source, url, date, metadata, bodies, status in brief_rows(doc):
+            parts = metadata + bodies
             rows += 1
             require(rows <= 10000 and all(type(p) is str for p in parts))
             labels = ["unverified"]
@@ -419,17 +450,15 @@ def brief():
                 labels.append("Reported " + date)
             refs = {}
 
-            def redact(m):
-                raw = m[0].rstrip(".,;!)]}")
-                clean = re.split("[?#]", raw, 1)[0]
-                found = STATUS.fullmatch(clean)
-                if (found and found[1] != status and int(found[1]) < 1 << 64
-                        and (not m.start() or m.string[m.start()-1] in " ([\n\t")):
-                    if len(refs) <= 15:
-                        refs[found[1]] = None
-                return "[link]"
-
-            text = WEB.sub(redact, " ".join(parts))
+            # Titles and index snippets are useful context, never proof of a citation.
+            for body in bodies:
+                for m in WEB.finditer(body):
+                    target = status_reference(m)
+                    if target and target != status:
+                        refs[target] = None
+                    if len(refs) > 15:
+                        break
+            text = WEB.sub("[link]", " ".join(parts))
             text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
             require(text)
             if len(text) > 800:
@@ -448,6 +477,7 @@ def brief():
     supplied = {sid: sorted(keys) for sid, keys in supplied.items()}
     for key, ids in references.items():
         card = cards[key]
+        extra = []
         for sid in ids:
             targets = supplied.get(sid)
             if not targets:
@@ -458,12 +488,12 @@ def brief():
                                    links=[dict(rel="relates", to="topic")])
                 targets = [task]
                 require(len(cards) < 20000)
-            for target in targets:
-                if len(card["links"]) == 16:
-                    if "more references" not in card["labels"]:
-                        card["labels"].append("more references")
-                    break
-                card["links"].append(dict(rel="cites", to=target))
+            card["links"].append(dict(rel="cites", to=targets[0]))
+            extra.extend(targets[1:17])
+        room = 16 - len(card["links"])
+        card["links"].extend(dict(rel="cites", to=t) for t in extra[:room])
+        if len(extra) > room and "more references" not in card["labels"]:
+            card["labels"].append("more references")
     require(len(cards) < 20000)
     out = bytearray(encode(question))
     for key in sorted(cards):

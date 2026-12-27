@@ -784,9 +784,28 @@ def check_board(d, root, binary, private):
     many = " ".join("https://x.com/sample/status/" + str(i) for i in range(2, 31))
     limited = brief({"posts": [post("1", many)]})
     assert b"more references" in limited and board(limited)["total"] == 17
-    for invalid in (b'{}', b'{"hits":[],"hits":[]}', b'{"posts":', b"x" * (8 << 20),
-                    b'{"posts":[]}' * 2001, b'{"hits":[{"url":"https://PRIVATE@example.org/"}]}'):
-        board(json.dumps(lead).encode() + invalid, "brief", "--topic", "test", fail=True)
+    link = "https://x.com/example/status/42"
+    cited = {"post": post("42", "source")}
+    for text in ("(see source " + link + "),", 'Source: "' + link + '"', "<" + link + ">", "'" + link + "'"):
+        quote = {"post": post("1", text)}
+        assert b"missing-42" in brief(quote)
+        assert b"missing-42" not in brief(quote, cited) and b'"cites"' in brief(quote, cited)
+    titles = {"hits": [{"title": link, "snippet": link, "url": "https://example.org/report"}]}
+    for doc in [titles, {"post": post("1", link + "'other")}, {"post": post("1", "prefix" + link)},
+                {"post": post("1", "summary"), "article": {"title": link}}]:
+        assert b"missing-42" not in brief(doc) and b'"cites"' not in brief(doc, cited)
+    versions = {"posts": [post("2", str(i)) for i in range(15)]}
+    limited = brief(lead, versions)
+    assert b"more references" in limited and board(limited, "--backlinks", "missing-3")["total"] == 1
+    raw = json.dumps(lead).encode()
+    last = b'{"hits":[]}'
+    maximum = raw.ljust(8 << 20)
+    assert board(maximum, "brief", "--topic", "Example Works") == brief(lead)
+    assert board(raw + last*1999, "brief", "--topic", "Example Works") == brief(lead)
+    for invalid in (b'{}', b'{"hits":[],"hits":[]}', b'{"posts":', maximum[len(raw):]+b" ",
+                    last*2000, json.dumps(titles).replace("example.org", "PRIVATE@example.org").encode(),
+                    *(json.dumps(dict(cited, article=a)).encode() for a in (False, {"plain_text": []}))):
+        board(raw + invalid, "brief", "--topic", "test", fail=True)
 
     master, slave = pty.openpty()
     try:
