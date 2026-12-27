@@ -118,7 +118,7 @@ async fn scrape_strips_prompt_injection_and_extracts_amazon_product() {
 }
 
 #[tokio::test]
-async fn scrape_escalates_js_spa_to_browserless() {
+async fn scrape_renders_js_spa_when_requested() {
     let app = Router::new()
         .route(
             "/spa",
@@ -143,7 +143,7 @@ async fn scrape_escalates_js_spa_to_browserless() {
         &cfg,
         None,
         &ScrapeOptions {
-            fallback_archive: false,
+            use_browser: true,
             ..Default::default()
         },
     )
@@ -1651,4 +1651,50 @@ async fn answer_reports_the_text_cap_only_when_the_sentinel_was_read() {
         );
         assert_eq!(result.summary_markdown.contains("extraction limit"), extra);
     }
+}
+
+#[tokio::test]
+async fn ordinary_scrapes_do_not_use_renderers_on_errors_or_script_shells() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let app = Router::new()
+        .route("/unavailable", get(|| async { (StatusCode::SERVICE_UNAVAILABLE, Html("<p>busy</p>")) }))
+        .route("/denied", get(|| async { (StatusCode::FORBIDDEN, Html("<p>no access</p>")) }))
+        .route("/app", get(|| async { Html(r#"<div id="root"></div><script src="/app.js"></script><noscript>Please enable JavaScript.</noscript>"#) }))
+        .route("/render", get(move || {
+            let failed = seen.fetch_add(1, Ordering::SeqCst) > 0;
+            async move {
+                if failed { (StatusCode::BAD_GATEWAY, Html("unavailable")) }
+                else { (StatusCode::OK, Html("<main>The rendered map</main>")) }
+            }
+        }));
+    let server = start_test_server(app).await;
+    let base = format!("http://{server}");
+    let mut cfg = Config::default();
+    cfg.network.allow_private_urls = true;
+    cfg.browser.auto_detect_local = false;
+    cfg.browser.renderer_url = Some(format!("{base}/render"));
+    let mut opts = ScrapeOptions::default();
+    for (path, status) in [("unavailable", 503), ("denied", 403), ("app", 200)] {
+        let result = scrape_url(&format!("{base}/{path}"), &cfg, None, &opts)
+            .await
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(result.status, status);
+        assert!(!result.used_browser_fallback && !result.used_archive_fallback);
+        if path == "app" {
+            assert!(result.js_heavy_detected);
+        }
+    }
+    opts.use_browser = true;
+    let app = format!("{base}/app");
+    let rendered = scrape_url(&app, &cfg, None, &opts).await.unwrap();
+    assert!(rendered.used_browser_fallback && rendered.markdown.contains("rendered map"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(scrape_url(&app, &cfg, None, &opts).await.is_err());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
 }

@@ -453,11 +453,14 @@ export class LssClient {
     maxChars?: number;
     rawHtml?: boolean;
   }): Promise<ScrapeResult> {
+    const recover = params.fallbackArchive === true && !params.privateMode && !params.tor;
     if (this.serverUrl) {
       return this.postHttp<ScrapeResult>("/v1/scrape", {
         url: params.url,
-        use_browser: params.useBrowser ?? false,
-        fallback_archive: params.fallbackArchive ?? true,
+        use_browser: params.useBrowser === true,
+        fallback_archive: recover,
+        private_mode: params.privateMode ?? false,
+        use_tor: params.tor ?? false,
         use_proxy: params.useProxy ?? false,
         max_markdown_chars: params.maxChars ?? 32_000,
         include_raw_html: params.rawHtml ?? false,
@@ -467,8 +470,8 @@ export class LssClient {
     if (params.privateMode) args.push("--private");
     if (params.tor) args.push("--tor");
     args.push("scrape", params.url, "--max-chars", String(params.maxChars ?? 32_000));
-    if (params.useBrowser) args.push("--browser");
-    if (params.fallbackArchive === false) args.push("--no-archive");
+    if (params.useBrowser === true) args.push("--browser");
+    args.push(recover ? "--archive-on-failure" : "--no-archive");
     if (params.useProxy) args.push("--proxy");
     if (params.rawHtml) args.push("--raw-html");
     return this.execJson<ScrapeResult>(args);

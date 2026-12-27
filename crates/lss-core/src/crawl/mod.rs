@@ -35,7 +35,7 @@ impl Default for ScrapeOptions {
     fn default() -> Self {
         Self {
             use_browser: false,
-            fallback_archive: true,
+            fallback_archive: false,
             use_proxy: false,
             private_mode: false,
             use_tor: false,
@@ -92,6 +92,12 @@ fn browser_profile_headers() -> HeaderMap {
     h
 }
 
+// Decide this before archive lookup, which also validates the target through DNS.
+// The resolved route includes privacy enabled in the configuration file.
+fn allow_recovery(opts: &ScrapeOptions, route: &crate::http::ResolvedTransport) -> bool {
+    opts.fallback_archive && !route.private_mode && !route.via_tor
+}
+
 /// Fetch one page with optional rendering and archive recovery.
 /// Tier 1: Direct ultralightweight Rust HTTP with realistic headers + optional rotating proxy.
 /// Tier 2: Optional Browserless CDP / Local Studio Use escalation for JS-only SPAs.
@@ -116,6 +122,7 @@ pub async fn scrape_url(
         validate_remote_url_with_transport(url, cfg.network.allow_private_urls, transport.via_tor)
             .await?;
 
+    let recover = allow_recovery(opts, &transport);
     let chosen_proxy = transport.proxy_url.clone();
     let client = build_client_with_privacy(
         &cfg.network,
@@ -180,7 +187,7 @@ pub async fn scrape_url(
                 pool.report(p, false, None).await;
             }
             // Try Wayback Machine snapshot recovery if enabled and direct fetch failed.
-            if opts.fallback_archive
+            if recover
                 && let Ok(Some(archived)) = try_wayback_recovery(
                     validated.as_str(),
                     &client,
@@ -283,7 +290,7 @@ pub async fn scrape_url(
     // If a CAPTCHA / anti-bot gate was encountered, NEVER bypass it.
     // Either recover an archived public snapshot (if enabled) or fail closed with ChallengeBlocked.
     if let Some(challenge_kind) = extracted.challenge_detected.as_deref() {
-        if opts.fallback_archive
+        if recover
             && let Ok(Some(archived)) = try_wayback_recovery(
                 validated.as_str(),
                 &client,
@@ -303,37 +310,13 @@ pub async fn scrape_url(
         });
     }
 
-    // If HTTP 403/429/503 or JS-only empty shell, escalate cleanly.
-    if (fetched.status == 403 || fetched.status == 503 || extracted.js_heavy_detected)
-        && let Ok(Some((html, tier))) = browser::fetch_via_browser_escalation_with_transport(
-            &fetched.final_url,
-            &cfg.browser,
-            &cfg.network,
-            chosen_proxy.as_deref(),
-            transport.private_mode,
-        )
-        .await
-    {
-        return build_scrape_result(
-            validated.as_str(),
-            &fetched.final_url,
-            200,
-            "text/html",
-            &html,
-            &tier,
-            true,
-            false,
-            opts.max_markdown_chars,
-            opts.include_raw_html,
-            started,
-        );
-    }
-
+    // A response cannot opt the caller into a renderer. An explicitly
+    // requested browser already had its opportunity before the native GET.
     if (fetched.status == 403
         || fetched.status == 404
         || fetched.status == 410
         || fetched.status == 503)
-        && opts.fallback_archive
+        && recover
         && let Ok(Some(archived)) = try_wayback_recovery(
             validated.as_str(),
             &client,
@@ -424,7 +407,7 @@ fn build_scrape_result(
 }
 
 /// Recover previously unreachable, deleted, or blocked pages via Internet Archive Wayback Machine CDX.
-/// Routes through the active privacy transport (`client`) and never queries Wayback for `.onion` or private hosts.
+/// Only for opted-in public reads. Skip private hosts and onion addresses.
 async fn try_wayback_recovery(
     target_url: &str,
     client: &reqwest::Client,
@@ -786,6 +769,40 @@ mod tests {
         response::{Html, Redirect},
         routing::get,
     };
+
+    #[tokio::test]
+    async fn only_public_reads_can_opt_into_archive_resolution() {
+        // A listening socket satisfies the route probe. No proxy or lookup is needed.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut cfg = Config::default();
+        cfg.proxy.tor_socks_url = format!("socks5h://{}", listener.local_addr().unwrap());
+        assert!(!ScrapeOptions::default().fallback_archive);
+        assert!(!CrawlOptions::default().scrape.fallback_archive);
+        for (config, private, tor) in [
+            (false, false, false),
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+        ] {
+            cfg.network.private_mode = config;
+            let route = resolve_transport(private, tor, false, None, &cfg, None)
+                .await
+                .unwrap();
+            let mut opts = ScrapeOptions {
+                private_mode: private,
+                use_tor: tor,
+                ..Default::default()
+            };
+            assert!(!allow_recovery(&opts, &route));
+            opts.fallback_archive = true;
+            assert_eq!(allow_recovery(&opts, &route), !(config || private || tor));
+            // Privacy through a non-Tor transport also forbids archive recovery.
+            let mut proxy = route;
+            proxy.via_tor = false;
+            proxy.private_mode = true;
+            assert!(!allow_recovery(&opts, &proxy));
+        }
+    }
 
     #[test]
     fn rendered_gates_never_become_articles() {

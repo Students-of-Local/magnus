@@ -181,7 +181,6 @@ pub async fn answer_query(
         use_proxy: opts.use_proxy,
         private_mode: opts.private_mode,
         use_tor: opts.use_tor,
-        fallback_archive: true,
         max_markdown_chars: window::PAGE_CHARS + 1,
         ..Default::default()
     };

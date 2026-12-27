@@ -228,7 +228,7 @@ pub async fn deep_research(
 
     let scrape_opts = ScrapeOptions {
         use_browser: opts.use_browser,
-        fallback_archive: !(opts.private_mode || opts.use_tor),
+        fallback_archive: false,
         use_proxy: opts.use_proxy,
         private_mode: opts.private_mode,
         use_tor: opts.use_tor,
