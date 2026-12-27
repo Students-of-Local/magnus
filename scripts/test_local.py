@@ -387,6 +387,18 @@ def check_family_pages(d, root, binary, private):
         assert archive(data, "東京")["hits"][0]["line"] == 3
         names = archive(data, "Vila","--names-only")
         assert names["matched"] == 1 and not names["partial"] and "sha256" not in names["hits"][0]
+    for gap in ("\u00a0", "\u202f", "\u3000"):
+        record = "0 HEAD\n0 @I1@ INDI\n1 RESI\n2 PLAC Vila\n2 DATE ABT"+gap+"1798\n0 TRLR\n"
+        data = archive_bytes([("gedcom.ged", record)])
+        assert archive(data, "Vila")["hits"][0]["line"] == 4
+        assert archive(data, "abt 1798")["hits"][0]["line"] == 5
+    data = archive_bytes([("史料　Straße.txt", "ß"*512+" Straße")])
+    item, = archive(data, "STRASSE")["hits"]
+    assert item["name_match"] and item["excerpt"].endswith(" Straße")
+    assert archive(data, "史料 Straße", "--names-only")["matched"] == 1
+    broken = archive_bytes([("x", "found\nother"+"\u0300"*65)])
+    for word in ("found", "absent"):
+        assert archive(broken, word)["skipped"] == {"normalization":1}
     assert archive(archive_bytes([("x", "a"*65537)]))["skipped"] == {"line_limit":1}
     assert archive(archive_bytes([("x", "Vila\nbad\u202e")]))["skipped"] == {"control":1}
     for method in (zipfile.ZIP_STORED,zipfile.ZIP_DEFLATED):

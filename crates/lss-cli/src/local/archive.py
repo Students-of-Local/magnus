@@ -20,14 +20,22 @@ def normalized(s):
     return unicodedata.normalize("NFC", s)
 
 
+def printable(s):
+    return s.isprintable() or all(c.isprintable() or unicodedata.category(c) == "Zs" for c in s)
+
+
+def fold(s):
+    return s.lower() if s.isascii() else re.sub(r"\s", " ", s.casefold())
+
+
 def entries(raw):
     files, bounds = directory(raw)
     seen, parents = {}, set()
     for f in files:
         name = f.filename
-        require(len(name.encode()) <= 1024 and name.isprintable())
+        require(len(name.encode()) <= 1024 and printable(name))
         pieces = normalized(name.removesuffix("/")).casefold().split("/")
-        require(len(pieces) <= 64 and all(not p.endswith((".", " ")) and ":" not in p for p in pieces))
+        require(len(pieces) <= 64 and all(not p.endswith(".") and p == p.rstrip() and ":" not in p for p in pieces))
         key = "/".join(pieces)
         require(key not in seen and (f.is_dir() or key not in parents))
         seen[key] = f.is_dir()
@@ -43,7 +51,7 @@ def entries(raw):
             yield f, data
 
 
-def passage(data, pattern):
+def passage(data, query):
     codec = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
     match = None
     try:
@@ -52,13 +60,22 @@ def passage(data, pattern):
                 line = raw.removesuffix("\n").replace("\t", " ")
                 if len(line) > 65536 or n > 500000:
                     return None, "line_limit"
-                if not line.isprintable():
+                if not printable(line):
                     return None, "control"
+                text = normalized(line)
                 if match is None:
-                    text = normalized(line)
-                    found = pattern.search(text)
-                    if found:
-                        start = max(0, found.start()-64)
+                    folded = fold(text)
+                    at = folded.find(query)
+                    if at >= 0:
+                        # A single letter such as ß can expand during matching.
+                        if len(folded) != len(text):
+                            pos = 0
+                            for i, char in enumerate(text):
+                                pos += len(char.casefold())
+                                if pos > at:
+                                    at = i
+                                    break
+                        start = max(0, at-64)
                         match = dict(line=n, excerpt=text[start:start+256])
     except UnicodeError:
         return None, "encoding"
@@ -84,10 +101,10 @@ def search():
     parser.add_argument("--after", type=int, default=0)
     args = parser.parse_args()
     require(1 <= args.limit <= 50 and 0 <= args.after <= 4096)
-    require(len(args.query) <= 128 and args.query.isprintable() and args.query.strip())
+    require(len(args.query) <= 128 and printable(args.query) and args.query.strip())
     query = normalized(args.query)
     require(len(query) <= 128)
-    pattern = re.compile(re.escape(query), re.IGNORECASE)
+    query = fold(query)
     raw = sys.stdin.buffer.read(CAP+1)
     require(len(raw) <= CAP)
     hits, skipped = [], {}
@@ -97,14 +114,14 @@ def search():
     for n, (f, part) in enumerate(entries(raw), 1):
         result["files"] = n
         row = dict(member=n, path=f.filename, bytes=f.file_size,
-                   name_match=bool(pattern.search(normalized(f.filename))))
+                   name_match=query in fold(normalized(f.filename)))
         if not args.names_only:
             reason = "size"
             if f.file_size <= min(CAP, budget):
                 budget -= f.file_size
                 data = expanded(part, f)
                 row["sha256"] = hashlib.sha256(data).hexdigest()
-                hit, reason = passage(data, pattern)
+                hit, reason = passage(data, query)
                 if hit:
                     row.update(hit)
             if reason:
