@@ -1924,20 +1924,29 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   assert.deepEqual(readdirSync(root),["ms"]);
 });
 
-test("offline inventories never follow snapshot links or trust partial torrent listings", { skip: process.platform === "win32" }, async t => {
+test("offline inventories never follow snapshot links or trust partial torrent listings", async t => {
   const { spawnSync } = await import("node:child_process");
   const { copyFileSync } = await import("node:fs");
   const dir = mkdtempSync(path.join(tmpdir(), "local-inventory-"));
   t.after(() => rmSync(dir, { recursive:true, force:true }));
-  const exe = path.join(dir,"ms");
+  const windows = process.platform === "win32";
+  const exe = path.join(dir,windows ? "ms.exe" : "ms");
   copyFileSync(resolveLssBinary(),exe);
-  chmodSync(exe,0o700);
+  if (!windows) chmodSync(exe,0o700);
+  const env = {PATH:process.env.PATH,HOME:dir};
+  if (windows) {
+    env.SystemRoot = process.env.SystemRoot;
+    env.LSS_LOCAL_PYTHON = "python.exe";
+  }
   const search = (req, raw="", bad=false) => {
-    const r = spawnSync(exe, ["local","inventory"], { cwd:dir, input:JSON.stringify(req)+"\n"+raw,
-      env:{PATH:process.env.PATH,HOME:dir}, encoding:"utf8",timeout:5000 });
+    const input = Buffer.concat([Buffer.from(JSON.stringify(req)+"\n"),Buffer.from(raw)]);
+    const r = spawnSync(exe, ["local","inventory"], {
+      cwd:dir, input, env, encoding:"utf8", timeout:10000,
+    });
     assert.equal(r.status,bad ? 2 : 0, r.error?.message ?? r.stdout);
     assert.equal(r.stderr,"");
     assert.doesNotMatch(r.stdout,/SENTINEL|tracker|outside|secret/i);
+    assert.ok(Buffer.byteLength(r.stdout) <= 32768);
     const row = JSON.parse(r.stdout);
     if (bad) assert.deepEqual(Object.keys(row),["error"]);
     else assert.match(row.safety_notice,/untrusted/i);
@@ -1976,6 +1985,51 @@ test("offline inventories never follow snapshot links or trust partial torrent l
   assert.equal(search(query,padded(4194304)).count,1);
   for (const raw of [meta({files})+"e",meta({files,pieces:"x"}),meta({files,"meta version":2}),
       plus("1:zi1e1:yi2e"),plus("1:zi1e1:zi2e"),nested(24),padded(4194305)]) search(query,raw,true);
+  // A torrent's piece digest is binary. NUL, CRLF, non-UTF-8 and DOS EOF
+  // must survive the pipe and cannot become a second request or a filename.
+  const bytes = Buffer.from(meta({files}));
+  const pos = bytes.indexOf("x".repeat(20));
+  assert.ok(pos > 0);
+  Buffer.from([0,13,10,255,26,128]).copy(bytes,pos);
+  assert.deepEqual(search(query,bytes),hit);
+  const corrupt = Buffer.from(bytes);
+  corrupt[corrupt.indexOf("train-0001.parquet")] = 255;
+  search(query,corrupt,true);
+  const bulk = Array.from({length:50},(_,i) => file("表".repeat(80),"年".repeat(80),"train-"+i));
+  const limited = search({kind:"torrent",query:"train",limit:50},meta({files:bulk}));
+  assert.ok(limited.count > 0 && limited.count < 50);
+  assert.equal(limited.hits.length,limited.count);
+  assert.equal(limited.count+limited.omitted,50);
+  // A page of hits is not evidence that the rest of a listing is valid.
+  // Use one component per row so the item budget is independent of the file cap.
+  const shards = Array.from({length:20000},(_,i) => file("part-"+String(i).padStart(5,"0")+".parquet"));
+  const listing = rows => meta({files:rows,"piece length":131072});
+  const last = search({...query,query:"part 19999"},listing(shards));
+  assert.equal(last.hits[0].path,"data/part-19999.parquet");
+  const first = {...query,query:"part"};
+  const page = search(first,listing(shards));
+  assert.equal(page.count,1);
+  assert.equal(page.omitted,19999);
+  search(first,listing([...shards,file("part-20000.parquet")]),true);
+  const invalidLast = shards.slice();
+  invalidLast[19999] = file("..");
+  search(first,listing(invalidLast),true);
+  // Include byte-for-byte different names that collide on normalization.
+  search(query,meta({files:[match,file(nfd),file("café.parquet")]}),true);
+  for (const attr of [{"symlink path":["elsewhere"]},{"path.utf-8":["other"]}]) {
+    search(query,meta({files:[match,{...file("other"),...attr}]}),true);
+  }
+  // Check the piece boundary at a nonmultiple and reject rounded sizes that
+  // cannot be represented exactly by a JSON consumer using doubles.
+  const single = {length:1025,name:"train_0001.parquet"};
+  assert.equal(search(query,meta({...single,pieces:"x".repeat(40)})).hits[0].declared_bytes,1025);
+  search(query,meta(single),true);
+  search(query,meta({...single,length:2**53,"piece length":2**53-1,pieces:"x".repeat(40)}),true);
+  if (windows) {
+    const unsupported = search({...query,kind:"snapshot",root:dir},"",true);
+    assert.equal(unsupported.error,"Snapshot names require Unix");
+    return;
+  }
   const root = path.join(dir,"snap");
   mkdirSync(root);
   symlinkSync("../outside-SENTINEL",path.join(root,"train-0001.parquet"));
