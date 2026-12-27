@@ -2,8 +2,7 @@
 //! (with MS-OVBA RLE VBA macro decompression), and PDF FlateDecode streams.
 //!
 //! Enforces strict safety budgets (max recursion depth, max total unpacked bytes, max single
-//! entry bytes, max entry count, and zip-bomb expansion ratio tripwire) so malicious archives
-//! can never exhaust memory or CPU.
+//! entry bytes, max entry count, and zip-bomb expansion ratio tripwire).
 
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use std::collections::HashSet;
@@ -176,28 +175,39 @@ fn unpack_zip(
     findings: &mut Vec<ThreatFinding>,
     seen: &mut HashSet<String>,
 ) {
-    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(data)) else {
-        return;
-    };
-
-    let entry_count = archive.len();
-    if entry_count > budget.limits.max_entries {
+    let Some(entry_count) = crate::archive::scan_count(data, budget.limits.max_entries) else {
         flag_zip_bomb(
             parent_path,
-            format!(
-                "ZIP archive contains {entry_count} entries, exceeding safe unpack limit {}",
-                budget.limits.max_entries
-            ),
+            "ZIP scan refused an invalid or over-limit directory".into(),
             findings,
             seen,
         );
+        return;
+    };
+    let incomplete = |findings: &mut Vec<ThreatFinding>| {
+        findings.push(ThreatFinding {
+            rule: "Archive.Zip.Incomplete".into(),
+            category: ThreatCategory::SuspiciousBinary,
+            severity: ThreatSeverity::High,
+            detail: "Could not inspect every ZIP member".into(),
+            offset: None,
+            container_path: Some(parent_path.into()),
+        });
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(data)) else {
+        return incomplete(findings);
+    };
+    if archive.len() != entry_count || archive.offset() != 0 {
+        return incomplete(findings);
     }
 
     let mut total_compressed = 0u64;
     let mut total_actual_unpacked = 0u64;
 
-    for idx in 0..entry_count.min(budget.limits.max_entries) {
+    let mut partial = false;
+    for idx in 0..entry_count {
         let Ok(file) = archive.by_index(idx) else {
+            partial = true;
             continue;
         };
         if file.is_dir() {
@@ -232,9 +242,13 @@ fn unpack_zip(
 
         let allowed = budget.remaining_bytes();
         if allowed == 0 {
-            break;
+            return incomplete(findings);
         }
-        let (bytes, truncated) = read_bounded(file, allowed);
+        let mut bytes = Vec::new();
+        let read = file.take(allowed as u64 + 1).read_to_end(&mut bytes);
+        let truncated = bytes.len() > allowed;
+        bytes.truncate(allowed);
+        partial |= read.is_err() || truncated || bytes.len() as u64 != declared_uncomp;
         total_actual_unpacked = total_actual_unpacked.saturating_add(bytes.len() as u64);
 
         let actual_ratio = total_actual_unpacked as f64 / total_compressed.max(1) as f64;
@@ -267,7 +281,7 @@ fn unpack_zip(
         }
 
         if !budget.record_entry(bytes.len()) {
-            break;
+            return incomplete(findings);
         }
         unpack_inner(&bytes, &child_path, depth + 1, budget, out, findings, seen);
         out.push(ExtractedPayload {
@@ -275,6 +289,9 @@ fn unpack_zip(
             bytes,
             depth: depth + 1,
         });
+    }
+    if partial {
+        incomplete(findings);
     }
 }
 

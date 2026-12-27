@@ -1,7 +1,7 @@
 mod manual;
 mod mixed_pdf;
 
-use flate2::read::{DeflateDecoder, ZlibDecoder};
+use flate2::read::ZlibDecoder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -22,8 +22,6 @@ use crate::scanner::{self, ScanReport, ThreatSeverity};
 use crate::security::{UNTRUSTED_DATA_NOTICE, sanitize_external_text};
 
 const MAX_TEXT_CHARS: usize = 2_000_000;
-const MAX_ZIP_UNCOMPRESSED_TOTAL: usize = 48 * 1024 * 1024;
-const MAX_ZIP_ENTRY_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct IngestOptions {
@@ -781,7 +779,7 @@ struct ExtractedEpub {
 /// Pure-Rust EPUB reader: parses ZIP entries, container.xml, OPF metadata & spine order,
 /// and converts chapters to clean Markdown (stripping hidden DOM prompt-injection traps).
 fn extract_epub(data: &[u8]) -> Result<ExtractedEpub> {
-    let files = read_zip_entries_bounded(data)?;
+    let files = crate::archive::documents(data)?;
     let mut meta = BTreeMap::new();
     meta.insert(
         "zip_entries".to_string(),
@@ -886,7 +884,7 @@ fn extract_office_zip(
     data: &[u8],
     format: &str,
 ) -> Result<(String, BTreeMap<String, serde_json::Value>)> {
-    let files = read_zip_entries_bounded(data)?;
+    let files = crate::archive::documents(data)?;
     let mut meta = BTreeMap::new();
     let mut md = String::new();
 
@@ -958,87 +956,6 @@ fn extract_office_zip(
     }
 
     Ok((md, meta))
-}
-
-/// Bounded pure-Rust ZIP reader supporting Stored (method 0) and Deflate (method 8).
-/// Uses End-of-Central-Directory when present so Data Descriptor entries (EPUB/DOCX) decode cleanly!
-fn read_zip_entries_bounded(data: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
-    let mut entries = HashMap::new();
-    let mut total_uncompressed = 0usize;
-
-    // Locate Central Directory via EOCD (PK\x05\x06) for accurate sizes even when local headers use bit 3.
-    if let Some(eocd_pos) = rfind_subslice(data, b"PK\x05\x06")
-        && eocd_pos + 22 <= data.len()
-    {
-        let cd_size =
-            u32::from_le_bytes(data[eocd_pos + 12..eocd_pos + 16].try_into().unwrap()) as usize;
-        let cd_offset =
-            u32::from_le_bytes(data[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
-        let mut pos = cd_offset;
-        let cd_end = cd_offset.saturating_add(cd_size).min(data.len());
-
-        while pos + 46 <= cd_end && entries.len() < 1024 {
-            if &data[pos..pos + 4] != b"PK\x01\x02" {
-                break;
-            }
-            let method = u16::from_le_bytes(data[pos + 10..pos + 12].try_into().unwrap());
-            let comp_size =
-                u32::from_le_bytes(data[pos + 20..pos + 24].try_into().unwrap()) as usize;
-            let uncomp_size =
-                u32::from_le_bytes(data[pos + 24..pos + 28].try_into().unwrap()) as usize;
-            let name_len =
-                u16::from_le_bytes(data[pos + 28..pos + 30].try_into().unwrap()) as usize;
-            let extra_len =
-                u16::from_le_bytes(data[pos + 30..pos + 32].try_into().unwrap()) as usize;
-            let comment_len =
-                u16::from_le_bytes(data[pos + 32..pos + 34].try_into().unwrap()) as usize;
-            let local_off =
-                u32::from_le_bytes(data[pos + 42..pos + 46].try_into().unwrap()) as usize;
-
-            let name_end = pos + 46 + name_len;
-            if name_end > cd_end {
-                break;
-            }
-            let name = String::from_utf8_lossy(&data[pos + 46..name_end]).into_owned();
-            pos = name_end + extra_len + comment_len;
-
-            if name.ends_with('/') || uncomp_size > MAX_ZIP_ENTRY_BYTES {
-                continue;
-            }
-            if total_uncompressed.saturating_add(uncomp_size) > MAX_ZIP_UNCOMPRESSED_TOTAL {
-                break;
-            }
-            if local_off + 30 <= data.len() && &data[local_off..local_off + 4] == b"PK\x03\x04" {
-                let l_name_len =
-                    u16::from_le_bytes(data[local_off + 26..local_off + 28].try_into().unwrap())
-                        as usize;
-                let l_extra_len =
-                    u16::from_le_bytes(data[local_off + 28..local_off + 30].try_into().unwrap())
-                        as usize;
-                let data_start = local_off + 30 + l_name_len + l_extra_len;
-                let data_end = data_start.saturating_add(comp_size).min(data.len());
-                if data_start > data_end {
-                    continue;
-                }
-                let raw = &data[data_start..data_end];
-                let decoded = match method {
-                    0 => Some(raw.to_vec()),
-                    8 => {
-                        let mut dec = DeflateDecoder::new(raw).take(MAX_ZIP_ENTRY_BYTES as u64);
-                        let mut buf = Vec::with_capacity(uncomp_size.min(MAX_ZIP_ENTRY_BYTES));
-                        dec.read_to_end(&mut buf).ok().map(|_| buf)
-                    }
-                    _ => None,
-                };
-                if let Some(bytes) = decoded {
-                    total_uncompressed = total_uncompressed.saturating_add(bytes.len());
-                    entries.insert(name, bytes);
-                }
-            }
-        }
-    }
-
-    Ok(entries)
 }
 
 fn zip_contains_name(data: &[u8], needle: &str) -> bool {
@@ -1502,13 +1419,6 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).rposition(|w| w == needle)
-}
-
 fn extract_attr(xml: &str, attr: &str) -> Option<String> {
     for quote in ['"', '\''] {
         let pat = format!("{attr}={quote}");
@@ -1560,6 +1470,29 @@ fn infer_title_from_source(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_damaged_tail_after_valid_office_text() {
+        use std::io::{Cursor, Write};
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opt = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("word/document.xml", opt).unwrap();
+        zip.write_all(b"<w:p><w:t>Early evidence</w:t></w:p>")
+            .unwrap();
+        zip.start_file("media/check", opt).unwrap();
+        zip.write_all(b"second member").unwrap();
+        let mut raw = zip.finish().unwrap().into_inner();
+        assert!(
+            extract_office_zip(&raw, "docx")
+                .unwrap()
+                .0
+                .contains("Early evidence")
+        );
+        let offset = find_subslice(&raw, b"second member").unwrap();
+        raw[offset] ^= 1;
+        assert!(extract_office_zip(&raw, "docx").is_err());
+    }
 
     #[tokio::test]
     async fn ingests_csv_into_markdown_table_with_schema_and_entities() {
