@@ -387,7 +387,9 @@ pub struct HostRateLimiter {
 #[derive(Default)]
 struct HostSchedule {
     next_allowed: HashMap<String, Instant>,
-    // At capacity, remember the longest untracked cooldown even after a slot frees up.
+    // Reserve a second bounded table for replies arriving after the permit table fills.
+    overflow: HashMap<String, Instant>,
+    // Only if both tables fill, protect unknown hosts until untracked replies expire.
     untracked_until: Option<Instant>,
 }
 
@@ -399,7 +401,16 @@ impl HostSchedule {
         if self.next_allowed.len() >= MAX_PACED_HOSTS {
             self.next_allowed.retain(|_, next| *next > now);
         }
-        (self.next_allowed.len() < MAX_PACED_HOSTS).then_some(self.untracked_until.unwrap_or(now))
+        if self.next_allowed.len() >= MAX_PACED_HOSTS {
+            return None;
+        }
+        Some(
+            self.overflow
+                .get(host)
+                .copied()
+                .unwrap_or(now)
+                .max(self.untracked_until.unwrap_or(now)),
+        )
     }
 
     fn try_acquire(
@@ -427,6 +438,7 @@ impl HostSchedule {
         if next > now {
             return Ok(Some(next));
         }
+        self.overflow.remove(host);
         self.next_allowed
             .insert(host.to_owned(), now + min_interval);
         Ok(None)
@@ -483,8 +495,18 @@ impl HostRateLimiter {
         let now = Instant::now();
         let until = now + delay.min(MAX_RETRY_AFTER_CAP);
         if let Some(next) = schedule.next(&key, now) {
+            schedule.overflow.remove(&key);
             schedule.next_allowed.insert(key, next.max(until));
+        } else if let Some(next) = schedule.overflow.get_mut(&key) {
+            *next = (*next).max(until);
         } else {
+            if schedule.overflow.len() >= MAX_PACED_HOSTS {
+                schedule.overflow.retain(|_, deadline| *deadline > now);
+            }
+            if schedule.overflow.len() < MAX_PACED_HOSTS {
+                schedule.overflow.insert(key, until);
+                return;
+            }
             schedule.untracked_until = Some(schedule.untracked_until.unwrap_or(now).max(until));
         }
     }
@@ -899,6 +921,14 @@ mod tests {
         schedule.next_allowed.insert("1.example".into(), now);
         assert!(schedule.next(extra, now).unwrap() > now);
         assert_eq!(schedule.next_allowed.len(), MAX_PACED_HOSTS - 1);
+        assert_eq!(schedule.overflow.len(), 1);
+        assert_eq!(
+            schedule
+                .try_acquire("unrelated.example", now, now, zero, Duration::from_secs(5))
+                .unwrap(),
+            None
+        );
+        assert!(schedule.next(extra, now).unwrap() > now);
         let later = now + MAX_RETRY_AFTER_CAP;
         assert_eq!(
             schedule
@@ -906,6 +936,23 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn host_rate_limiter_exhausted_overflow_fails_closed_then_recovers() {
+        let limiter = HostRateLimiter::new();
+        for index in 0..2 * MAX_PACED_HOSTS {
+            limiter.record_retry_after(&format!("{index}.example"), MAX_RETRY_AFTER_CAP);
+        }
+        limiter.record_retry_after("unknown.example", MAX_RETRY_AFTER_CAP);
+        limiter.record_retry_after("unknown.example", Duration::from_secs(1));
+        let mut schedule = limiter.schedule.lock().unwrap();
+        assert_eq!(schedule.overflow.len(), MAX_PACED_HOSTS);
+        let now = Instant::now();
+        schedule.next_allowed.insert("1.example".into(), now);
+        assert!(schedule.next("unknown.example", now).unwrap() > now + Duration::from_secs(5));
+        let later = now + MAX_RETRY_AFTER_CAP;
+        assert_eq!(schedule.next("another.example", later), Some(later));
     }
 
     #[tokio::test]
