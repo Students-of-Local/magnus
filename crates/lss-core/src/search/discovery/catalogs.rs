@@ -9,7 +9,7 @@ const STANDARDS: &str = "builtin:standards";
 const MMPDS: &str = "https://www.mmpds.org/news/";
 const NASA: &str = "https://standards.nasa.gov/all-standards";
 const MIRROR: &str = "https://everyspec.com/FAA/FAA-General/DOT-FAA-AR-MMPDS-01-JAN2003_24102/";
-const CAD: &str = "builtin:cad";
+pub(in crate::search) const CAD: &str = "builtin:cad";
 const REPOS: [(&str, &str); 4] = [
     ("builtin:skills", "openai/skills"),
     ("builtin:tools", "modelcontextprotocol/servers"),

@@ -368,12 +368,17 @@ fn inferred_lookups(
 }
 
 fn reference_limits(source: &str, network: &mut crate::config::NetworkConfig) {
-    let cap = if source == discovery::phase::SOURCE || discovery::terms::selected(source) {
+    let cap = if source == discovery::catalogs::CAD {
+        // The catalog also applies its tighter cap before each request.
+        network.max_body_bytes
+    } else if source == discovery::phase::SOURCE || discovery::terms::selected(source) {
         1_000_000
-    } else if discovery::opportunities::selected(source) || source == discovery::rights::SOURCE {
+    } else if discovery::catalogs::selected(source)
+        || discovery::opportunities::selected(source)
+        || source == discovery::rights::SOURCE
+    {
         2_000_000
-    } else if source == discovery::books::SOURCE || discovery::catalogs::selected(source) {
-        // Each catalog request applies its own tighter limit for the endpoint.
+    } else if source == discovery::books::SOURCE {
         network.max_body_bytes
     } else {
         return;

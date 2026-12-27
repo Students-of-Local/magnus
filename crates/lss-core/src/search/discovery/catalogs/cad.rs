@@ -8,15 +8,26 @@ const FORMATS: [&str; 4] = ["step", "stp", "fcstd", "stl"];
 // Keep runs of digits intact. NEMA17, NEMA-17 and NEMA_17 agree, but M30 is not M3.
 fn tokens(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
-    for mut part in s.split(|c: char| !c.is_alphanumeric()) {
-        while !part.is_empty() {
-            let numeric = part.as_bytes()[0].is_ascii_digit();
-            let end = part
-                .find(|c: char| c.is_ascii_digit() != numeric)
-                .unwrap_or(part.len());
-            out.push(&part[..end]);
-            part = &part[end..];
+    let mut start = 0;
+    let digits = |i: usize| s.as_bytes().get(i).is_some_and(u8::is_ascii_digit);
+    for (i, c) in s.char_indices() {
+        // A decimal size is one token, including in comma-decimal catalogs.
+        if matches!(c, '.' | ',') && i > start && digits(i - 1) && digits(i + 1) {
+            continue;
         }
+        if !c.is_alphanumeric() || digits(start) != c.is_ascii_digit() {
+            if start < i {
+                out.push(&s[start..i]);
+            }
+            start = if c.is_alphanumeric() {
+                i
+            } else {
+                i + c.len_utf8()
+            };
+        }
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
     }
     out
 }
@@ -41,21 +52,21 @@ pub(super) fn parts(
             .iter()
             .all(|group| terms.windows(group.len()).any(|w| w == group))
     };
+    let mut sizes = BTreeMap::new();
     let mut variants = BTreeMap::new();
     for (path, blob, row) in repository::blobs(data)? {
+        let size = row["size"].as_u64()?;
+        if size > (1u64 << 53) - 1 || sizes.insert(blob, size).is_some_and(|old| old != size) {
+            return None;
+        }
         let Some((stem, ext)) = path.rsplit_once('.') else {
             continue;
         };
         let Some(rank) = FORMATS.iter().position(|s| ext.eq_ignore_ascii_case(s)) else {
             continue;
         };
-        let size = row["size"].as_u64()?;
         let min_size = if FORMATS[rank] == "stl" { 85 } else { 1 };
-        if size < min_size || filter.is_some_and(|f| f != FORMATS[rank]) {
-            continue;
-        }
-        if size > (1u64 << 53) - 1
-            || stem.ends_with('/')
+        if stem.ends_with('/')
             || stem.is_empty()
             || path.len() > 400
             || path.trim() != path
@@ -64,6 +75,9 @@ pub(super) fn parts(
             || super::super::clean(path, 400) != path
         {
             return None;
+        }
+        if size < min_size || filter.is_some_and(|f| f != FORMATS[rank]) {
+            continue;
         }
         let choice = (rank, path, blob, size);
         let entry = variants.entry(stem).or_insert(choice);
@@ -75,7 +89,15 @@ pub(super) fn parts(
         let name = lower.rsplit('/').next()?;
         let terms = tokens(name);
         let in_name = matches(&terms);
-        if in_name || matches(&tokens(&lower)) {
+        // A group such as M3 must not bridge a directory separator.
+        let mut path_terms = Vec::new();
+        if !in_name {
+            for part in lower.split('/') {
+                path_terms.extend(tokens(part));
+                path_terms.push("");
+            }
+        }
+        if in_name || matches(&path_terms) {
             ranked.push((!in_name, terms != exact, name.len(), choice));
         }
     }
@@ -105,7 +127,7 @@ mod tests {
     use super::*;
 
     fn blob(path: &str, size: u64) -> Value {
-        json!({"path":path,"type":"blob","mode":"100755","sha":"a".repeat(40),"size":size})
+        json!({"path":path,"type":"blob","mode":"100755","sha":format!("a{size:039x}"),"size":size})
     }
 
     #[test]
@@ -113,10 +135,14 @@ mod tests {
         let mut link = blob("M3.stl", 98);
         link["mode"] = json!("120000");
         let tree = json!({"truncated":false,"tree":[link,blob("M30.step",90),
+            {"path":"M","mode":"040000","type":"tree","sha":"d".repeat(40)},
+            blob("M3.5.step",92),blob("M3,2.stp",93),blob("M/3.step",67),
+            blob("M3.50.step",35),
             blob("M3x12.step",90), blob("M3x12.fcstd",99), blob("M3x12.STL",85),
             blob("NEMA_17.fcstd",90),blob("NEMA17.STL",84),blob("NEMA17.step",0),
             blob("NEMA17.step.bak",900), blob("NEMA117.stp",200)]});
         let find = |q, f| parts("a/b", "commit", &tree, q, f, 1).unwrap();
+        assert_eq!(find("M3.5", None)[0].title, "M3.5.step");
         assert_eq!(find("M3", None)[0].title, "M3x12.step");
         assert_eq!(find("M3", Some("stl"))[0].title, "M3x12.STL");
         assert_eq!(find("nema17", None)[0].title, "NEMA_17.fcstd");
@@ -127,6 +153,17 @@ mod tests {
             parts("a/b", "commit", &tree, "M3", None, 10).unwrap().len(),
             1
         );
+    }
+
+    #[test]
+    fn filter_cannot_hide_invalid_metadata() {
+        let gear = blob("gear.step", 150);
+        let mut copy = blob("shaft.stl", 151);
+        copy["sha"] = gear["sha"].clone();
+        for bad in [copy, blob("gear.stl", 1 << 53)] {
+            let tree = json!({"truncated":false,"tree":[gear, bad]});
+            assert!(parts("a/b", "commit", &tree, "gear", Some("step"), 1).is_none());
+        }
     }
 
     #[tokio::test]
@@ -186,8 +223,13 @@ mod tests {
                 .is_err()
         );
         assert!(
-            search(CAD, "gear", 1, |_| async {
-                body("https://other.example".into(), head.to_string())
+            search(CAD, "608ZZ", 1, async |url| {
+                let payload = if url.contains("/commits?") {
+                    &head
+                } else {
+                    &tree
+                };
+                body("https://other.example".into(), payload.to_string())
             })
             .await
             .is_err()
