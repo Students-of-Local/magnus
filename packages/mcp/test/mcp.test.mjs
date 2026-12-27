@@ -1844,6 +1844,62 @@ for (const part of ["1/4", "2/4", "3/4", "4/4"]) {
   });
 }
 
+test("offline dataset coverage reports gaps without returning any data", {skip:process.platform === "win32"}, async t => {
+  const {spawnSync} = await import("node:child_process");
+  const {copyFileSync} = await import("node:fs");
+  const root = mkdtempSync(path.join(tmpdir(),"coverage-"));
+  t.after(() => rmSync(root,{recursive:true,force:true}));
+  const exe = path.join(root,"ms");
+  copyFileSync(resolveLssBinary(),exe);
+  chmodSync(exe,0o700);
+  const check = (request, rows, code) => {
+    const input = JSON.stringify(request)+"\n"+(Array.isArray(rows) ? rows.map(row=>JSON.stringify(row)).join("\n")+"\n" : rows);
+    const r = spawnSync(exe,["local","coverage"],{input,cwd:root,encoding:"utf8",timeout:6000,env:{PATH:process.env.PATH,HOME:root}});
+    assert.equal(r.status,code,r.error?.message ?? r.stdout);
+    assert.equal(r.stderr,"");
+    assert.ok(Buffer.byteLength(r.stdout)<=16384);
+    assert.doesNotMatch(r.stdout,/SENTINEL|[a-f0-9]{64}/i);
+    const out = JSON.parse(r.stdout);
+    if(code===2) assert.deepEqual(Object.keys(out),["error"]);
+    else assert.equal(out.clean,code===0);
+    return out;
+  };
+  const opts = {identity:"/data/id",group:"/data/series",split:"/p",splits:["SENTINEL-A","SENTINEL-B"],
+    required:["/data/a~1b/0","/SENTINEL"],expect:2};
+  const row = (id,series,p,label) => ({data:{id,series,"a/b":[label]},p,SENTINEL:"SENTINEL"});
+  const a = row(1,1,opts.splits[0],false);
+  const b = row("1","1",opts.splits[1],0);
+  assert.deepEqual(check(opts,[a,b],0).expected_split_counts,[1,1]);
+  const c = row(1,1,opts.splits[1],"  ");
+  const gaps = check(opts,[a,b,c,c],1);
+  assert.deepEqual(gaps.duplicate_examples,[[1,3],[1,4]]);
+  assert.deepEqual(gaps.required_missing,[2,0]);
+  assert.equal(gaps.duplicate_rows,2);
+  for(const field of ["identity","group"]) {
+    assert.equal(gaps[field].cross_split,1);
+    assert.deepEqual(gaps[field].cross_split_examples,[[1,3]]);
+  }
+  const related = row("1",1,opts.splits[1],true);
+  assert.equal(check(opts,[a,related],1).group.cross_split,1);
+  assert.equal(check(opts,[a,{...related,p:a.p}],1).expected_split_counts[1],0);
+  assert.equal(check(opts,[a,{...b,p:"unknown"}],1).unexpected_split_rows,1);
+  assert.equal(check(opts,[a,{...b,p:""}],1).split_missing,1);
+  assert.equal(check({...opts,expect:3},[a,b],1).count_mismatch,true);
+  assert.equal(check({...opts,source_partial:true},[a,b],1).source_partial,true);
+  assert.equal(check(opts,[{...a,diagnostics:[{ok:false}]},b],1).source_partial,true);
+  const bad = check(opts,[a,row(true,false,"",null)],1);
+  assert.equal(bad.identity.missing,1);
+  assert.equal(bad.group.missing,1);
+  const key = {identity:"/id"};
+  check({...key,format:"csv"},'id,label\n"A","a\nb"\nB,c\n',0);
+  check({...key,format:"tsv"},"id\tname\nA\tSENTINEL\nB\tok\n",0);
+  for(const raw of ["","[]","null",'{"id":1,"id":2}', '{"id":1}\n{"SENTINEL":', '{"id":1}\n[]']) check(key,raw,2);
+  for(const extra of [{expect:true},{bad:1},{identity:"~bad"},{required:["/x","/x"]},{split:"/s",splits:["x","x"]},
+      {splits:["x"]},{identity:"/"+"x".repeat(8192)}]) check({...key,...extra},[{id:1}],2);
+  check({...key,format:"csv"},"id,id\nA,B\n",2);
+  assert.deepEqual(readdirSync(root),["ms"]);
+});
+
 test("private command refuses malformed requests without echoing arguments", async () => {
   const { spawnSync } = await import("node:child_process");
   for (const args of [["SENTINEL"], ["--source","SENTINEL"], ["--limit","SENTINEL"], []]) {

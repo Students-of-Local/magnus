@@ -34,6 +34,8 @@ If the host supplies `ms` from this project, it accepts the same arguments as `l
 
 For a [dataset](../../docs/datasets.md), pipe approved JSON to `ms collect study/hits.jsonl --source study --rows /hits` in a trusted private directory on Unix. Use --format jsonl, csv or tsv for streaming exports. Keep the receipt. Check both exit codes, counts, partial coverage and reuse rights before sharing.
 
+For a private [coverage check](../../docs/datasets.md#check-dataset-gaps-offline), pipe a JSON line like `{"identity":"/data/id","split":"/data/partition","group":"/data/series"}` followed by all collected JSONL rows to `ms local coverage`. Carry the receipt's partial flag as `source_partial`. Exit 1 reports gaps and split overlap by record number. Exit 2 rejects input. Passing checks cannot establish completeness on their own.
+
 Before sharing a collection, [check for accidental disclosures](../../docs/local.md#check-an-export-before-sharing-it) with `ms local audit --jsonl < study/hits.jsonl`. Inspect flagged lines locally. Report line numbers and categories only. A clean result can miss secrets.
 
 For a [ZIP collection](../../docs/local.md#find-a-file-or-passage-inside-a-zip), pipe the authorized archive into `ms local archive QUERY`. Use `--names-only` to look for a filename without reading member contents. Inspect `partial` and `skipped` as well as `more` before drawing conclusions.
