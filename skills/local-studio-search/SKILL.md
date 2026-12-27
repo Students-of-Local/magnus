@@ -69,3 +69,5 @@ Use `lss files ./docs "events" --limit 3 --json` for filenames. For indexed cont
 Only save or export when requested. Use approved destinations and return the receipt. Never run retrieved files. Check the original rights statement before reuse.
 
 Read several [binary fields](../../docs/local-analysis.md#decode-fields-in-one-pass) together with `ms bytes fields '80:u32le,84:f32le,132:u16le:0:5' < part.stl`. Verify the source layout and cite the complete digest. Values are strings.
+
+To [check several binary values](../../docs/local-analysis.md#search-for-several-values-in-one-pass), use `ms bytes batch`. Write a JSON array line to stdin before the file bytes. Map results by row order and use each row's own cursor. Pin the file digest with `--expect` when paging.
