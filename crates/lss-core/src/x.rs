@@ -281,6 +281,16 @@ pub async fn fetch_thread(
     fetch_thread_with_client(&client, tweet_id_or_url, max_depth, cfg).await
 }
 
+fn parent_target(id: &str, handle: Option<&str>) -> Option<String> {
+    if !valid_post_id(id) {
+        return None;
+    }
+    Some(match handle.filter(|h| valid_handle(h)) {
+        Some(h) => format!("https://x.com/{h}/status/{id}"),
+        None => id.to_owned(),
+    })
+}
+
 pub async fn fetch_thread_with_client(
     client: &reqwest::Client,
     tweet_id_or_url: &str,
@@ -311,10 +321,10 @@ pub async fn fetch_thread_with_client(
                 chain.push(*post);
                 match next_parent {
                     Some(pid) if !pid.is_empty() && !visited.contains(&pid) => {
-                        current_target = match next_handle {
-                            Some(h) if !h.is_empty() => format!("https://x.com/{h}/status/{pid}"),
-                            _ => pid.clone(),
+                        let Some(target) = parent_target(&pid, next_handle.as_deref()) else {
+                            break;
                         };
+                        current_target = target;
                         current_id = pid;
                     }
                     _ => break,
@@ -1582,22 +1592,39 @@ fn extract_wayback_og_description(html: &str) -> Option<String> {
 // Offline compatibility helpers. Keyword search never contacts a mirror.
 pub fn parse_nitter_rss(xml: &str, limit: usize) -> Vec<XPost> {
     let mut posts = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find("<item>") {
+    let opts = roxmltree::ParsingOptions {
+        nodes_limit: 100_000,
+        ..Default::default()
+    };
+    let Ok(doc) = roxmltree::Document::parse_with_options(xml, opts) else {
+        return posts;
+    };
+    let root = doc.root_element();
+    if !root.has_tag_name("rss") {
+        return posts;
+    }
+    for item in root
+        .children()
+        .filter(|n| n.has_tag_name("channel"))
+        .flat_map(|n| n.children())
+        .filter(|n| n.has_tag_name("item"))
+    {
         if posts.len() >= limit {
             break;
         }
-        let after = &rest[start + 6..];
-        let Some(end) = after.find("</item>") else {
-            break;
+        let field = |tag: &str| {
+            let mut nodes = item
+                .children()
+                .filter(|n| n.has_tag_name(tag) && n.tag_name().namespace().is_none());
+            let node = nodes.next()?;
+            if nodes.next().is_some() || node.children().any(|c| !c.is_text()) {
+                return None;
+            }
+            Some(node.children().filter_map(|n| n.text()).collect::<String>())
         };
-        let block = &after[..end];
-        rest = &after[end + 7..];
-
-        let link = extract_tag(block, "link").unwrap_or_default();
-        let desc = extract_tag(block, "description").unwrap_or_default();
-        let clean = strip_simple_html_tags(&desc.replace("<![CDATA[", "").replace("]]>", ""));
-        let pub_date = extract_tag(block, "pubDate");
+        let Some(link) = field("link") else { continue };
+        let clean = strip_simple_html_tags(&field("description").unwrap_or_default());
+        let pub_date = field("pubDate");
         // The permalink, not a creator label, supplies the canonical handle.
         let Some((handle, id)) = post_parts(&link) else {
             continue;
@@ -1807,14 +1834,6 @@ fn pick_best_video_variant_from_array(variants_val: Option<&Value>) -> Option<St
         .map(String::from)
 }
 
-fn extract_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let s = xml.find(&open)? + open.len();
-    let e = xml[s..].find(&close)? + s;
-    Some(xml[s..e].trim().to_string())
-}
-
 /// Parse the literal path before a URL parser can collapse dot segments.
 /// Tracking parameters and fragments never select or override a post.
 pub(crate) fn social_path(input: &str) -> Option<(String, Vec<&str>)> {
@@ -1854,13 +1873,18 @@ pub(crate) fn social_path(input: &str) -> Option<(String, Vec<&str>)> {
     Some((host.to_ascii_lowercase(), parts))
 }
 
+fn valid_post_id(id: &str) -> bool {
+    id.len() <= 20
+        && id.bytes().all(|b| b.is_ascii_digit())
+        && id.parse::<u64>().is_ok_and(|n| n > 0)
+}
+
+fn valid_handle(user: &str) -> bool {
+    (1..=15).contains(&user.len()) && user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
 fn post_parts(input: &str) -> Option<(Option<String>, String)> {
-    let valid = |id: &str| {
-        id.len() <= 20
-            && id.bytes().all(|b| b.is_ascii_digit())
-            && id.parse::<u64>().is_ok_and(|n| n > 0)
-    };
-    if valid(input.trim()) {
+    if valid_post_id(input.trim()) {
         return Some((None, input.trim().to_owned()));
     }
     let (host, path) = social_path(input)?;
@@ -1886,16 +1910,14 @@ fn post_parts(input: &str) -> Option<(Option<String>, String)> {
         }
         [user, "status" | "statuses", id] => {
             let user = user.strip_prefix('@').unwrap_or(user);
-            if !(1..=15).contains(&user.len())
-                || !user.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            {
+            if !valid_handle(user) {
                 return None;
             }
             (Some(user.to_owned()), *id)
         }
         _ => return None,
     };
-    valid(id).then(|| (user, id.to_owned()))
+    valid_post_id(id).then(|| (user, id.to_owned()))
 }
 
 pub fn extract_tweet_id(input: &str) -> Option<String> {
@@ -2270,8 +2292,41 @@ mod tests {
     }
 
     #[test]
+    fn feed_links_must_belong_to_the_item() {
+        for link in [
+            "<link>https://external.invalid/story</link>",
+            "",
+            "<link>https://x.com/a/status/3</link><link>https://x.com/b/status/4</link>",
+        ] {
+            let xml = format!(
+                "<rss><channel><item><description><![CDATA[Hello <link>https://x.com/demo/status/20</link>]]></description>{link}</item></channel></rss>"
+            );
+            assert!(parse_nitter_rss(&xml, 1).is_empty());
+        }
+    }
+
+    #[test]
+    fn parent_handle_never_changes_parent_identity() {
+        for hint in [
+            "demo/status/20?x=",
+            "demo/status/20?",
+            "../other",
+            "demo/status/20#",
+            "user",
+        ] {
+            let target = parent_target("21", Some(hint)).unwrap();
+            assert_eq!(extract_tweet_id(&target).as_deref(), Some("21"));
+        }
+        assert!(parent_target("https://x.com/demo/status/20", None).is_none());
+        assert_eq!(
+            parent_target("21", Some("user")).unwrap(),
+            "https://x.com/user/status/21"
+        );
+    }
+
+    #[test]
     fn parses_nitter_rss_cleanly() {
-        let xml = r#"<rss><channel><item><title>Note</title><dc:creator>@alice</dc:creator><description><![CDATA[<p>Hello &amp; welcome</p>]]></description><link>https://x.com/alice/status/1900000000000000123#m</link><pubDate>Tue, 01 Dec 2026 12:00:00 GMT</pubDate></item></channel></rss>"#;
+        let xml = r#"<rss xmlns:dc="http://purl.org/dc/elements/1.1/"><channel><item><title>Note</title><dc:creator>@alice</dc:creator><description><![CDATA[<p>Hello &amp; welcome</p>]]></description><link>https://x.com/alice/status/1900000000000000123#m</link><pubDate>Tue, 01 Dec 2026 12:00:00 GMT</pubDate></item></channel></rss>"#;
         for fake in ["xcancel.com", "external.invalid"] {
             assert!(parse_nitter_rss(&xml.replace("x.com", fake), 5).is_empty());
         }
@@ -2415,7 +2470,10 @@ mod rejected_links {
         )
         .await
         .unwrap_err();
-        for error in [x, reddit] {
+        let thread = fetch_thread_with_client(&client, rejected, 1, &cfg)
+            .await
+            .unwrap_err();
+        for error in [x, reddit, thread] {
             assert!(matches!(error, LssError::InvalidArgument { .. }));
             assert!(!error.to_string().contains("private-marker"));
         }
