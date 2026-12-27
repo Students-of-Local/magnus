@@ -185,6 +185,24 @@ pub async fn fetch_via_browser_escalation_with_transport(
             "rendering is unavailable on private routes. Remove --browser to read the page with native HTTP".into(),
         ));
     }
+    // Callers may use the renderer directly, including on trusted local
+    // networks. Authority credentials never belong in a renderer payload.
+    let invalid = || {
+        LssError::Config(
+            "rendering requires an allowed HTTP(S) page without embedded credentials".into(),
+        )
+    };
+    let target =
+        crate::security::validate_url_syntax(url, net.allow_private_urls).map_err(|_| invalid())?;
+    if !target.username().is_empty()
+        || target.password().is_some()
+        || target
+            .host_str()
+            .is_some_and(|host| host.trim_end_matches('.').ends_with(".onion"))
+    {
+        return Err(invalid());
+    }
+    let url = target.as_str();
     let direct = proxy_url.is_none();
     if let Some(raw) = proxy_url {
         // The only proxy-capable tier is local Chromium, whose command
@@ -307,7 +325,7 @@ async fn renderer_body(
         .send()
         .await
         .map_err(|_| fail("renderer request failed"))?;
-    if resp.status() != reqwest::StatusCode::OK
+    if !matches!(resp.status().as_u16(), 200 | 201 | 203)
         || resp.headers().contains_key(reqwest::header::CONTENT_RANGE)
     {
         return Err(fail(&format!(
@@ -545,6 +563,25 @@ mod tests {
             auto_detect_local: false,
             ..Default::default()
         };
+        for url in [
+            "https://user:target-value@example.org/",
+            "file:///target-value",
+            "http://private.onion./?target-value",
+            "http://user:target-value@127.0.0.1/",
+        ] {
+            let allowed = NetworkConfig {
+                allow_private_urls: true,
+                ..net.clone()
+            };
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                fetch_via_browser_escalation(url, &cfg, &allowed),
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+            assert!(matches!(error, LssError::Config(_)) && !error.to_string().contains("value"));
+        }
         for (private, proxy) in [
             (true, None),
             (true, Some("socks5h://127.0.0.1:9050")),
@@ -564,31 +601,34 @@ mod tests {
 
         for browserless in [false, true] {
             for (expected, reply) in [
+                (Some("abcd"), b"203 Non-Authoritative Information\r\nContent-Length: 4\r\n\r\nabcd".to_vec()),
+                (None, b"200 OK\r\nContent-Length: 1\r\n\r\n\xff".to_vec()),
+                (None, b"200 OK\r\nContent-Range: bytes 0-1/4\r\nContent-Length: 2\r\n\r\nab".to_vec()),
                 (
                     Some("abcd"),
-                    "200 OK\r\nContent-Length: 4\r\n\r\nabcd".to_string(),
+                    b"200 OK\r\nContent-Length: 4\r\n\r\nabcd".to_vec(),
                 ),
-                (None, "200 OK\r\nContent-Length: 5\r\n\r\nabcde".to_string()),
+                (None, b"200 OK\r\nContent-Length: 5\r\n\r\nabcde".to_vec()),
                 (
                     Some("abcd"),
-                    "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n"
-                        .to_string(),
+                    b"200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n2\r\ncd\r\n0\r\n\r\n"
+                        .to_vec(),
                 ),
                 (
                     None,
-                    "200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n"
-                        .to_string(),
+                    b"200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n3\r\ncde\r\n0\r\n\r\n"
+                        .to_vec(),
                 ),
-                (None, "200 OK\r\nContent-Length: 4\r\n\r\nab".to_string()),
+                (None, b"200 OK\r\nContent-Length: 4\r\n\r\nab".to_vec()),
                 (
                     None,
-                    "206 Partial Content\r\nContent-Length: 2\r\n\r\nab".to_string(),
+                    b"206 Partial Content\r\nContent-Length: 2\r\n\r\nab".to_vec(),
                 ),
                 (
                     None,
                     format!(
                         "307 Redirect\r\nLocation: http://{sink}/elsewhere\r\nContent-Length: 0\r\n\r\n"
-                    ),
+                    ).into_bytes(),
                 ),
             ] {
                 let service = async {
@@ -606,7 +646,7 @@ mod tests {
                         }
                     }
                     conn.read_exact(&mut vec![0; length]).await.unwrap();
-                    conn.write_all(format!("HTTP/1.1 {reply}").as_bytes())
+                    conn.write_all(&[&b"HTTP/1.1 "[..], &reply].concat())
                         .await
                         .unwrap();
                 };
@@ -624,7 +664,12 @@ mod tests {
                 .unwrap();
                 match expected {
                     Some(text) => assert_eq!(result.unwrap(), text),
-                    None => assert!(!format!("{:?}", result.unwrap_err()).contains("value")),
+                    None => {
+                        let message = result.unwrap_err().to_string();
+                        assert!(!message.contains("value"));
+                        if reply.ends_with(&[0xff]) { assert!(message.contains("invalid UTF-8")); }
+                        if reply.starts_with(b"200 OK\r\nContent-Range") { assert!(message.contains("complete page")); }
+                    }
                 }
             }
         }
@@ -654,6 +699,11 @@ mod tests {
             private_mode: true,
             ..Default::default()
         };
+        assert!(
+            fetch_via_browser_escalation("https://user:secret@example.org/", &cfg, &net)
+                .await
+                .is_err()
+        );
         for (n, proxy, private) in [
             (&net, None, true),
             (&net, Some("socks5h://127.0.0.1:9050"), true),
