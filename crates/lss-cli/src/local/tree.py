@@ -130,6 +130,7 @@ def features(rows, report, sources):
                 require(place["text"].strip())
             except ValueError:
                 report["unmapped"] += 1
+                report["conflicts"] += int("conflict" in coords)
                 continue
             prop = dict(latitude_text=coords["LATI"], longitude_text=coords["LONG"],
                         record=place["record"], name=place["text"], line=place["lines"][0],
@@ -141,7 +142,7 @@ def features(rows, report, sources):
             yield dict(type="Feature", geometry=dict(type="Point", coordinates=[lon, lat]), properties=prop)
 
     places, date, coverage = [], None, None
-    report["unmapped"] = 0
+    report.update(unmapped=0, conflicts=0)
     depth = 3 if sources else 2
     for field in rows:
         path = field["path"].split(".")
@@ -167,8 +168,19 @@ def features(rows, report, sources):
 
 
 def words(s):
-    text = "".join(c for c in unicodedata.normalize("NFKD", s.casefold()) if not unicodedata.combining(c))
-    return " " + " ".join(re.findall(r"[^\W_]+", text)) + " "
+    if s.isascii():
+        return " " + " ".join(re.findall(r"[a-z0-9]+", s.lower())) + " "
+    out = [" "]
+    for c in unicodedata.normalize("NFKD", s.casefold()):
+        if c.isalnum():
+            out.append(c)
+        elif unicodedata.category(c).startswith("M"):
+            # Spacing vowel signs and other attached marks belong to the word.
+            if out[-1] != " " and not unicodedata.combining(c):
+                out.append(c)
+        elif out[-1] != " ":
+            out.append(" ")
+    return " " + "".join(out).strip() + " "
 
 
 def encode(obj):

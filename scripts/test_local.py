@@ -146,6 +146,10 @@ def check_files(d, root, binary, private):
         assert tree(data, "zoe", "--after", "4")["hits"][0]["record"] == "@I2@"
     assert tree(raw, "dockyard on")["hits"][0]["lines"] == [17, 19]
     assert not tree(raw, "ava")["hits"]
+    indic = ged.replace("Zoë /Ávila/", "किरण").encode()
+    assert tree(indic, "किरण")["matched"] == 1 and not tree(indic, "रण")["hits"]
+    assert not tree(indic, "क")["hits"]
+    tree(indic, "ि", fail=True)
     refs = tree(raw, "--record", "@I1@")["hits"]
     assert [h["target"] for h in refs if h.get("resolved")] == ["@F1@", "@S1@"]
     assert not tree(raw, "--record", "@I2@", "F2")["hits"][0]["resolved"]
@@ -158,10 +162,11 @@ def check_files(d, root, binary, private):
     assert a["properties"]["kind"] == "BIRT" and a["properties"]["line"] == 6
     assert tree(raw, "Village", "--map")["features"] == [b]
     conflict = raw.replace(b"4 LATI N41.2", b"4 LATI N41.2\n4 LATI N42")
-    assert tree(conflict, "--map")["unmapped"] == 2
+    omitted = tree(conflict, "--map")
+    assert geo["conflicts"] == 0 and omitted["unmapped"] == 2 and omitted["conflicts"] == 1
     variant = tree(raw.replace(b"Vila", b"Village"), "Village", "--map")
     assert len(variant["features"]) == 2 and variant["unmapped"] == 1
-    assert tree(raw.replace(b"N41.2", b"N90.00000000000000001"), "--map")["unmapped"] == 2
+    assert tree(raw.replace(b"N41.2", b"N90.000000000000001"), "--map")["unmapped"] == 2
     assert tree(raw.replace(b" /", b"\xc2\xa0/"), "zoe avila")["matched"] == 2
     tree(raw, "/ \u0301", fail=True)
     coverage = raw.replace(b"0 TRLR", (b"1 DATA\n2 EVEN BIRT, DEAT\n3 DATE FROM 1701 TO 1800\n"
@@ -171,12 +176,29 @@ def check_files(d, root, binary, private):
         kind="source", latitude_text="N23", longitude_text="W8.2", record_line=31, date="FROM 1701 TO 1800", event_types="BIRT, DEAT")
     assert tree(coverage, "--map")["features"] == [a, b]
     tree(coverage, "--source-map", "--map", fail=True)
+    two = coverage.replace(b"0 TRLR", (b"3 PLAC Harbor\n4 MAP\n5 LATI N25\n5 LONG E1\n0 SOUR\n"
+        b"1 DATA\n2 EVEN BURI\n3 PLAC Park\n4 MAP\n5 LATI N11\n5 LONG E2\n0 TRLR"))
+    later = tree(two, "--source-map", "--limit", "1", "--after", "36")
+    harbor, = later["features"]
+    assert later["matched"] == 3 and later["next"] == 42
+    assert harbor["properties"]["event_types"] == "MARR" and harbor["properties"]["date"] == "1899"
+    park, = tree(two, "--source-map", "--after", str(later["next"]))["features"]
+    assert park["properties"] == dict(record=None, name="Park", line=49,
+        kind="source", latitude_text="N11", longitude_text="E2", record_line=46, event_types="BURI")
+    doubled = tree(two.replace(b"5 LONG E2", b"5 LONG E2\n5 LONG W3"), "--source-map")
+    assert doubled["unmapped"] == doubled["conflicts"] == 1 and doubled["features"] == [source, harbor]
     for bad in (raw[:-7], raw+b"0 TRLR\n", raw.replace(b"@I2@", b"@I1@"),
                 raw.replace(b"1 TITL", b"4 TITL"), raw.replace(b"UTF-8", b"ANSEL"),
                 raw.replace(b"ledger", b"PRIVATE\x00"), raw.replace(b"ledger", b"\xff"),
                 gedzip(raw, "GEDCOM.GED"), gedzip(raw, "./gedcom.ged"), gedzip(raw)[:-1],
                 gedzip(b"x"*(32*1024**2+1))):
         tree(bad, "avila", "--limit", "1", fail=True)
+    disguised = bytearray(gedzip(b"x"*(32*1024**2+1)))
+    for pos in (22, disguised.index(b"PK\x01\x02")+24):
+        disguised[pos:pos+4] = len(raw).to_bytes(4, "little")
+    tree(disguised, "avila", fail=True)
+    tree(gedzip(raw, *map(str, range(4096))), "avila", fail=True)
+    tree(gedzip(raw, *(str(i)+"x"*1024 for i in range(1000))), "avila", fail=True)
     tree(raw, fail=True)
     tree(raw, "--record", "PRIVATE", fail=True)
     for pos, bit in ((6, 1), (8, 8), (14, 1), (18, 1), (22, 1)):
