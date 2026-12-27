@@ -1,6 +1,5 @@
 use serde_json::json;
-use std::path::PathBuf;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::process::Command;
 
 use crate::config::{BrowserConfig, NetworkConfig};
@@ -110,7 +109,7 @@ pub fn find_local_chromium_binary() -> Option<String> {
     {
         for env_key in ["PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"] {
             if let Some(root) = std::env::var_os(env_key) {
-                let base = PathBuf::from(root);
+                let base = std::path::PathBuf::from(root);
                 for rel in [
                     r"Google\Chrome\Application\chrome.exe",
                     r"Microsoft\Edge\Application\msedge.exe",
@@ -226,20 +225,19 @@ pub async fn fetch_via_browser_escalation_with_transport(
             .as_deref()
             .filter(|s| !s.is_empty())
     {
-        let text = fetch_via_local_studio_use(url, bin, net.timeout_secs).await?;
+        let text = fetch_via_local_studio_use(url, bin, net).await?;
         return Ok(Some((text, cli_kind(bin).to_string())));
     }
 
     if let Some(bin) = automatic_lsu(browser_cfg, !direct, find_in_path)
-        && let Ok(html) = fetch_via_local_studio_use(url, &bin, net.timeout_secs).await
+        && let Ok(html) = fetch_via_local_studio_use(url, &bin, net).await
         && !html.trim().is_empty()
     {
         return Ok(Some((html, "local_studio_use".into())));
     }
 
     if let Some(chrome) = chromium(browser_cfg)
-        && let Ok(html) =
-            fetch_via_headless_chromium(url, &chrome, proxy_url, net.timeout_secs).await
+        && let Ok(html) = fetch_via_headless_chromium(url, &chrome, proxy_url, net).await
         && html.len() > 200
     {
         return Ok(Some((html, "headless_chromium".to_string())));
@@ -339,28 +337,28 @@ async fn fetch_via_headless_chromium(
     target_url: &str,
     chrome_bin: &str,
     proxy_url: Option<&str>,
-    timeout_secs: u64,
+    net: &NetworkConfig,
 ) -> Result<String> {
-    // Ephemeral isolated profile directory (always deleted when done; never touches user browser profiles).
-    // Prefer short `/tmp/lss-c-...` on Unix so Chromium's AF_UNIX SingletonSocket never exceeds the 108-byte sun_path limit
-    // inside deeply nested TMPDIR / XDG_RUNTIME_DIR agent sandboxes.
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0);
-    let base_tmp = if cfg!(unix) && std::path::Path::new("/tmp").is_dir() {
-        PathBuf::from("/tmp")
+    // Chromium needs a short profile path for its Unix socket.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("lss-c-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let profile = if cfg!(unix) && std::path::Path::new("/tmp").is_dir() {
+        builder.tempdir_in("/tmp")
     } else {
-        std::env::temp_dir()
-    };
-    let profile_dir: PathBuf = base_tmp.join(format!("lss-c-{}-{nonce:x}", std::process::id()));
-    let _ = std::fs::create_dir_all(&profile_dir);
-
+        builder.tempdir()
+    }
+    .map_err(|_| LssError::Config("could not isolate renderer profile".into()))?;
+    let profile_dir = profile.path();
     let mut cmd = Command::new(chrome_bin);
     #[cfg(unix)]
     {
-        cmd.env("TMPDIR", &profile_dir);
-        cmd.env("XDG_RUNTIME_DIR", &profile_dir);
+        cmd.env("TMPDIR", profile_dir);
+        cmd.env("XDG_RUNTIME_DIR", profile_dir);
     }
     cmd.args([
         "--headless=new",
@@ -385,42 +383,58 @@ async fn fetch_via_headless_chromium(
         cmd.arg(format!("--proxy-server={normalized}"));
     }
     cmd.arg(target_url);
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::null());
+    renderer_process(
+        &mut cmd,
+        "headless_chromium",
+        net.timeout_secs.clamp(8, 25),
+        net.max_body_bytes,
+    )
+    .await
+}
 
-    let child = cmd.spawn().map_err(|e| {
-        let _ = std::fs::remove_dir_all(&profile_dir);
-        LssError::ToolMissing {
-            tool: chrome_bin.to_string(),
-            hint: format!("failed to spawn headless Chromium ({e})"),
-        }
-    })?;
-
-    let wait_budget = Duration::from_secs(timeout_secs.clamp(8, 25));
-    let res = tokio::time::timeout(wait_budget, child.wait_with_output()).await;
-    let _ = std::fs::remove_dir_all(&profile_dir);
-
-    let output = res
-        .map_err(|_| LssError::Upstream {
-            provider: "headless_chromium".to_string(),
-            message: format!(
-                "headless Chromium timed out after {}s",
-                wait_budget.as_secs()
-            ),
-        })?
-        .map_err(|e| LssError::Upstream {
-            provider: "headless_chromium".to_string(),
-            message: e.to_string(),
+async fn renderer_process(
+    command: &mut Command,
+    provider: &str,
+    seconds: u64,
+    limit: usize,
+) -> Result<String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+    let fail = |detail: &str| LssError::Upstream {
+        provider: provider.into(),
+        message: detail.into(),
+    };
+    let mut child = command
+        .kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| LssError::ToolMissing {
+            tool: provider.into(),
+            hint: "check the configured renderer".into(),
         })?;
-
-    if !output.status.success() && output.stdout.is_empty() {
-        return Err(LssError::Upstream {
-            provider: "headless_chromium".to_string(),
-            message: format!("headless Chromium exited {}", output.status),
-        });
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| fail("missing renderer output"))?;
+    let response = async {
+        let mut bytes = Vec::new();
+        pipe.take((limit as u64).saturating_add(1))
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| fail("incomplete renderer output"))?;
+        if bytes.len() > limit {
+            return Err(fail("renderer response exceeds the page byte limit"));
+        }
+        if !child.wait().await.is_ok_and(|status| status.success()) {
+            return Err(fail("renderer did not finish successfully"));
+        }
+        String::from_utf8(bytes).map_err(|_| fail("invalid UTF-8 in renderer output"))
+    };
+    tokio::time::timeout(Duration::from_secs(seconds), response)
+        .await
+        .map_err(|_| fail("renderer timed out"))?
 }
 
 async fn fetch_via_custom_renderer(
@@ -451,7 +465,7 @@ async fn fetch_via_custom_renderer(
 async fn fetch_via_local_studio_use(
     target_url: &str,
     bin: &str,
-    timeout_secs: u64,
+    net: &NetworkConfig,
 ) -> Result<String> {
     let base = std::path::Path::new(bin)
         .file_name()
@@ -462,7 +476,7 @@ async fn fetch_via_local_studio_use(
     if is_lsu(bin) {
         // The extractor expects the rendered DOM, including links, structure and metadata.
         // Keep the URL out of the script even when it contains quotes or newlines.
-        let budget = timeout_secs.max(15).saturating_sub(2).min(3600) * 1000;
+        let budget = net.timeout_secs.max(15).saturating_sub(2).min(3600) * 1000;
         let script = format!(
             "return await withTab(process.env.LSS_RENDER_TARGET, p => p.eval({}))",
             serde_json::to_string(include_str!("settle.js")).unwrap()
@@ -479,42 +493,38 @@ async fn fetch_via_local_studio_use(
     } else {
         command.args(["read", target_url]);
     }
-    let child = command.kill_on_drop(true)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| LssError::ToolMissing {
-            tool: bin.to_string(),
-            hint: format!("could not launch Local Studio Use CLI ({e}); install Students-of-Local/local-studio-use"),
-        })?;
-
-    let output = tokio::time::timeout(
-        Duration::from_secs(timeout_secs.max(15)),
-        child.wait_with_output(),
+    renderer_process(
+        &mut command,
+        "local-studio-use",
+        net.timeout_secs.max(15),
+        net.max_body_bytes,
     )
     .await
-    .map_err(|_| LssError::Upstream {
-        provider: "local-studio-use".to_string(),
-        message: format!("timed out waiting for {base} read"),
-    })?
-    .map_err(|e| LssError::Upstream {
-        provider: "local-studio-use".to_string(),
-        message: e.to_string(),
-    })?;
-
-    if !output.status.success() {
-        return Err(LssError::Upstream {
-            provider: "local-studio-use".to_string(),
-            message: format!("{base} exited {}", output.status),
-        });
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_renderers_reject_partial_or_unbounded_output() {
+        for (script, ok) in [
+            ("printf view", true),
+            ("printf views", false),
+            ("printf view; exit 1", false),
+            ("printf '\\377'", false),
+        ] {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]);
+            let result = renderer_process(&mut command, "fixture", 4, 4).await;
+            if ok {
+                assert_eq!(result.unwrap(), "view");
+            } else {
+                assert!(!result.unwrap_err().to_string().contains("view"));
+            }
+        }
+    }
 
     #[tokio::test]
     async fn renderer_http_refuses_disclosure_redirects_and_partial_bodies() {
@@ -785,7 +795,7 @@ printf '<main><h1>Title</h1><a href="/more">Read</a></main>'
         let html = fetch_via_local_studio_use(
             "https://example.org/unique-marker?x='",
             bin.to_str().unwrap(),
-            15,
+            &NetworkConfig::default(),
         )
         .await
         .unwrap();
