@@ -911,7 +911,7 @@ fn data_attributes_can_be_long_without_becoming_visible_or_relaxing_other_tags()
             format!("{div}<script>{attr}</script>"),
             format!("<div data-props='earlier'{attr}>"),
             format!("<div title=\"{blob}\">"),
-            format!("<p data-props=\"msProbeA0\">{div}"),
+            format!("<p data-props=\"msProbe00\">{div}"),
             format!("<div{attr}{}>", " a".repeat(2000)),
         ] {
             let bad = invoke(binary, &["page"], rejected.as_bytes());
@@ -921,4 +921,56 @@ fn data_attributes_can_be_long_without_becoming_visible_or_relaxing_other_tags()
             assert!(error.get("hits").is_none() && !error.to_string().contains("PRIVATE"));
         }
     }
+}
+
+#[test]
+fn page_probes_preserve_control_budgets_and_match_only_whole_markers() {
+    let page = |s: &str| {
+        let out = invoke(MS, &["page"], s.as_bytes());
+        assert!(out.stderr.is_empty());
+        let mut value: Value = serde_json::from_slice(&out.stdout).unwrap();
+        if out.status.success() {
+            value.as_object_mut().unwrap().remove("sha256");
+            Some(value)
+        } else {
+            assert_eq!(value["ok"], false);
+            assert!(value.get("hits").is_none());
+            None
+        }
+    };
+    for (offset, allowed) in [(482, false), (488, true)] {
+        let tail = format!(
+            "{}<!--{}-->{}",
+            "x".repeat(offset),
+            " ".repeat(1017),
+            " ".repeat(30)
+        );
+        let control = page(&format!(r#"<div data-x=""></div>{tail}"#));
+        assert_eq!(control.is_some(), allowed);
+        let actual = format!(r#"<div data-x="{}"></div>{tail}"#, " ".repeat(4096));
+        assert_eq!(page(&actual), control);
+    }
+    let make = |n| {
+        format!(
+            r#"<div id="msProbeResults" data-x="{}">read</div>"#,
+            " ".repeat(n)
+        )
+    };
+    let control = page(&make(0)).unwrap();
+    for (n, valid) in [(4095, false), (4096, true), (262144, true), (262145, false)] {
+        assert_eq!(page(&make(n)).as_ref(), valid.then_some(&control));
+    }
+    for bait in ["msProbe00", "msProbe10", "msProbe&#48;0"] {
+        for html in [
+            format!(r#"<p data-x="{bait}">{}"#, make(4096)),
+            format!(r#"{}<p data-x="{bait}">"#, make(4096)),
+        ] {
+            assert!(page(&html).is_none());
+        }
+    }
+    let forged = format!(
+        r#"<b data-x="msProbe00"></b><i data-x="msProbe10"></i><!-- data-x="{}" -->"#,
+        " ".repeat(4096)
+    );
+    assert!(page(&forged).is_none());
 }

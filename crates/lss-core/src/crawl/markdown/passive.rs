@@ -77,14 +77,19 @@ impl Text {
             && let Some(probes) = &mut self.probes
         {
             for attr in &tag.attrs {
-                if attr.value.starts_with(PREFIX) {
-                    let Some(i) = probes.iter().position(|p| {
-                        attr.name.local.as_ref() == p.name && attr.value.as_ref() == p.marker
-                    }) else {
+                if attr.value.starts_with(PREFIX)
+                    && let Some(p) = probes.iter_mut().find(|p| {
+                        attr.value.as_ref() == p.marker || attr.value.as_ref() == p.alternate
+                    })
+                {
+                    if p.seen
+                        || attr.name.local.as_ref() != p.name
+                        || attr.value.as_ref() != p.marker
+                    {
                         self.rejected = true;
                         return TokenSinkResult::Continue;
-                    };
-                    probes.swap_remove(i);
+                    }
+                    p.seen = true;
                 }
             }
         }
@@ -324,6 +329,9 @@ const PREFIX: &str = "msProbe";
 struct Probe {
     name: String,
     marker: String,
+    alternate: String,
+    offset: usize,
+    seen: bool,
 }
 
 /// Avoid charging thousands of separators in long data-* values as potential
@@ -345,27 +353,33 @@ fn recover(html: &str) -> Option<Vec<String>> {
     if regions.is_empty() {
         return None;
     }
-    // Alphanumeric markers of equal length cannot change token boundaries.
-    // Requiring both variants rules out a marker planted in unrelated markup.
-    let probe = |letter| {
-        let mut source = String::with_capacity(html.len());
-        let mut expected = Vec::new();
-        let mut start = 0;
-        for (i, (name, range)) in regions.iter().enumerate() {
-            let marker = format!("{PREFIX}{letter}{i}");
-            source.push_str(&html[start..range.start]);
-            source.push_str(&marker);
-            expected.push(Probe {
-                name: name.to_string(),
-                marker,
-            });
-            start = range.end;
-        }
-        source.push_str(&html[start..]);
-        tokenize(&source, Some(expected)).ok()
+    // Chunk the empty-value control, then insert each marker into the
+    // tokenizer queue. Marker width must never move unrelated separators.
+    let mut control = String::with_capacity(html.len());
+    let mut start = 0;
+    let mut positions = Vec::new();
+    for (name, range) in regions {
+        control.push_str(&html[start..range.start]);
+        positions.push((name, control.len()));
+        start = range.end;
+    }
+    control.push_str(&html[start..]);
+    let probe = |digit: u8| {
+        let expected = positions
+            .iter()
+            .enumerate()
+            .map(|(i, &(name, offset))| Probe {
+                name: name.to_owned(),
+                marker: format!("{PREFIX}{digit}{i}"),
+                alternate: format!("{PREFIX}{}{i}", 1 - digit),
+                offset,
+                seen: false,
+            })
+            .collect();
+        tokenize(&control, Some(expected)).ok()
     };
-    let a = probe('A')?;
-    (a == probe('B')?).then_some(a)
+    let a = probe(0)?;
+    (a == probe(1)?).then_some(a)
 }
 
 enum Reject {
@@ -375,6 +389,13 @@ enum Reject {
 
 fn tokenize(html: &str, probes: Option<Vec<Probe>>) -> Result<Vec<String>, Reject> {
     let input = BufferQueue::default();
+    let mut markers = probes
+        .iter()
+        .flatten()
+        .map(|p| (p.offset, p.marker.clone()))
+        .collect::<Vec<_>>()
+        .into_iter()
+        .peekable();
     let parser = Tokenizer::new(
         Reader(RefCell::new(Text {
             probes,
@@ -396,7 +417,16 @@ fn tokenize(html: &str, probes: Option<Vec<Probe>>) -> Result<Vec<String>, Rejec
         if outstanding > 1024 {
             return Err(Reject::Unfinished);
         }
-        input.push_back(chunk.into());
+        let mut at = html.len() - rest.len();
+        let end = at + chunk.len();
+        while let Some((pos, marker)) = markers.next_if(|(pos, _)| *pos < end) {
+            if at < pos {
+                input.push_back(html[at..pos].into());
+            }
+            input.push_back(marker.as_str().into());
+            at = pos;
+        }
+        input.push_back(html[at..end].into());
         let _ = parser.feed(&input);
         let mut state = parser.sink.0.borrow_mut();
         if state.rejected {
@@ -410,7 +440,7 @@ fn tokenize(html: &str, probes: Option<Vec<Probe>>) -> Result<Vec<String>, Rejec
     parser.end();
     let mut text = parser.sink.0.into_inner();
     text.flush();
-    (!text.rejected && text.probes.is_none_or(|v| v.is_empty()) && input.is_empty())
+    (!text.rejected && text.probes.is_none_or(|v| v.iter().all(|p| p.seen)) && input.is_empty())
         .then_some(text.blocks)
         .ok_or(Reject::Invalid)
 }
