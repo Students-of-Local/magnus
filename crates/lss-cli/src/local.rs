@@ -61,6 +61,10 @@ sys.exit(2)
 
 pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     use clap::ValueEnum;
+    const TREE: &str = include_str!("local/tree.py");
+    const PLACES: &str = include_str!("local/places.py");
+    #[cfg(unix)]
+    let import;
     let program = match tool {
         Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
@@ -73,8 +77,18 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Math => include_str!("local/calculus.py"),
         Tool::Provenance => include_str!("local/provenance.py"),
         Tool::Audit | Tool::Traces => include_str!("local/traces.py"),
-        Tool::Tree => include_str!("local/tree.py"),
-        Tool::Places => include_str!("local/places.py"),
+        Tool::Tree => TREE,
+        // Only these two Unix imports need the GEDCOM reader in addition to SQLite.
+        #[cfg(unix)]
+        Tool::Places
+            if args
+                .first()
+                .is_some_and(|op| op == "index-tree" || op == "index-registers") =>
+        {
+            import = format!("{TREE}\n{PLACES}");
+            &import
+        }
+        Tool::Places => PLACES,
     };
     let runtime = matches!(tool, Tool::Events | Tool::Math)
         .then(|| std::env::var_os("LSS_MEDIA_PYTHON"))

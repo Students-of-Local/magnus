@@ -385,9 +385,27 @@ def parse_xml(start, end, chars, utf8=False):
     parser.Parse(b"", True)
 
 
+TREE_IMPORTS = ("index-tree", "index-registers")
+
+
+def tree_points(sources, receipt):
+    # The CLI prepends the same reader as local tree for these imports only.
+    data = sys.stdin.buffer.read(CAP+1)
+    require(len(data) <= CAP)
+    receipt.update(sha256=hashlib.sha256(data).hexdigest(), layer="registers" if sources else "events")
+    for feature in features(fields(data, set()), receipt, sources):
+        p = feature["properties"]
+        # Recheck the original decimals before a conversion can collapse two locations.
+        lat, lon = p["latitude_text"], p["longitude_text"]
+        coords = degrees([("-" if s[0] in "SW" else "") + s[1:] for s in (lat, lon)])
+        require(p["name"].strip() == p["name"])
+        yield point(p["line"], p["name"], *coords, kind=p["kind"])
+
+
 def build(path, op="index"):
     # Publish only after commit and close. A racing creator wins without being overwritten.
     private(path.parent, stat.S_ISDIR)
+    receipt = {}
     with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
         new = Path(tmp) / "index"
         with closing(sqlite3.connect(new)) as db, db:
@@ -397,7 +415,9 @@ def build(path, op="index"):
                 count = build_roads(db)
             else:
                 db.execute(SCHEMA)
-                if op in ("index-gpx", "index-kml"):
+                if op in TREE_IMPORTS:
+                    count = db.executemany(INSERT, tree_points(op == "index-registers", receipt)).rowcount
+                elif op in ("index-gpx", "index-kml"):
                     count = import_xml(db, op == "index-gpx")
                 else:
                     count = db.executemany(INSERT, geojson() if op == "index-geojson" else rows()).rowcount
@@ -405,7 +425,7 @@ def build(path, op="index"):
         new.chmod(0o600)
         require(private(new, stat.S_ISREG).st_nlink == 1)
         os.link(new, path)
-    return {"indexed": count}
+    return {"indexed": count, **receipt}
 
 
 @contextmanager
@@ -665,7 +685,7 @@ def main():
     os.umask(0o077)
     op, dest = sys.argv[1:]
     path = Path(dest).absolute()
-    if op in ("index", "index-geojson", "index-gpx", "index-kml", "roads", "trails"):
+    if op in TREE_IMPORTS or op in ("index", "index-geojson", "index-gpx", "index-kml", "roads", "trails"):
         return emit(build(path, op))
     require(op in ("find", "stream", "route", "trail"))
     source = sys.stdin.buffer

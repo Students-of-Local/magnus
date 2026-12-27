@@ -171,7 +171,9 @@ def words(s):
     if s.isascii():
         return " " + " ".join(re.findall(r"[a-z0-9]+", s.lower())) + " "
     out = [" "]
-    for c in unicodedata.normalize("NFKD", s.casefold()):
+    # Match the place index even when decomposition exposes a capital letter.
+    text = unicodedata.normalize("NFKD", s).casefold()
+    for c in unicodedata.normalize("NFD", text):
         if c.isalnum():
             out.append(c)
         elif unicodedata.category(c).startswith("M"):
@@ -247,8 +249,9 @@ def main():
     sys.stdout.buffer.write(result+b"\n")
 
 
-try:
-    main()
-except Exception:
-    print('{"error":"Check tree input, encoding, request and size limits in docs/local.md."}')
-    sys.exit(2)
+if sys.argv[0] != "lss local places":
+    try:
+        main()
+    except Exception:
+        print('{"error":"Check tree input, encoding, request and size limits in docs/local.md."}')
+        sys.exit(2)
