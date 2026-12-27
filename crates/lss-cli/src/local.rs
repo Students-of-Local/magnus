@@ -121,6 +121,10 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         args => args,
     };
     let mut cmd = Command::new(runtime);
+    if matches!(tool, Tool::Inventory) {
+        // Keep imports read-only even on a writable Python installation.
+        cmd.arg("-B");
+    }
     if matches!(tool, Tool::Coverage) {
         cmd.arg("-B");
     }

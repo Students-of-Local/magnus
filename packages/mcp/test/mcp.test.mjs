@@ -1957,12 +1957,25 @@ test("offline inventories never follow snapshot links or trust partial torrent l
   assert.equal(hit.omitted,1);
   assert.deepEqual(hit.hits,[{path:"data/train-0001.parquet",entry:"declared",declared_bytes:5}]);
   assert.equal(search(query,meta({length:3,name:"train_0001.parquet"})).count,1);
+  const exact = {...query,query:"Train-0001.parquet"};
+  const ranked = [file("a","train-0001.parquet"),file("longer","Train-0001.parquet"),file("train_0001.parquet")];
+  assert.equal(search(exact,meta({files:ranked})).hits[0].path,"data/longer/Train-0001.parquet");
+  assert.equal(search({...query,query:"TRAIN-0001.parquet"},meta({files:ranked})).hits[0].path,"data/a/train-0001.parquet");
+  const nfd = "cafe\u0301.parquet";
+  assert.equal(search({...query,query:"CAFÉ.parquet"},meta({length:1,name:nfd})).hits[0].path,nfd);
+  assert.equal(search({...query,query:nfd},meta({length:1,name:"café.parquet"})).hits[0].path,"café.parquet");
   for (const bad of [match,file("..","private"),file("Train-0001.parquet","part"),
       file("a/b"),file("a\\b"),{...file("x"),attr:"l"}, {...file("x"),length:-1}]) {
     search(query,meta({files:[...files,bad]}),true);
   }
+  // Start each malformed case with a searchable inventory and vary only one boundary.
+  const plus = suffix => meta({files}).slice(0,-1)+suffix+"e";
+  const nested = n => plus("1:zl"+"l".repeat(n)+"e".repeat(n)+"e");
+  assert.equal(search(query,nested(23)).count,1);
+  const padded = size => plus("1:z"+enc("x".repeat(size-plus("1:z4194304:").length)));
+  assert.equal(search(query,padded(4194304)).count,1);
   for (const raw of [meta({files})+"e",meta({files,pieces:"x"}),meta({files,"meta version":2}),
-      "d1:bi1e1:ai2ee","d1:ai1e1:ai2ee","l".repeat(30),"x".repeat(4194305)]) search(query,raw,true);
+      plus("1:zi1e1:yi2e"),plus("1:zi1e1:zi2e"),nested(24),padded(4194305)]) search(query,raw,true);
   const root = path.join(dir,"snap");
   mkdirSync(root);
   symlinkSync("../outside-SENTINEL",path.join(root,"train-0001.parquet"));
@@ -1973,6 +1986,9 @@ test("offline inventories never follow snapshot links or trust partial torrent l
   for (const suffix of ["","/","/."]) search({...snap,root:path.join(dir,"alias")+suffix},"",true);
   search({...snap,limit:true},"",true);
   assert.deepEqual(readdirSync(root).sort(),["loop","train-0001.parquet"]);
+  symlinkSync("../outside-SENTINEL",path.join(root,nfd));
+  const actual = readdirSync(root).find(name => name.normalize("NFC") === "café.parquet");
+  assert.deepEqual(search({...snap,query:"CAFÉ.parquet"}).hits,[{path:actual,entry:"unverified_link"}]);
 });
 
 test("private command refuses malformed requests without echoing arguments", async () => {

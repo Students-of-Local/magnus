@@ -131,8 +131,13 @@ def snapshot(root):
     yield from walk(None, root, "", 0)
 
 
+def fold(text):
+    # Compare canonically equivalent spellings without changing the reported path.
+    return ud.normalize("NFC", text.casefold())
+
+
 def words(text):
-    return re.findall(r"[^\W_]+", text.casefold())
+    return re.findall(r"[^\W_]+", fold(text))
 
 
 def inventory():
@@ -155,7 +160,7 @@ def inventory():
             sys.exit(2)
         rows = snapshot(req["root"])
     matched = 0
-    folded = query.strip().casefold()
+    folded = fold(query.strip())
 
     def ranked():
         nonlocal matched
@@ -165,7 +170,7 @@ def inventory():
             if not in_name and not terms.issubset(words(name)):
                 continue
             matched += 1
-            yield (base != query.strip(), base.casefold() != folded, not in_name, len(name), name, entry, size)
+            yield (base != query.strip(), fold(base) != folded, not in_name, len(name), name, entry, size)
 
     hits = []
     used = 0

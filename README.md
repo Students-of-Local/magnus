@@ -358,7 +358,7 @@ printf '%s\n' '{"kind":"snapshot","root":"./snapshot","query":"train_00001 parqu
 { printf '%s\n' '{"kind":"torrent","query":"train_00001 parquet"}'; cat dataset.torrent; } | ms local inventory
 ```
 
-Pipe the request from your agent for private names. Literal shell examples can enter shell history. Both commands take one UTF-8 JSON line of up to 4 KiB and require Python 3.11+. Use 1 to 12 whole words. Spaces, hyphens and underscores separate words. Exact filenames win. `count` is the number returned and `omitted` counts additional matches. Results stop at 32 KiB or the requested limit (1 to 50).
+Pipe the request from your agent for private names. Literal shell examples can enter shell history. Both commands take one UTF-8 JSON line of up to 4 KiB and require Python 3.11+. Use 1 to 12 whole words. Spaces, hyphens and underscores separate words. Exact filenames win. Accented names match across composed and decomposed Unicode spellings. Results preserve the original name. `count` is the number returned and `omitted` counts additional matches. Results stop at 32 KiB or the requested limit (1 to 50).
 
 For a [v1 torrent](https://www.bittorrent.org/beps/bep_0003.html), append the original binary metadata after the newline. No tracker requests, swarm connection or payload download occur. File sizes are declarations. The reader checks structure and piece count. It cannot confirm authenticity, safety or reuse rights. Verify against a trusted publisher separately.
 
