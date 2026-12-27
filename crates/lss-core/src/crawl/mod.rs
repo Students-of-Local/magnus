@@ -145,13 +145,8 @@ async fn read_page(
     opts: &ScrapeOptions,
     started: Instant,
 ) -> Result<ScrapeResult> {
-    let recover = || recovery::page(validated, &transport, cfg, opts, started, recovery::ARCHIVE);
-    let chosen_proxy = transport.proxy_url.clone();
-    let client = build_client_with_privacy(
-        &cfg.network,
-        chosen_proxy.as_deref(),
-        transport.private_mode,
-    )?;
+    let chosen_proxy = transport.proxy_url.as_deref();
+    let client = build_client_with_privacy(&cfg.network, chosen_proxy, transport.private_mode)?;
 
     // Optional direct browser mode when requested.
     if opts.use_browser
@@ -159,7 +154,7 @@ async fn read_page(
             validated.as_str(),
             &cfg.browser,
             &cfg.network,
-            chosen_proxy.as_deref(),
+            chosen_proxy,
             transport.private_mode,
         )
         .await?
@@ -189,27 +184,38 @@ async fn read_page(
     )
     .await;
 
+    if let (Some(proxy), Some(pool)) = (chosen_proxy, proxy_pool) {
+        let success = fetch_res.as_ref().is_ok_and(|body| body.status < 500);
+        let elapsed = fetch_res
+            .is_ok()
+            .then(|| started.elapsed().as_millis() as u64);
+        pool.report(proxy, success, elapsed).await;
+    }
+    finish_read(
+        validated,
+        &transport,
+        cfg,
+        opts,
+        started,
+        fetch_res,
+        recovery::ARCHIVE,
+    )
+    .await
+}
+
+async fn finish_read(
+    validated: &Url,
+    transport: &ResolvedTransport,
+    cfg: &Config,
+    opts: &ScrapeOptions,
+    started: Instant,
+    fetch_res: Result<crate::http::FetchedBody>,
+    archive: &str,
+) -> Result<ScrapeResult> {
+    let recover = || recovery::page(validated, transport, cfg, opts, started, archive);
     let fetched = match fetch_res {
-        Ok(body) => {
-            if let Some(p) = chosen_proxy.as_deref()
-                && let Some(pool) = proxy_pool
-            {
-                pool.report(
-                    p,
-                    body.status < 500,
-                    Some(started.elapsed().as_millis() as u64),
-                )
-                .await;
-            }
-            body
-        }
+        Ok(body) => body,
         Err(err) => {
-            if let Some(p) = chosen_proxy.as_deref()
-                && let Some(pool) = proxy_pool
-            {
-                pool.report(p, false, None).await;
-            }
-            // Try Wayback Machine snapshot recovery if enabled and direct fetch failed.
             if let Some(archived) = recover().await {
                 return Ok(archived);
             }
@@ -337,7 +343,7 @@ async fn read_page(
         product: extracted.product,
         fetch_tier: if transport.via_tor {
             "rust_http_tor_socks5h".to_string()
-        } else if chosen_proxy.is_some() {
+        } else if transport.proxy_url.is_some() {
             "rust_http_proxy".to_string()
         } else {
             "rust_http_direct".to_string()

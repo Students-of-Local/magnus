@@ -17,6 +17,15 @@ fn eligible(page: &Url) -> bool {
         return false;
     };
     name.contains('.')
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
         && !name.ends_with('.')
         && !matches!(
             name.rsplit('.').next(),
@@ -71,7 +80,20 @@ pub(super) async fn page(
     let stamp = capture(&rows, target)?;
     // Never use an untrusted CDX field as the next request's destination.
     let snapshot = Url::parse(&format!("{service}/web/{stamp}id_/{target}")).ok()?;
-    let (mime, html) = read(&client, &snapshot, net.max_body_bytes.min(PAGE_CAP)).await?;
+    let (headers, html) = read(&client, &snapshot, net.max_body_bytes.min(PAGE_CAP)).await?;
+    verify_replay(&headers, target, &stamp)?;
+    let mut types = headers.get_all(header::CONTENT_TYPE).iter();
+    let mime = types
+        .next()?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()?
+        .trim()
+        .to_ascii_lowercase();
+    if types.next().is_some() {
+        return None;
+    }
     if !matches!(mime.as_str(), "text/html" | "application/xhtml+xml") || html.trim().is_empty() {
         return None;
     }
@@ -98,6 +120,7 @@ fn capture(rows: &str, target: &Url) -> Option<String> {
         || status != "200"
         || stamp.len() != 14
         || !stamp.bytes().all(|b| b.is_ascii_digit())
+        || &stamp[12..] >= "60"
     {
         return None;
     }
@@ -105,7 +128,73 @@ fn capture(rows: &str, target: &Url) -> Option<String> {
     (stamp.as_str() >= "19960101000000" && when <= Utc::now().naive_utc()).then_some(stamp)
 }
 
-async fn read(client: &Client, url: &Url, cap: usize) -> Option<(String, String)> {
+// RFC 7089 gives a replay both a capture time and a link to its original.
+// Accept a conservative subset of Link syntax. Quoted dates can contain commas.
+fn verify_replay(headers: &header::HeaderMap, target: &Url, stamp: &str) -> Option<()> {
+    use std::sync::LazyLock;
+    static PARAM: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"^;\s*([\w.-]+)\s*=\s*(?:"([^"\\]*)"|([\w.-]+))"#).unwrap()
+    });
+    let when = NaiveDateTime::parse_from_str(stamp, "%Y%m%d%H%M%S").ok()?;
+    let mut dates = headers.get_all("memento-datetime").iter();
+    if dates.next()?.to_str().ok()? != when.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+        || dates.next().is_some()
+    {
+        return None;
+    }
+    for name in [
+        "original-url",
+        "x-original-url",
+        "x-archive-orig-url",
+        "x-archive-original-url",
+    ] {
+        if headers.get_all(name).iter().any(|v| v != target.as_str()) {
+            return None;
+        }
+    }
+    let mut original = false;
+    for link in headers.get_all(header::LINK) {
+        let mut value = link.to_str().ok()?.trim();
+        loop {
+            let (href, tail) = value.strip_prefix('<')?.split_once('>')?;
+            if href.contains('<') {
+                return None;
+            }
+            value = tail.trim_start();
+            let mut rel = None;
+            while value.starts_with(';') {
+                let cap = PARAM.captures(value)?;
+                if cap[1].eq_ignore_ascii_case("anchor") {
+                    return None;
+                }
+                if cap[1].eq_ignore_ascii_case("rel") {
+                    if rel.is_some() {
+                        return None;
+                    }
+                    rel = cap.get(2).or_else(|| cap.get(3));
+                }
+                value = value[cap.get(0)?.end()..].trim_start();
+            }
+            if rel?
+                .as_str()
+                .split_ascii_whitespace()
+                .any(|r| r.eq_ignore_ascii_case("original"))
+            {
+                if href != target.as_str() {
+                    return None;
+                }
+                original = true;
+            }
+            if value.is_empty() {
+                break;
+            }
+            value = value.strip_prefix(',')?.trim_start();
+        }
+    }
+    original.then_some(())
+}
+
+async fn read(client: &Client, url: &Url, cap: usize) -> Option<(header::HeaderMap, String)> {
     pace_url(
         url.as_str(),
         Duration::from_millis(100),
@@ -122,15 +211,6 @@ async fn read(client: &Client, url: &Url, cap: usize) -> Option<(String, String)
     {
         return None;
     }
-    let mime = resp
-        .headers()
-        .get(header::CONTENT_TYPE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .next()?
-        .trim()
-        .to_ascii_lowercase();
     let mut bytes = Vec::new();
     while let Some(chunk) = resp.chunk().await.ok()? {
         if chunk.len() > cap - bytes.len() {
@@ -138,7 +218,10 @@ async fn read(client: &Client, url: &Url, cap: usize) -> Option<(String, String)
         }
         bytes.extend_from_slice(&chunk);
     }
-    Some((mime, String::from_utf8(bytes).ok()?))
+    Some((
+        std::mem::take(resp.headers_mut()),
+        String::from_utf8(bytes).ok()?,
+    ))
 }
 
 #[cfg(test)]
@@ -161,6 +244,7 @@ mod tests {
             ("200", "404"),
             ("20240229", "20230229"),
             ("030405", "03/405"),
+            ("030405", "030460"),
             ("2024", "9999"),
             ("original", "title"),
             ("]]", "],[]]"),
@@ -175,8 +259,21 @@ mod tests {
             .status(status)
             .header("content-type", "text/html; charset=UTF-8")
             .header("location", "http://archive.invalid/follow")
+            .header("memento-datetime", "Thu, 29 Feb 2024 03:04:05 GMT")
+            .header("link", format!(r#"<{TARGET}>; rel="original", <https://archive.invalid/map>; rel="timemap"; type="application/link-format""#))
             .body(Body::from_stream(chunks))
             .unwrap()
+    }
+
+    fn interrupted(prefix: &str) -> Response {
+        let mut reply = response(200, String::new());
+        let start = futures::stream::once(std::future::ready(Ok(prefix.to_owned())));
+        let end = futures::stream::once(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Err(std::io::Error::other("truncated response"))
+        });
+        *reply.body_mut() = Body::from_stream(futures::StreamExt::chain(start, end));
+        reply
     }
 
     #[tokio::test]
@@ -231,6 +328,10 @@ mod tests {
             "https://pub.example:8443/",
             "https://name@pub.example/",
             "https://pub.example/*",
+            "https://*.pub.example/",
+            "https://%2a.pub.example/",
+            "https://a*.pub.example/",
+            "https://pub.example/%2A",
             "https://pub.example/?q",
             "https://pub.example/#a",
         ] {
@@ -250,7 +351,35 @@ mod tests {
         partial
             .headers_mut()
             .insert(header::CONTENT_RANGE, "bytes 0-8/15".parse().unwrap());
+        let mismatch = |key: &'static str, value: &str| {
+            let mut reply = response(200, html.into());
+            reply.headers_mut().insert(key, value.parse().unwrap());
+            reply
+        };
+        let mut duplicate = response(200, html.into());
+        duplicate.headers_mut().append(
+            "link",
+            "<https://other.example/>; rel=original".parse().unwrap(),
+        );
+        let mut missing = response(200, html.into());
+        missing.headers_mut().remove("memento-datetime");
         for replies in [
+            vec![interrupted(ROWS)],
+            vec![index(), interrupted(html)],
+            vec![index(), missing],
+            vec![index(), duplicate],
+            vec![
+                index(),
+                mismatch("memento-datetime", "Thu, 29 Feb 2024 03:04:06 GMT"),
+            ],
+            vec![
+                index(),
+                mismatch("x-archive-orig-url", "http://elsewhere.example"),
+            ],
+            vec![
+                index(),
+                mismatch("link", r#"<https://other.example>; rel="prev ORIGINAL""#),
+            ],
             vec![response(200, ROWS.replace("pub.example", "other.example"))],
             vec![response(200, format!("{ROWS:257}"))],
             vec![response(302, String::new())],
@@ -263,6 +392,67 @@ mod tests {
             *bodies.lock().unwrap() = replies.into();
             assert!(read(target.clone(), route.clone()).await.is_none());
             assert_eq!(std::mem::take(&mut *log.lock().unwrap()).len(), expected);
+        }
+        // Drive the same decision used after a live request. An unavailable or
+        // mismatched capture must preserve the exact kind of failure.
+        use crate::{error::LssError, http::FetchedBody};
+        for kind in ["transport", "gate", "missing"] {
+            for (enabled, verified) in [(false, false), (true, false), (true, true)] {
+                let live = match kind {
+                    "transport" => Err(LssError::Config("live failure".into())),
+                    _ => Ok(FetchedBody {
+                        final_url: TARGET.into(),
+                        status: if kind == "gate" { 200 } else { 404 },
+                        content_type: "text/html".into(),
+                        bytes: if kind == "gate" {
+                            b"<div class=g-recaptcha></div>".to_vec()
+                        } else {
+                            b"<p>Live missing</p>".to_vec()
+                        },
+                    }),
+                };
+                if enabled {
+                    bodies.lock().unwrap().push_back(index());
+                    let replay = if verified {
+                        response(200, html.into())
+                    } else {
+                        mismatch("memento-datetime", "Thu, 29 Feb 2024 03:05:05 GMT")
+                    };
+                    bodies.lock().unwrap().push_back(replay);
+                }
+                let options = ScrapeOptions {
+                    fallback_archive: enabled,
+                    ..Default::default()
+                };
+                let result = super::super::finish_read(
+                    &target,
+                    &route,
+                    &cfg,
+                    &options,
+                    Instant::now(),
+                    live,
+                    "http://archive.invalid",
+                )
+                .await;
+                assert_eq!(
+                    std::mem::take(&mut *log.lock().unwrap()).len(),
+                    if enabled { 2 } else { 0 }
+                );
+                match (verified, kind) {
+                    (true, _) => assert!(result.unwrap().used_archive_fallback),
+                    (_, "transport") => {
+                        assert!(matches!(result, Err(LssError::Config(m)) if m == "live failure"))
+                    }
+                    (_, "gate") => {
+                        assert!(matches!(result, Err(LssError::ChallengeBlocked { .. })))
+                    }
+                    _ => {
+                        let live = result.unwrap();
+                        assert_eq!((live.status, live.used_archive_fallback), (404, false));
+                        assert!(live.markdown.contains("Live missing"));
+                    }
+                }
+            }
         }
         bodies
             .lock()
