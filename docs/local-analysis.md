@@ -83,11 +83,17 @@ Supply up to 64 comma-separated `OFFSET:TYPE` requests without spaces, up to 409
 
 Send one JSON array line, then the original binary stream. This example uses a public file marker and a label. An agent handling private values can write the header directly to the child's stdin to keep search text out of process arguments.
 
-```sh
-{
-  printf '%s\n' '[{"encoding":"hex","value":"67 6c 54 46","to":4},{"encoding":"utf8","value":"wheel"}]'
-  cat model.glb
-} | ms bytes batch --limit 2
+Run this in Bash. Release the result only if the producer and reader both succeed.
+
+```bash
+(
+  set -o pipefail
+  result=$({
+    printf '%s\n' '[{"encoding":"hex","value":"67 6c 54 46","to":4},{"encoding":"utf8","value":"wheel"}]' &&
+    cat model.glb
+  } | ms bytes batch --limit 2) || exit 1
+  printf '%s\n' "$result"
+)
 ```
 
 - Use 1 to 64 rows, each with a search `encoding`, a string `value` and optional integer offsets `from` (inclusive) and `to` (exclusive). Use the lower-case encoding names from `ms bytes --help`. The header, including LF or CRLF, must fit in 65,536 bytes.

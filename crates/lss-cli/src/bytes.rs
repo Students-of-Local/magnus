@@ -49,7 +49,7 @@ Fields use offset:type with optional :lsb:width for unsigned integers.
 Types are u8 and i8, u16/i16 through u64/i64 and f32/f64 with le or be.
 
 Offsets count bytes from zero. Search arguments may appear in shell history.
-Use a trusted pipe with finite binary input. The digest covers every byte.")]
+Use a trusted pipe with finite binary input. The digest covers every file byte. Batch excludes the header through LF from both digest and offsets.")]
 pub struct Args {
     /// Search encoding or operation. See examples below.
     #[arg(value_enum)]
@@ -394,6 +394,18 @@ mod tests {
         assert_eq!(needle(Hex, &"fe".repeat(MAX)).unwrap().len(), MAX);
         assert!(needle(Utf8, &"a".repeat(MAX + 1)).is_err());
     }
+    #[test]
+    fn full_batch_with_maximum_width_positions_fits_the_response_budget() {
+        let data = [b'z'; MAX + 16];
+        let mut query = batch::Search::new(Encoding::Utf8, &"z".repeat(MAX), 0, None).unwrap();
+        query.scan(&data, u64::MAX - data.len() as u64, 0, 16);
+        let row = query.report(u64::MAX, 16).unwrap();
+        assert_eq!(row["offsets"].as_array().unwrap().len(), 16);
+        assert_eq!(row["next_from"], u64::MAX - MAX as u64);
+        let out = json!({"size":u64::MAX,"sha256":"f".repeat(64),"safety_notice":NOTICE,"results":vec![row;64]});
+        assert!(format!("{out}\n").len() < 32768);
+    }
+
     #[test]
     fn batch_checks_completion_and_coalesces_short_reads() {
         let mut args = Args {

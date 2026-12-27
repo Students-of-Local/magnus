@@ -590,3 +590,40 @@ fn one_byte_predicate_sets_keep_boundary_hits_and_ranges() {
     );
     assert_eq!(query("0:i8=-128..-1,0:u8=0..1"), json!([]));
 }
+
+#[test]
+fn batch_resumes_per_row_and_finds_a_byte_outside_the_block_sample() {
+    let ask = |a, b, last| {
+        let mut data = json!([
+            {"encoding":"utf8","value":"xx","from":a,"to":516},
+            {"encoding":"utf8","value":"x","from":b,"to":515},
+            {"encoding":"utf8","value":"z"},{"encoding":"u16le","value":"1"}
+        ])
+        .to_string()
+        .into_bytes();
+        data.push(b'\n');
+        data.extend([0; 512]);
+        data.extend(b"xxxzx");
+        data.push(last);
+        data
+    };
+    let mut args = vec!["bytes", "batch", "--limit", "1"];
+    let x = same_json(&args, &ask(0, 513, 0), 0);
+    let rows = &x["results"];
+    assert_eq!(rows[2]["offsets"], json!([515]));
+    args.extend(["--expect", x["sha256"].as_str().unwrap()]);
+    let page = |end| {
+        ask(
+            rows[0]["next_from"].as_u64().unwrap(),
+            rows[1]["next_from"].as_u64().unwrap(),
+            end,
+        )
+    };
+    let done = same_json(&args, &page(0), 0);
+    for (i, row) in done["results"].as_array().unwrap()[..2].iter().enumerate() {
+        assert_eq!(row["offsets"], json!([513 + i]));
+        assert_eq!(row["more"], false);
+        assert!(row.get("next_from").is_none());
+    }
+    assert!(same_json(&args, &page(1), 1).get("results").is_none());
+}
