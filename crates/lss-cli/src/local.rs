@@ -5,6 +5,8 @@ use std::process::{Command, Stdio};
 pub enum Tool {
     /// Search ZIP filenames and text from stdin. Use --names-only to skip member contents.
     Archive,
+    /// Search offline torrent or cached snapshot names from a piped JSON request.
+    Inventory,
     /// Check stdin for possible disclosure. Use --jsonl for JSON Lines. Reports counts, line numbers and warning categories.
     Audit,
     /// Read research cards with show or gaps. Collect report text with report.
@@ -100,6 +102,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
             &import
         }
         Tool::Places => PLACES,
+        Tool::Inventory => include_str!("local/inventory.py"),
         Tool::Archive => concat!(
             include_str!("local/zip_input.py"),
             include_str!("local/archive.py")
@@ -130,6 +133,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
             tool,
             Tool::Places
                 | Tool::Archive
+                | Tool::Inventory
                 | Tool::Audit
                 | Tool::Genealogy
                 | Tool::Traces

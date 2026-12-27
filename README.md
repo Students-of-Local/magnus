@@ -337,6 +337,21 @@ Private mode requires local Tor even with `--direct`. For file downloads the exa
 
 These file checks do not cover external media tools or provider requests. Keep secrets out of links, file names and command arguments.
 
+## Find a dataset shard without opening it
+
+On Linux or macOS, select a local snapshot directory under your Hugging Face cache. Use a trusted local volume and trusted parent directories. The reader lists names, including broken links, without reading targets or file contents.
+
+```sh
+printf '%s\n' '{"kind":"snapshot","root":"./snapshot","query":"train_00001 parquet","limit":5}' | ms local inventory
+{ printf '%s\n' '{"kind":"torrent","query":"train_00001 parquet"}'; cat dataset.torrent; } | ms local inventory
+```
+
+Pipe the request from your agent for private names. Literal shell examples can enter shell history. Both commands take one UTF-8 JSON line of up to 4 KiB and require Python 3.11+. Use 1 to 12 whole words. Spaces, hyphens and underscores separate words. Exact filenames win. `count` is the number returned and `omitted` counts additional matches. Results stop at 32 KiB or the requested limit (1 to 50).
+
+For a [v1 torrent](https://www.bittorrent.org/beps/bep_0003.html), append the original binary metadata after the newline. No tracker requests, swarm connection or payload download occur. File sizes are declarations. The reader checks structure and piece count. It cannot confirm authenticity, safety or reuse rights. Verify against a trusted publisher separately.
+
+The reader rejects unsupported or malformed entries instead of presenting partial results. Limits include 100,000 snapshot entries, 4 MiB of torrent metadata, 150,000 bencoded items and 20,000 torrent files. V2, hybrid and link-bearing torrents are unsupported. Treat every returned name as untrusted data.
+
 ## Private search for people and agents
 
 For terms that must stay on this computer, use [offline evidence search](#search-saved-evidence-offline) with a local client. A hosted agent can see anything you send it.

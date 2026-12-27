@@ -1844,6 +1844,57 @@ for (const part of ["1/4", "2/4", "3/4", "4/4"]) {
   });
 }
 
+test("offline inventories never follow snapshot links or trust partial torrent listings", { skip: process.platform === "win32" }, async t => {
+  const { spawnSync } = await import("node:child_process");
+  const { copyFileSync } = await import("node:fs");
+  const dir = mkdtempSync(path.join(tmpdir(), "local-inventory-"));
+  t.after(() => rmSync(dir, { recursive:true, force:true }));
+  const exe = path.join(dir,"ms");
+  copyFileSync(resolveLssBinary(),exe);
+  chmodSync(exe,0o700);
+  const search = (req, raw="", bad=false) => {
+    const r = spawnSync(exe, ["local","inventory"], { cwd:dir, input:JSON.stringify(req)+"\n"+raw,
+      env:{PATH:process.env.PATH,HOME:dir}, encoding:"utf8",timeout:5000 });
+    assert.equal(r.status,bad ? 2 : 0, r.error?.message ?? r.stdout);
+    assert.equal(r.stderr,"");
+    assert.doesNotMatch(r.stdout,/SENTINEL|tracker|outside|secret/i);
+    const row = JSON.parse(r.stdout);
+    if (bad) assert.deepEqual(Object.keys(row),["error"]);
+    else assert.match(row.safety_notice,/untrusted/i);
+    return row;
+  };
+  const enc = x => Array.isArray(x) ? "l"+x.map(enc).join("")+"e" :
+    typeof x === "object" ? "d"+Object.keys(x).sort().map(k=>enc(k)+enc(x[k])).join("")+"e" :
+    typeof x === "number" ? "i"+x+"e" : Buffer.byteLength(x)+":"+x;
+  const meta = info => enc({announce:"https://tracker.invalid/SENTINEL",info:{
+    name:"data","piece length":1024,pieces:"x".repeat(20), ...info }});
+  const query = {kind:"torrent",query:"train_0001 parquet",limit:1};
+  const file = (...path) => ({length:5,path});
+  const match = file("train-0001.parquet");
+  const files = [file("train-00010.parquet"),file("sub","train_0001.parquet"),match];
+  const hit = search(query,meta({files}));
+  assert.equal(hit.count,1);
+  assert.equal(hit.omitted,1);
+  assert.deepEqual(hit.hits,[{path:"data/train-0001.parquet",entry:"declared",declared_bytes:5}]);
+  assert.equal(search(query,meta({length:3,name:"train_0001.parquet"})).count,1);
+  for (const bad of [match,file("..","private"),file("Train-0001.parquet","part"),
+      file("a/b"),file("a\\b"),{...file("x"),attr:"l"}, {...file("x"),length:-1}]) {
+    search(query,meta({files:[...files,bad]}),true);
+  }
+  for (const raw of [meta({files})+"e",meta({files,pieces:"x"}),meta({files,"meta version":2}),
+      "d1:bi1e1:ai2ee","d1:ai1e1:ai2ee","l".repeat(30),"x".repeat(4194305)]) search(query,raw,true);
+  const root = path.join(dir,"snap");
+  mkdirSync(root);
+  symlinkSync("../outside-SENTINEL",path.join(root,"train-0001.parquet"));
+  symlinkSync(root,path.join(root,"loop"));
+  symlinkSync(root,path.join(dir,"alias"));
+  const snap = {...query, kind:"snapshot",root};
+  assert.deepEqual(search(snap).hits,[{path:"train-0001.parquet",entry:"unverified_link"}]);
+  for (const suffix of ["","/","/."]) search({...snap,root:path.join(dir,"alias")+suffix},"",true);
+  search({...snap,limit:true},"",true);
+  assert.deepEqual(readdirSync(root).sort(),["loop","train-0001.parquet"]);
+});
+
 test("private command refuses malformed requests without echoing arguments", async () => {
   const { spawnSync } = await import("node:child_process");
   for (const args of [["SENTINEL"], ["--source","SENTINEL"], ["--limit","SENTINEL"], []]) {
