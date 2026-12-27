@@ -137,7 +137,7 @@ fn is_test(path: &str) -> bool {
         || raw.ends_with("Spec"))
 }
 
-pub(super) fn tests(repo: &str, commit: &str, data: &Value, terms: &str) -> Option<Vec<SearchHit>> {
+pub(super) fn blobs(data: &Value) -> Option<Vec<(&str, &str, &Value)>> {
     if data["truncated"] != false {
         return None;
     }
@@ -150,7 +150,6 @@ pub(super) fn tests(repo: &str, commit: &str, data: &Value, terms: &str) -> Opti
     if paths.len() != rows.len() {
         return None;
     }
-    let q = terms.to_lowercase();
     for item in rows {
         let path = item["path"].as_str()?;
         let blob = sha(&item["sha"])?;
@@ -167,6 +166,15 @@ pub(super) fn tests(repo: &str, commit: &str, data: &Value, terms: &str) -> Opti
             ("040000", "tree") | ("120000", "blob") | ("160000", "commit") => continue,
             _ => return None,
         }
+        found.push((path, blob, item));
+    }
+    Some(found)
+}
+
+pub(super) fn tests(repo: &str, commit: &str, data: &Value, terms: &str) -> Option<Vec<SearchHit>> {
+    let mut found = vec![];
+    let q = terms.to_lowercase();
+    for (path, blob, _) in blobs(data)? {
         let lower = path.to_lowercase();
         if !is_test(path) || !q.split_whitespace().all(|w| lower.contains(w)) {
             continue;
