@@ -1032,9 +1032,51 @@ def check_archive(d, root, binary, private):
         struct.pack_into("<I", gap, len(gap)-6, index+1)
         struct.pack_into("<I", gap, index+43, int(i == 0))
         odd.append(gap)
+    # Even after the page fills, require one unambiguous interpretation of each path.
+    import zlib
+    first = ("Vila.txt", b"Vila")
+    dos = zipfile.ZipInfo("hidden/")
+    dos.create_system, dos.external_attr = 0, 0x20
+    odd.extend([archive_bytes([first,(dos,b"")]),
+                archive_bytes([first,("re\u034fport",b"")]),
+                archive_bytes([first,("ß\u0301.txt",b""),("sś.txt",b"")])])
+    empty = bytearray(archive_bytes([first,(dos,b"")]))
+    struct.pack_into("<I",empty,empty.rindex(b"PK\x01\x02")+38,0)
+    assert archive(empty)["files"] == 1
+    # A Unix link declaration can be present in only one header.
+    meta = struct.pack("<HIHH", 0o120777, 6, 0, 0) + b"target"
+    link = zipfile.ZipInfo("tail")
+    link.extra = struct.pack("<HHI", 0x756e, len(meta)+4, zlib.crc32(meta)) + meta
+    raw = archive_bytes([first,(link,b"")])
+    for off in (raw.rindex(b"PK\x03\x04")+34, raw.rindex(b"PK\x01\x02")+50):
+        odd.append(raw[:off]+b"ux"+raw[off+2:])
+    raw = archive_bytes([first,("tail",b"abc"*10000)])
+    local, central = raw.rindex(b"PK\x03\x04"), raw.rindex(b"PK\x01\x02")
+    for edits in [[(local+4,99)],[(local+4,99),(central+6,99)],
+                  [(local+22,0xffffffff),(central+24,0xffffffff)]]:
+        changed = bytearray(raw)
+        for at, val in edits:
+            struct.pack_into("<H" if val == 99 else "<I", changed, at, val)
+        odd.append(changed)
+    tiny = bytearray(raw)
+    for at in (local+22,central+24):
+        struct.pack_into("<I",tiny,at,1)
+    archive(tiny,"Vila","--limit","1",fail=True)
+    commented = raw[:-2] + b"\x04\x00PK\x05\x06"
+    assert archive(commented)["matched"] == 1
+    text = "x"*300 + "ß\u0301"*64
+    folded, = archive(archive_bytes([("ß\u0301.txt",text)]),"sś"*64)["hits"]
+    assert folded["name_match"] is False and folded["excerpt"].endswith(text[300:])
+    assert archive(archive_bytes([("ß\u0301.txt","x")]),"sś","--names-only")["matched"] == 1
+    cap = 32 << 20
+    budget = archive_bytes([("over",b"x"*(cap+1)), ("max",b"x"*cap),
+                            ("near",b"x"*(cap-4)), ("skip","Vila!"), ("tail","Vila")])
+    report = archive(budget)
+    assert report["skipped"] == {"line_limit":2, "size":2} and report["searched"] == 1
+    assert report["matched"] == 1 and report["hits"][0]["member"] == 5 and report["partial"]
     for item in odd:
-        archive(item, fail=True)
-        archive(item, "Vila", "--names-only", fail=True)
+        archive(item, "Vila", "--limit", "1", fail=True)
+        archive(item, "Vila", "--names-only", "--limit", "1", fail=True)
     # A forged count must fail before ZipFile allocates per-entry objects.
     import runpy
     from unittest.mock import patch

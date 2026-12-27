@@ -25,7 +25,7 @@ def printable(s):
 
 
 def fold(s):
-    return s.lower() if s.isascii() else re.sub(r"\s", " ", s.casefold())
+    return s.lower() if s.isascii() else re.sub(r"\s", " ", normalized(s.casefold()))
 
 
 def entries(raw):
@@ -35,7 +35,8 @@ def entries(raw):
     for f in files:
         name = f.filename
         require(len(name.encode()) <= 1024 and printable(name))
-        pieces = normalized(name.removesuffix("/")).casefold().split("/")
+        require(not re.search("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]", name))
+        pieces = fold(normalized(name.removesuffix("/"))).split("/")
         require(len(pieces) <= 64 and all(not p.endswith(".") and p == p.rstrip() and ":" not in p for p in pieces))
         key = "/".join(pieces)
         require(key not in seen and (f.is_dir() or key not in parents))
@@ -50,6 +51,25 @@ def entries(raw):
             require(not f.file_size and not f.CRC)
         else:
             yield f, data
+
+
+def span(text, folded, at, end):
+    if text.isascii():
+        return at, end
+    # Folding can expand one character, then NFC can compose across two.
+    # Measure both edges in canonical decomposition units instead.
+    def units(s):
+        return len(unicodedata.normalize("NFD", s))
+    left, right = units(folded[:at]), units(folded[:end])
+    pos = start = 0
+    for i, c in enumerate(text):
+        width = units(c.casefold())
+        if pos <= left < pos+width:
+            start = i
+        pos += width
+        if pos >= right:
+            return start, i+1
+    raise ValueError
 
 
 def passage(data, query):
@@ -68,18 +88,7 @@ def passage(data, query):
                     folded = fold(text)
                     at = folded.find(query)
                     if at >= 0:
-                        # Map both edges back through case folding, including partial expansions.
-                        end = at+len(query)
-                        if len(folded) != len(text):
-                            pos = 0
-                            for i, char in enumerate(text):
-                                width = len(char.casefold())
-                                if pos <= at < pos+width:
-                                    at = i
-                                pos += width
-                                if pos >= end:
-                                    end = i+1
-                                    break
+                        at, end = span(text, folded, at, at+len(query))
                         start = max(0, at-64, min(at, end-256))
                         match = dict(line=n, excerpt=text[start:start+256])
                         if end-at > 256:
@@ -113,7 +122,7 @@ def search():
     require(len(query) <= 128)
     query = fold(query)
     raw = sys.stdin.buffer.read(CAP+1)
-    require(len(raw) <= CAP)
+    require(len(raw) <= CAP and sys.stdin.buffer.read(1) == b"")
     hits, skipped = [], {}
     result = dict(sha256=hashlib.sha256(raw).hexdigest(), safety_notice=NOTICE, names_only=args.names_only,
                   hits=hits, matched=0, files=0, searched=0, skipped=skipped, more=False)
