@@ -169,10 +169,15 @@ def words(text):
             line += 1
 
 
+def eligible(word):
+    # Some numerals are alphabetic. Case folding can also add marks, as in İ.
+    return not any(c.isnumeric() for c in word) and sum(c.isalpha() for c in word) >= 4
+
+
 def near(a, b):
     if len(a) > len(b):
         a, b = b, a
-    if len(a) < 4 or len(b)-len(a) > 1 or not (a.isalpha() and b.isalpha()):
+    if len(b)-len(a) > 1:
         return False
     i = next((i for i, x in enumerate(a) if x != b[i]), len(a))
     return a[i + (len(a) == len(b)):] == b[i+1:]
@@ -182,8 +187,7 @@ def match(query, window, edits):
     distance = 0
     for (term, typed, _), (token, observed, _) in zip(query, window):
         if token != term:
-            if (distance == edits or min(len(typed), len(observed)) < 4
-                    or not typed.isalpha() or not observed.isalpha() or not near(term, token)):
+            if distance == edits or not near(term, token) or not (eligible(typed) and eligible(observed)):
                 return None
             distance += 1
     return distance

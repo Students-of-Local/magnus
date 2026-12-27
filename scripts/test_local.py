@@ -239,10 +239,17 @@ def check_files(d, root, binary, private):
     assert readings("Lily Kanely", pack(unclear))["hits"][0]["lines"] == [3,3]
     assert not readings("March 1907", pack(unclear),"--edits","1")["hits"]
     readings("Lily [?] Kanely", pack(unclear), fail=True)
-    for x,y in [("Maß","Mast"), ("Mast","Maß")]:
+    for x,y in [("Maß","Mast"), ("Mast","Maß"), ("一九八七","一九八六"),
+                ("一九八六","一九八七"), ("一九八六年","一九八七年")]:
         assert not readings(x, pack(dict(sample, markdown=y)), "--edits", "1")["hits"]
     assert readings("café", pack(sample,dict(unclear, injection_warnings=["PRIVATE"])),
                     "--limit","1")["flagged_readings"] == [2]
+    assert readings("一九八七",pack(dict(sample,markdown="一九八七")),"--edits","1")["exact"] == 1
+    for x in ("İpek","i\u0307pek"):
+        assert readings(x,pack(dict(sample,markdown="İpet")),"--edits","1")["variants"] == 1
+    duplicate = pack(sample).replace(b'"model":',b'"model":"quiet","model":')
+    readings("Café", duplicate, fail=True)
+    readings("Café", pack(sample).replace(b'"elapsed_ms": 4', b'"elapsed_ms": NaN'), fail=True)
     for updates in ({"page":39}, {"source_sha256":"f"*64}, {"file":"PRIVATE.png"}):
         readings("Café",pack(sample,dict(other, **updates)), "--limit","1", fail=True)
     found = readings("CAFÉ Kanely", both, "--edits", "1", "--limit", "1")
@@ -277,6 +284,20 @@ def check_files(d, root, binary, private):
     assert found["hits"][0]["reading"] == 2
     same = readings("Café", pack(sample, sample))
     assert [h["reading"] for h in same["hits"]] == [1, 2]
+    # A spread 101 pixels wide overlaps at x=49..51. Check both rotations.
+    spread = dict(page, pixels=[101,60], full_pixels=[101,60], box_px=[0,0,101,60], views=[])
+    layout = dict(proof,pages=[spread],outputs={"page-5.png":"a"*64})
+    for side, x in (("left",0), ("right",49)):
+        for suffix, angle in (("",0), ("-cw",90), ("-ccw",270)):
+            name = "page-5-"+side+suffix+".png"
+            layout["outputs"][name] = str(len(layout["outputs"]))*64
+            spread["views"].append(dict(file=name,clockwise=angle,box_px=[x,0,x+52,60],
+                                        pixels=[60,52] if angle else [52,60]))
+    halves = pack(layout,dict(sample,sha256="2"*64),dict(other,sha256="6"*64))
+    hits = readings("Café", halves)["hits"]
+    assert [(h["box_px"],h["clockwise"]) for h in hits] == [([0,0,52,60],90),([49,0,101,60],270)]
+    spread["views"][5]["pixels"] = [52,60]
+    readings("Café", pack(layout,sample), fail=True)
     fixture = dict(file="page-5-repaired.png", pixels=[60, 50], clockwise=90, correction_ccw=0.0,
                    deskewed=False, source_from_repaired=[[0.0, 1, 0], [-1, 0, 59.0]])
     base = {k:v for k,v in page.items() if k != "views"}
@@ -284,6 +305,14 @@ def check_files(d, root, binary, private):
                     outputs={"page-5.png": "a"*64, "page-5-repaired.png": "e"*64})
     hit, = readings("Kanely", pack(repaired, sample, crop))["hits"]
     assert hit["clockwise"] == 90 and hit["box_px"] == [0, 0, 50, 60] and hit["correction_ccw"] == 0
+    # Inverse from OpenCV for a 90 degree turn and a 10 degree deskew.
+    inverse = [[.17364817767,.98480775301,-10.369042666],[-.98480775301,.17364817767,57.368438485]]
+    tilted = dict(fixture,pixels=[68,60],deskewed=True,correction_ccw=10.,source_from_repaired=inverse)
+    adjusted = dict(repaired,pages=[dict(base,repair=tilted)])
+    hit, = readings("Kanely",pack(adjusted,crop))["hits"]
+    assert hit["correction_ccw"] == 10 and hit["box_px"] == [0,0,50,60]
+    inverse[0][2] += .01
+    readings("Kanely",pack(adjusted,crop),fail=True)
     for bad in (dict(repaired, **sample), dict(repaired, lang="eng+"), dict(repaired, notice=False),
                 dict(repaired, pages=[dict(base, repair=fixture, sha256="e"*64)])):
         readings("Café", pack(bad, sample), fail=True)
