@@ -884,3 +884,41 @@ fn saved_page_continuations_keep_filter_and_full_document_positions() {
     assert!(after > 0);
     assert_eq!(rows, (2..=160).step_by(2).collect::<Vec<_>>());
 }
+
+#[test]
+fn data_attributes_can_be_long_without_becoming_visible_or_relaxing_other_tags() {
+    use sha2::{Digest, Sha256};
+    let blob = " { &quot;x&quot; : 'PRIVATE >' } ".repeat(400);
+    let attr = format!(r#" data-props="{blob}""#);
+    let div = format!("<div{attr}>read</div>");
+    let yes = format!(
+        "<p>begin</p><section hidden>{div}</section>{}<p>end</p>",
+        div.repeat(15)
+    );
+    let fake = format!("<!--{attr}-->");
+    for binary in [LSS, MS] {
+        let output = invoke(binary, &["page"], yes.as_bytes());
+        assert!(output.status.success());
+        let data: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(data["sha256"], hex::encode(Sha256::digest(yes.as_bytes())));
+        assert_eq!(data["blocks"], 17);
+        assert_eq!(data["hits"][1]["text"], "read");
+        assert_eq!(data["hits"][16]["text"], "end");
+        assert!(!data.to_string().contains("PRIVATE"));
+        for rejected in [
+            format!("{yes}{div}"),
+            format!("{div}{fake}"),
+            format!("{div}<script>{attr}</script>"),
+            format!("<div data-props='earlier'{attr}>"),
+            format!("<div title=\"{blob}\">"),
+            format!("<p data-props=\"msProbeA0\">{div}"),
+            format!("<div{attr}{}>", " a".repeat(2000)),
+        ] {
+            let bad = invoke(binary, &["page"], rejected.as_bytes());
+            assert!(!bad.status.success() && bad.stderr.is_empty());
+            let error: Value = serde_json::from_slice(&bad.stdout).unwrap();
+            assert_eq!(error["ok"], false);
+            assert!(error.get("hits").is_none() && !error.to_string().contains("PRIVATE"));
+        }
+    }
+}

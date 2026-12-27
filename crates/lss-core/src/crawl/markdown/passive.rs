@@ -1,4 +1,4 @@
-//! Tokenize once without a DOM, CSS engine, resource loader or script execution.
+//! Tokenize HTML without a DOM, CSS engine, resource loader or script execution.
 use crate::security::sanitize_external_text;
 use html5ever::LocalName;
 use html5ever::tokenizer::{
@@ -18,6 +18,7 @@ struct Frame {
 #[derive(Default)]
 struct Text {
     stack: Vec<Frame>,
+    probes: Option<Vec<Probe>>,
     emitted: bool,
     attributes: usize,
     blocks: Vec<String>,
@@ -71,6 +72,21 @@ impl Text {
         if tag.attrs.len() > 128 || self.attributes > 65536 {
             self.rejected = true;
             return TokenSinkResult::Continue;
+        }
+        if tag.kind != EndTag
+            && let Some(probes) = &mut self.probes
+        {
+            for attr in &tag.attrs {
+                if attr.value.starts_with(PREFIX) {
+                    let Some(i) = probes.iter().position(|p| {
+                        attr.name.local.as_ref() == p.name && attr.value.as_ref() == p.marker
+                    }) else {
+                        self.rejected = true;
+                        return TokenSinkResult::Continue;
+                    };
+                    probes.swap_remove(i);
+                }
+            }
         }
         let name = tag.name.as_ref();
         let start = tag.kind != EndTag;
@@ -297,8 +313,75 @@ pub fn blocks(html: &str) -> Option<Vec<String>> {
     {
         return None;
     }
+    match tokenize(html, None) {
+        Err(Reject::Unfinished) => recover(html),
+        result => result.ok(),
+    }
+}
+
+const PREFIX: &str = "msProbe";
+
+struct Probe {
+    name: String,
+    marker: String,
+}
+
+/// Avoid charging thousands of separators in long data-* values as potential
+/// attribute names. Match candidates only. The HTML tokenizer decides whether
+/// each one really was the entire value of a double-quoted attribute.
+fn recover(html: &str) -> Option<Vec<String>> {
+    let pattern = regex::Regex::new(r#"[ \t\n\r\x0C](data-[a-z0-9_-]{1,64})="([^"<]*)""#).ok()?;
+    let mut regions = Vec::new();
+    for m in pattern.captures_iter(html) {
+        let value = m.get(2)?;
+        if value.len() < 4096 {
+            continue;
+        }
+        if value.len() > 262144 || regions.len() == 16 {
+            return None;
+        }
+        regions.push((m.get(1)?.as_str(), value.range()));
+    }
+    if regions.is_empty() {
+        return None;
+    }
+    // Alphanumeric markers of equal length cannot change token boundaries.
+    // Requiring both variants rules out a marker planted in unrelated markup.
+    let probe = |letter| {
+        let mut source = String::with_capacity(html.len());
+        let mut expected = Vec::new();
+        let mut start = 0;
+        for (i, (name, range)) in regions.iter().enumerate() {
+            let marker = format!("{PREFIX}{letter}{i}");
+            source.push_str(&html[start..range.start]);
+            source.push_str(&marker);
+            expected.push(Probe {
+                name: name.to_string(),
+                marker,
+            });
+            start = range.end;
+        }
+        source.push_str(&html[start..]);
+        tokenize(&source, Some(expected)).ok()
+    };
+    let a = probe('A')?;
+    (a == probe('B')?).then_some(a)
+}
+
+enum Reject {
+    Unfinished,
+    Invalid,
+}
+
+fn tokenize(html: &str, probes: Option<Vec<Probe>>) -> Result<Vec<String>, Reject> {
     let input = BufferQueue::default();
-    let parser = Tokenizer::new(Reader(RefCell::default()), Default::default());
+    let parser = Tokenizer::new(
+        Reader(RefCell::new(Text {
+            probes,
+            ..Default::default()
+        })),
+        Default::default(),
+    );
     // Attribute deduplication compares each name to its predecessors. Bound even
     // valueless attributes. Chunk boundaries depend only on the saved bytes.
     let mut rest = html;
@@ -311,13 +394,13 @@ pub fn blocks(html: &str) -> Option<Vec<String>> {
             .count();
         outstanding += count;
         if outstanding > 1024 {
-            return None;
+            return Err(Reject::Unfinished);
         }
         input.push_back(chunk.into());
         let _ = parser.feed(&input);
         let mut state = parser.sink.0.borrow_mut();
         if state.rejected {
-            return None;
+            return Err(Reject::Invalid);
         }
         if std::mem::take(&mut state.emitted) {
             outstanding = count;
@@ -327,5 +410,7 @@ pub fn blocks(html: &str) -> Option<Vec<String>> {
     parser.end();
     let mut text = parser.sink.0.into_inner();
     text.flush();
-    (!text.rejected && input.is_empty()).then_some(text.blocks)
+    (!text.rejected && text.probes.is_none_or(|v| v.is_empty()) && input.is_empty())
+        .then_some(text.blocks)
+        .ok_or(Reject::Invalid)
 }
