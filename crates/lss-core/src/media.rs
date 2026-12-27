@@ -128,6 +128,17 @@ pub async fn fetch_transcript_with_query(
     proxy: Option<&str>,
     cfg: &MediaConfig,
 ) -> Result<MediaTranscript> {
+    transcript_for(url, lang, query, proxy, cfg, None).await
+}
+
+async fn transcript_for(
+    url: &str,
+    lang: &str,
+    query: Option<&str>,
+    proxy: Option<&str>,
+    cfg: &MediaConfig,
+    expected_id: Option<&str>,
+) -> Result<MediaTranscript> {
     validate_media_url(url)?;
     let started = Instant::now();
     let sub_lang = if lang.trim().is_empty() {
@@ -149,7 +160,17 @@ pub async fn fetch_transcript_with_query(
         .map_err(|_| malformed())?;
     let tmp_dir = temp.path();
 
-    let out_tmpl = tmp_dir.join("sub.%(ext)s").display().to_string();
+    let template = if expected_id.is_some() {
+        args.extend([
+            "--print".into(),
+            "video:%(id)s".into(),
+            "--no-simulate".into(),
+        ]);
+        "%(id)s.%(ext)s"
+    } else {
+        "sub.%(ext)s"
+    };
+    let out_tmpl = tmp_dir.join(template).display().to_string();
     args.extend([
         "--skip-download".to_string(),
         "--write-subs".to_string(),
@@ -166,7 +187,10 @@ pub async fn fetch_transcript_with_query(
     args.push("--".to_string());
     args.push(url.trim().to_string());
 
-    run_ytdlp(&cfg.ytdlp_bin, &args, cfg.timeout_secs.max(45)).await?;
+    let reported = run_ytdlp(&cfg.ytdlp_bin, &args, cfg.timeout_secs.max(45)).await?;
+    if expected_id.is_some_and(|id| reported.trim() != id) {
+        return Err(malformed());
+    }
     let mut found_vtt = None;
     let mut entries = tokio::fs::read_dir(tmp_dir)
         .await
@@ -179,6 +203,21 @@ pub async fn fetch_transcript_with_query(
             .is_some_and(|e| matches!(e, "vtt" | "srt"))
         {
             use tokio::io::AsyncReadExt;
+            if let Some(id) = expected_id {
+                let path = entry.path();
+                let tag = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.strip_prefix(id))
+                    .and_then(|s| s.strip_prefix('.'))
+                    .ok_or_else(malformed)?;
+                if !command::caption_language(tag)
+                    || !format!("{}-", tag.to_ascii_lowercase())
+                        .starts_with(&format!("{}-", sub_lang.to_ascii_lowercase()))
+                {
+                    return Err(malformed());
+                }
+            }
             if !entry.file_type().await.map_err(|_| malformed())?.is_file() {
                 return Err(malformed());
             }

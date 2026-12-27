@@ -1,7 +1,5 @@
 //! Search one public video's text locally. Only the canonical watch URL goes to the helper.
-use super::{
-    MediaConfig, Value, command, fetch_transcript_with_query, malformed, push_proxy, run_ytdlp,
-};
+use super::{MediaConfig, Value, command, malformed, push_proxy, run_ytdlp, transcript_for};
 use crate::{
     error::{LssError, Result},
     security::{UNTRUSTED_DATA_NOTICE, sanitize_external_text},
@@ -63,9 +61,15 @@ impl Search {
 
     pub async fn run(&self, proxy: Option<&str>, cfg: &MediaConfig) -> Result<Value> {
         if self.field == "transcript" {
-            let tr =
-                fetch_transcript_with_query(&self.url, &self.lang, Some(&self.query), proxy, cfg)
-                    .await?;
+            let tr = transcript_for(
+                &self.url,
+                &self.lang,
+                Some(&self.query),
+                proxy,
+                cfg,
+                Some(&self.id),
+            )
+            .await?;
             let hits: Vec<_> = tr
                 .cues
                 .iter()
@@ -183,6 +187,9 @@ fn normalize(s: &str) -> Result<String> {
 
 fn excerpt(needle: &Regex, s: &str) -> Result<Option<String>> {
     let text = normalize(s)?;
+    if text.is_empty() {
+        return Err(malformed());
+    }
     Ok(needle.find(&text).map(|m| {
         let start = text[..m.start()]
             .char_indices()
@@ -238,6 +245,7 @@ mod tests {
         let read = |comments: Value| req.metadata(&json!({"id":ID,"comments":comments}));
         assert!(read(Value::Null).is_err());
         assert_eq!(read(json!([])).unwrap()["sampled"], 0);
+        assert!(read(json!([row("a", "  ")])).is_err());
         assert!(read(json!([row("one", "iron bridge"), row("x&v=other", "no")])).is_err());
         let mut rows = vec![
             row("a", "iron"),
@@ -252,5 +260,46 @@ mod tests {
         assert_eq!(out["hits"][0]["url"], format!("{}&lc=c50", req.url));
         assert_eq!(out["more_matches_in_sample"], false);
         assert!(!out.to_string().contains("omit"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn captions_bind_the_helper_result_and_filename_to_the_requested_video() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let tool = tmp.path().join("helper");
+        let cfg = MediaConfig {
+            ytdlp_bin: tool.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let req = search("transcript", "iron bridge").unwrap();
+        for (reported, file_id, ok) in [
+            (ID, ID, true),
+            ("wrongID1234", ID, false),
+            (ID, "wrongID1234", false),
+        ] {
+            let script = r#"#!/bin/sh
+set -eu
+case "$*" in *"iron bridge"*|*--write-comments*) exit 1;; esac
+case "$*" in *--skip-download*) ;; *) exit 1;; esac
+while test "$1" != "-o"; do shift; done
+test "${2##*/}" = '%(id)s.%(ext)s'
+printf 'WEBVTT\n\n00:00.101 --> 00:02.000\niron bridge\n' > "${2%/*}/FILE_ID.en.vtt"
+echo REPORTED
+"#;
+            std::fs::write(
+                &tool,
+                script
+                    .replace("REPORTED", reported)
+                    .replace("FILE_ID", file_id),
+            )
+            .unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o700)).unwrap();
+            let result = req.run(None, &cfg).await;
+            assert_eq!(result.is_ok(), ok);
+            if ok {
+                assert_eq!(result.unwrap()["hits"][0]["start_ms"], 101);
+            }
+        }
     }
 }
