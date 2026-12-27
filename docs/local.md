@@ -8,6 +8,23 @@ Use a trusted Unix computer, Python 3.11 or newer and a private working director
 
 Pipe JSON Lines to `ms local board gaps` to find unanswered questions, incomplete searches and conflicting evidence. The [research board guide](research-board.md) covers reports, definitions, task owners, graphs and dataset exports.
 
+## Find a name across several readings of a scan
+
+Keep the compact JSON from each `ms ocr - --mode handwriting --json` run. Pipe the readings for the same image into one search. If you also read crops, put the original `ms local capture --views` manifest first. Read the exported PNGs, including the full-page PNG, to match their recorded hashes.
+
+```sh
+cat first.json second.json | ms local readings "Lily Kanely" --edits 1
+cat evidence/letter/provenance.json full.json top.json upper.json | ms local readings "Hewitt" --limit 5
+```
+
+The command matches consecutive whole words within each reading. It ignores case and treats punctuation as a separator. The unreadable marker `[?]` breaks phrases and cannot be a query. Use the original handwriting JSON without extra fields. Check the one-based `flagged_readings` for OCR injection warnings even when a reading has no hits. Use this for space-separated writing. Exact matches come first. With `--edits 1`, one alphabetic word can differ by one character. Both spellings must have at least four letters. Any numeric character, including a Chinese numeral, requires an exact word match. Check `observed` for what the model actually read.
+
+For a faded or tilted page, run `ms local capture letter.jpg evidence --repair` without extra outputs. Read both `page-1.png` and `page-1-repaired.png` with handwriting OCR. Pipe `provenance.json` followed by the two OCR JSON responses to the same command. It checks the declared transforms and hashes, without opening the images. The repaired result still refers to the original page. A `negative` flag identifies a reading copy made by inverting the scan. Check each image when the readings disagree.
+
+Line numbers start at one within that reading. Without a manifest, results omit locations on the page. For a view, `box_px` locates the entire crop on the source page. The recorded hashes link the inputs but cannot authenticate a manifest. Readings can disagree, overlap or repeat the same error.
+
+This offline command accepts up to 32 readings and 4 MiB total on stdin. Each transcript can use 1 MiB, with 100,000 words across all readings. Queries can use 16 words and 256 characters. The response counts all matches and reports how many it omitted to fit the limit or 32 KiB.
+
 ## Compare publisher disclosures offline
 
 Copy a publisher object from a saved page's structured data. Give each record its page URL. When you know the expected host from an independent directory, include it too.

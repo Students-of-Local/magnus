@@ -231,6 +231,121 @@ def check_family_pages(d, root, binary, private):
     assert tree(block, "here", "--after", "5")["hits"][0]["lines"] == [7, 8]
     tree(block.replace(b"here", b"here "), "here", fail=True)
 
+    def readings(term, data, *args, fail=False):
+        result = subprocess.run([binary, "local", "readings", term, *args],
+                                env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable), cwd=root,
+                                input=data, capture_output=True, timeout=10)
+        assert bool(result.returncode) == fail and not result.stderr and b"PRIVATE" not in result.stdout
+        assert len(result.stdout) <= 32768
+        return json.loads(result.stdout)
+
+    def pack(*items):
+        return b"\n".join(json.dumps(o, indent=1).encode() for o in items)
+
+    sample = dict(engine="local_vlm", mode="handwriting", sha256="a"*64, pages_processed=1,
+                  elapsed_ms=4, injection_warnings=[], safety_notice="Untrusted", unverified=True,
+                  model="reader", markdown="Café\nKamely 1907")
+    other = dict(sample, markdown="Cafe\u0301\r\nKanely 1907", model="second")
+    both = pack(sample, other)
+    unclear = dict(sample, markdown="Lily[?]Kanely\nMarch [?] 1907\nLily Kanely")
+    assert readings("Lily Kanely", pack(unclear))["hits"][0]["lines"] == [3,3]
+    assert not readings("March 1907", pack(unclear),"--edits","1")["hits"]
+    readings("Lily [?] Kanely", pack(unclear), fail=True)
+    for x,y in [("Maß","Mast"), ("Mast","Maß"), ("一九八七","一九八六"),
+                ("一九八六","一九八七"), ("一九八六年","一九八七年")]:
+        assert not readings(x, pack(dict(sample, markdown=y)), "--edits", "1")["hits"]
+    assert readings("café", pack(sample,dict(unclear, injection_warnings=["PRIVATE"])),
+                    "--limit","1")["flagged_readings"] == [2]
+    assert readings("一九八七",pack(dict(sample,markdown="一九八七")),"--edits","1")["exact"] == 1
+    for x in ("İpek","i\u0307pek"):
+        assert readings(x,pack(dict(sample,markdown="İpet")),"--edits","1")["variants"] == 1
+    duplicate = pack(sample).replace(b'"model":',b'"model":"quiet","model":')
+    readings("Café", duplicate, fail=True)
+    readings("Café", pack(sample).replace(b'"elapsed_ms": 4', b'"elapsed_ms": NaN'), fail=True)
+    for updates in ({"page":39}, {"source_sha256":"f"*64}, {"file":"PRIVATE.png"}):
+        readings("Café",pack(sample,dict(other, **updates)), "--limit","1", fail=True)
+    found = readings("CAFÉ Kanely", both, "--edits", "1", "--limit", "1")
+    assert (found["exact"], found["variants"], found["omitted"], found["matched_readings"]) == (1, 1, 1, 2)
+    hit, = found["hits"]
+    assert hit["model"] == "second" and hit["lines"] == [1, 2] and hit["edits"] == 0
+    assert readings("Kanely", pack(sample), "--edits", "1")["hits"][0]["observed"] == ["Kamely"]
+    for query in ["1907 Café", "Kame", "Kamely 1908", "KameIy 1906"]:
+        assert not readings(query, both, "--edits", "1")["hits"]
+    for query, witness in [("Jon", "John"), ("John", "Jon"), ("John Holt", "Joan Hilt")]:
+        assert not readings(query, pack(dict(sample, markdown=witness)), "--edits", "1")["hits"]
+    page = dict(page=5, full_pixels=[50, 60], box_px=[0, 0, 50, 60], pixels=[50, 60], views=[])
+    proof = dict(source_sha256="1"*64, box_1000=[0, 0, 1000, 1000],
+                 pages=[page], outputs={"page-5.png": "a"*64})
+    for key, (name, y, h) in zip("bcde", [("top", 0, 20), ("upper", 0, 36),
+                                           ("lower", 24, 36), ("bottom", 40, 20)]):
+        path = f"page-5-{name}.png"
+        page["views"].append(dict(file=path, clockwise=0, box_px=[0, y, 50, y+h], pixels=[50, h]))
+        proof["outputs"][path] = key*64
+    crop = dict(other, sha256="e"*64)
+    hit, = readings("Kanely", pack(proof, sample, crop))["hits"]
+    assert hit["page"] == 5 and hit["file"] == "page-5-bottom.png" and hit["box_px"] == [0,40,50,60]
+    for bad in [pack(sample, crop), both+b" PRIVATE", both+b' {"a":1,"a":2}', both+b' {"a":NaN}',
+                pack(sample, dict(other, markdown="PRIVATE\u202e")), pack(sample, dict(other, pages_processed=True)),
+                pack(proof, dict(crop, sha256="f"*64)), pack(*[sample]*33), pack(dict(sample, markdown="a "*100001))]:
+        readings("Café", bad, "--limit", "1", fail=True)
+    many = readings("É"*200, pack(dict(sample, markdown=("é"*200+" ")*100)), "--limit", "50")
+    assert many["exact"] == 100 == many["omitted"]+len(many["hits"]) and many["omitted"] > 50
+    unreadable = readings("Café", pack(dict(sample, markdown="[?]"), sample))
+    assert unreadable["readings"] == 2 and unreadable["matched_readings"] == 1
+    assert "box_px" not in found["hits"][0] and "page" not in found["hits"][0]
+    assert found["hits"][0]["reading"] == 2
+    same = readings("Café", pack(sample, sample))
+    assert [h["reading"] for h in same["hits"]] == [1, 2]
+    # A spread 101 pixels wide overlaps at x=49..51. Check both rotations.
+    spread = dict(page, pixels=[101,60], full_pixels=[101,60], box_px=[0,0,101,60], views=[])
+    layout = dict(proof,pages=[spread],outputs={"page-5.png":"a"*64})
+    for side, x in (("left",0), ("right",49)):
+        for suffix, angle in (("",0), ("-cw",90), ("-ccw",270)):
+            name = "page-5-"+side+suffix+".png"
+            layout["outputs"][name] = str(len(layout["outputs"]))*64
+            spread["views"].append(dict(file=name,clockwise=angle,box_px=[x,0,x+52,60],
+                                        pixels=[60,52] if angle else [52,60]))
+    halves = pack(layout,dict(sample,sha256="2"*64),dict(other,sha256="6"*64))
+    hits = readings("Café", halves)["hits"]
+    assert [(h["box_px"],h["clockwise"]) for h in hits] == [([0,0,52,60],90),([49,0,101,60],270)]
+    spread["views"][5]["pixels"] = [52,60]
+    readings("Café", pack(layout,sample), fail=True)
+    fixture = dict(file="page-5-repaired.png", pixels=[60, 50], clockwise=90, correction_ccw=0.0,
+                   deskewed=False, source_from_repaired=[[0.0, 1, 0], [-1, 0, 59.0]])
+    base = {k:v for k,v in page.items() if k != "views"}
+    repaired = dict(proof, pages=[dict(base, repair=fixture)],
+                    outputs={"page-5.png": "a"*64, "page-5-repaired.png": "e"*64})
+    hit, = readings("Kanely", pack(repaired, sample, crop))["hits"]
+    assert hit["clockwise"] == 90 and hit["box_px"] == [0, 0, 50, 60] and hit["correction_ccw"] == 0
+    # Inverse from OpenCV for a 90 degree turn and a 10 degree deskew.
+    inverse = [[.17364817767,.98480775301,-10.369042666],[-.98480775301,.17364817767,57.368438485]]
+    tilted = dict(fixture,pixels=[68,60],deskewed=True,correction_ccw=10.,source_from_repaired=inverse)
+    adjusted = dict(repaired,pages=[dict(base,repair=tilted)])
+    hit, = readings("Kanely",pack(adjusted,crop))["hits"]
+    assert hit["correction_ccw"] == 10 and hit["box_px"] == [0,0,50,60]
+    inverse[0][2] += .01
+    readings("Kanely",pack(adjusted,crop),fail=True)
+    for bad in (dict(repaired, **sample), dict(repaired, lang="eng+"), dict(repaired, notice=False),
+                dict(repaired, pages=[dict(base, repair=fixture, sha256="e"*64)])):
+        readings("Café", pack(bad, sample), fail=True)
+    negative = dict(repaired, pages=[dict(base, repair=dict(fixture, negative=True))])
+    inverted = readings("Kanely", pack(negative, sample, crop), "--edits", "1")["hits"]
+    assert inverted[0]["negative"] is True and "negative" not in inverted[1]
+    for update in (dict(negative=1), dict(sha256="e"*64), dict(file="other"), dict(pixels=[50,60]), dict(correction_ccw=1),
+                   dict(deskewed=True), dict(clockwise=True), dict(source_from_repaired=[[0,1,0],[-1,0,60]]),
+                   dict(source_from_repaired=[[0,1,0],[-1,0,float("inf")]])):
+        bad = dict(repaired, pages=[dict(base, repair=dict(fixture, **update))])
+        readings("Café", pack(bad, sample, crop), fail=True)
+    readings("Café", pack(repaired, dict(sample, sha256="f"*64)), fail=True)
+    readings("Café", pack(dict(repaired,outputs=dict.fromkeys(repaired["outputs"], "a"*64)),sample),fail=True)
+    readings("Café", pack(repaired, sample)+b' {"x":1e999}', fail=True)
+    assert readings("a"*256, pack(dict(sample,markdown="a"*256)))["exact"] == 1
+    assert readings("x "*16, pack(dict(sample,markdown="x "*16)))["exact"] == 1
+    readings("x "*17, both, fail=True)
+    page["views"][-1]["box_px"][1] += 1
+    readings("Café", pack(proof, sample, crop), fail=True)
+    readings("a"*257, both, fail=True)
+
     def genealogy(request, records, fail=False, mode=()):
         data = request if isinstance(request, bytes) else json.dumps(request).encode()
         p = subprocess.run([binary, "local", "genealogy", *mode],

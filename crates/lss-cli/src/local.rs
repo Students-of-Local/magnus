@@ -27,6 +27,8 @@ pub enum Tool {
     Places,
     /// Compare publisher claims, hosting hints and declared dependencies from JSON stdin.
     Provenance,
+    /// Search alternate handwriting readings of the same scan on stdin.
+    Readings,
     /// Filter CSV or TSV by column. Pipe a JSON request line followed by the table.
     Table,
     /// Offline session summaries. Pipe JSONL to index DB or one JSON search to find DB.
@@ -75,6 +77,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Motion => include_str!("local/motion.py"),
         Tool::Inspect => include_str!("local/inspect_data.py"),
         Tool::Math => include_str!("local/calculus.py"),
+        Tool::Readings => include_str!("local/readings.py"),
         Tool::Provenance => include_str!("local/provenance.py"),
         Tool::Audit | Tool::Traces => include_str!("local/traces.py"),
         Tool::Tree => TREE,
@@ -119,6 +122,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
                 | Tool::Traces
                 | Tool::Tree
                 | Tool::Provenance
+                | Tool::Readings
                 | Tool::Dataset
                 | Tool::Table
         ) {
