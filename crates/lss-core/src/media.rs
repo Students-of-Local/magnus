@@ -134,12 +134,7 @@ pub async fn fetch_transcript_with_query(
     } else {
         lang.trim()
     };
-    if sub_lang.len() > 48
-        || sub_lang.eq_ignore_ascii_case("all")
-        || !sub_lang
-            .split('-')
-            .all(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric()))
-    {
+    if !command::caption_language(sub_lang) {
         return Err(LssError::InvalidArgument {
             field: "lang".into(),
             message: "expected a language tag such as en or pt-BR".into(),
@@ -165,7 +160,7 @@ pub async fn fetch_transcript_with_query(
         "--write-subs".to_string(),
         "--write-auto-subs".to_string(),
         "--sub-langs".to_string(),
-        format!("{sub_lang}.*,{sub_lang}"),
+        format!("(?i)^{sub_lang}(?:-[a-z0-9]+)*$"),
         "--sub-format".to_string(),
         "vtt/srt/best".to_string(),
         "--no-warnings".to_string(),
