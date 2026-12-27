@@ -1187,25 +1187,38 @@ async fn collect_sources(
     collect_planned(pending.into_iter(), &[], parsed_q, opts).await
 }
 
+// Only an explicit research request extends past the short page-fill grace.
+// Broad presets and inferred sources retain the ordinary latency budget.
+fn keep_until_timeout(requested: &[String], source: &str) -> bool {
+    let preset = match source {
+        "arxiv" => ["papers", "academic"],
+        "huggingface" | "hf" | "hf_datasets" | "zenodo" | "dataverse" | "harvard_dataverse" => {
+            ["datasets", "ml_datasets"]
+        }
+        _ => return false,
+    };
+    requested.iter().any(|name| {
+        let name = name.trim();
+        name.eq_ignore_ascii_case(source) || preset.iter().any(|key| name.eq_ignore_ascii_case(key))
+    })
+}
+
 async fn collect_planned(
     futures: impl Iterator<Item = impl Future<Output = (Vec<SearchHit>, SourceDiagnostic)>>,
     sources: &[String],
     parsed_q: &operators::ParsedQuery,
     opts: &SearchOptions,
 ) -> (Vec<SearchHit>, Vec<SourceDiagnostic>) {
-    // Split before polling so expiry drops ordinary work, including its
-    // breaker updates, while the requested arXiv deadline keeps running.
-    let requested = opts.sources.iter().any(|s| {
-        matches!(
-            s.trim().to_ascii_lowercase().as_str(),
-            "arxiv" | "papers" | "academic"
-        )
-    });
+    // Split before polling so the cutoff drops ordinary requests (including
+    // breaker updates) without restarting any provider deadline.
     let mut pending = FuturesUnordered::new();
-    let mut paper = FuturesUnordered::new();
+    let mut retained = FuturesUnordered::new();
     for (i, future) in futures.enumerate() {
-        if requested && sources.get(i).is_some_and(|s| s == "arxiv") {
-            paper.push(future);
+        if sources
+            .get(i)
+            .is_some_and(|s| keep_until_timeout(&opts.sources, s))
+        {
+            retained.push(future);
         } else {
             pending.push(future);
         }
@@ -1214,21 +1227,22 @@ async fn collect_planned(
     let mut cutoff_ms = None;
     let wide = frontier::selected(&opts.sources);
     let mut lead = None;
-    let total_sources = pending.len() + paper.len();
+    let total_sources = pending.len() + retained.len();
     let filters = parsed_q.has_filters().then_some(parsed_q);
     let mut by_key = HashMap::new();
     let mut diagnostics = Vec::new();
     let mut grace_deadline: Option<tokio::time::Instant> = None;
 
     loop {
-        let mut ready = futures::stream::select(&mut paper, &mut pending);
+        let mut ready = futures::stream::select(&mut retained, &mut pending);
         let next_item = if let Some(deadline) = grace_deadline {
             tokio::select! {
                 biased;
                 _ = tokio::time::sleep_until(deadline) => {
                     cutoff_ms = Some(started.elapsed().as_millis() as u64);
                     pending.clear();
-                    paper.next().await
+                    grace_deadline = None;
+                    retained.next().await
                 }
                 item = ready.next() => item,
             }
@@ -1261,11 +1275,8 @@ async fn collect_planned(
             add_source_hits(&mut by_key, hits, opts.hidden_gems, filters);
         }
         diagnostics.push(diag);
-        if cutoff_ms.is_some() {
-            break;
-        }
-
-        if grace_deadline.is_none()
+        if cutoff_ms.is_none()
+            && grace_deadline.is_none()
             && !wide
             && !law_lookup(&opts.sources)
             && total_sources >= 3
@@ -2152,6 +2163,134 @@ mod tests {
         assert_eq!(hits.len(), 4);
         assert!(hits.iter().any(|h| h.source == "d"));
         assert!(!hits.iter().any(|h| h.source == "e"));
+    }
+
+    #[test]
+    fn dataset_deadlines_require_a_matching_request() {
+        for source in [
+            "huggingface",
+            "hf",
+            "hf_datasets",
+            "zenodo",
+            "dataverse",
+            "harvard_dataverse",
+        ] {
+            assert!(keep_until_timeout(
+                &[format!(" {} ", source.to_uppercase())],
+                source
+            ));
+            for preset in ["datasets", "ML_DATASETS"] {
+                assert!(keep_until_timeout(&[preset.into()], source));
+            }
+            for other in ["all", "ml", "web", "hf_models", "papers"] {
+                assert!(!keep_until_timeout(&[other.into()], source));
+            }
+        }
+        assert!(!keep_until_timeout(&["hf".into()], "zenodo"));
+        assert!(!keep_until_timeout(&["datasets".into()], "arxiv"));
+        assert!(!keep_until_timeout(&["github".into()], "github"));
+    }
+
+    #[tokio::test]
+    async fn dataset_deadlines_keep_all_requested_results_and_failures() {
+        let parsed = operators::ParsedQuery::parse("rainfall", &[], &[], None);
+        let opts = SearchOptions {
+            sources: vec![" ML_DATASETS ".into(), "papers".into()],
+            limit: 1,
+            ..Default::default()
+        };
+        let plan = [
+            "a",
+            "b",
+            "c",
+            "d",
+            "e",
+            "github",
+            "huggingface",
+            "dataverse",
+            "zenodo",
+            "arxiv",
+        ]
+        .map(String::from);
+        // An ordinary request stays pending. Once grace drops it, wake all
+        // original in-flight catalog requests without relying on timer order.
+        let (tx, rx) = tokio::sync::watch::channel(());
+        let mut tx = Some(tx);
+        let pending = plan.iter().map(|name| {
+            let hold = (name == "github").then(|| tx.take().unwrap());
+            let mut rx = rx.clone();
+            async move {
+                if let Some(_hold) = hold {
+                    std::future::pending::<()>().await;
+                }
+                if matches!(
+                    name.as_str(),
+                    "huggingface" | "dataverse" | "zenodo" | "arxiv"
+                ) {
+                    rx.changed().await.unwrap_err();
+                }
+                if name == "dataverse" {
+                    return (
+                        vec![],
+                        SourceDiagnostic {
+                            source: name.clone(),
+                            ok: false,
+                            error: Some("provider timeout".into()),
+                            elapsed_ms: 410,
+                            hit_count: 0,
+                        },
+                    );
+                }
+                let title = if name == "zenodo" {
+                    "rainfall"
+                } else {
+                    "archive"
+                };
+                let hit = mk_hit(
+                    title,
+                    &format!("https://example.org/{name}"),
+                    name,
+                    "dataset",
+                );
+                report_hits(name.clone(), vec![hit], 0, true)
+            }
+        });
+        let (hits, diagnostics) = tokio::time::timeout(
+            Duration::from_secs(5),
+            collect_planned(pending, &plan, &parsed, &opts),
+        )
+        .await
+        .unwrap();
+        assert_eq!(diagnostics.len(), plan.len());
+        assert_eq!(hits.len(), 8);
+        assert!(hits.iter().any(|h| h.url.ends_with("/zenodo")));
+        let diag = |name: &str| diagnostics.iter().find(|d| d.source == name).unwrap();
+        assert_eq!(diag("dataverse").error.as_deref(), Some("provider timeout"));
+        assert!(diag("github").error.as_ref().unwrap().contains("grace"));
+        for name in ["arxiv", "huggingface", "zenodo"] {
+            assert!(diag(name).ok);
+        }
+        let mut response = SearchResponse {
+            safety_notice: String::new(),
+            query: "rainfall".into(),
+            total_hits: hits.len(),
+            elapsed_ms: 0,
+            cached: false,
+            private_mode: false,
+            transport: "direct".into(),
+            reranked_with_liquid: false,
+            hits,
+            diagnostics,
+        };
+        // Keep only the provider failure to isolate the cache condition.
+        let dropped = response
+            .diagnostics
+            .iter_mut()
+            .find(|d| d.source == "github")
+            .unwrap();
+        dropped.ok = true;
+        dropped.error = None;
+        assert!(!complete_search(&response, &plan));
     }
 
     #[tokio::test]

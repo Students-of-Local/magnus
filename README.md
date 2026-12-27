@@ -683,6 +683,8 @@ Sources include `ddg` (races DuckDuckGo HTML and Bing RSS), `bing`, `marginalia`
 
 Presets for `--sources`: `web`, `social`, `archives`, `books`, `papers`, `datasets` (`huggingface,zenodo,dataverse,github,arxiv`), `models` (`hf_models,github,arxiv`), `ml` (`huggingface,hf_models,arxiv,openalex,github,zenodo`), `video`, `assets` (`wikimedia,openverse,archive_video,archive_audio`), `broll` (`archive_video,wikimedia_video,media`), `images` (`wikimedia,openverse`), `sfx` (`openverse_audio,archive_audio,wikimedia_audio`), `gems`, `commerce`, and `all`.
 
+Try `ms search "air quality" --sources datasets --limit 5 --timeout-ms 3000 --json`. With this preset or an explicit catalog selection, the requested Hugging Face dataset, Zenodo and Harvard Dataverse searches keep their original timeouts even after the page fills. This can take longer than a general web search. Inspect each entry in `diagnostics` before reporting a gap. A failed catalog may still contain relevant data.
+
 #### Search a publisher directly
 
 Register a public RSS or Atom feed and search it by name. The full MCP source tool accepts `kind: "feed"` too.
