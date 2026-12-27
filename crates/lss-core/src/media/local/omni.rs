@@ -1,5 +1,5 @@
 use super::{
-    Hit, invalid, kind, text_matches,
+    Hit, LocalInput, invalid, kind, text_matches,
     visual::{self, FRAMES, PIXELS, decode},
 };
 use crate::{config::Config, error::Result, liquid::DecisionQuestion};
@@ -407,60 +407,10 @@ fn aligned(images: &[(Hit, Vec<u8>)], selected: &[usize], start: usize, times: &
         })
 }
 
-struct VideoInput {
-    file: File,
-    before: std::fs::Metadata,
-}
-
-impl VideoInput {
-    fn open(path: &Path) -> Option<Self> {
-        #[cfg(unix)]
-        let file = {
-            use rustix::fs::{Mode, OFlags, open};
-            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-            File::from(open(path, flags, Mode::empty()).ok()?)
-        };
-        #[cfg(windows)]
-        let file = {
-            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-            // Open the reparse point itself and deny write and delete sharing.
-            let f = File::options()
-                .read(true)
-                .share_mode(1)
-                .custom_flags(0x00200000)
-                .open(path)
-                .ok()?;
-            if f.metadata().ok()?.file_attributes() & 0x400 != 0 {
-                return None;
-            }
-            f
-        };
-        #[cfg(not(any(unix, windows)))]
-        let file = File::open(path).ok()?;
-        let before = file.metadata().ok()?;
-        before.is_file().then_some(Self { file, before })
-    }
-
-    fn unchanged(&self, path: &Path) -> Option<()> {
-        let now = path.symlink_metadata().ok()?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if (now.dev(), now.ino()) != (self.before.dev(), self.before.ino()) {
-                return None;
-            }
-        }
-        (now.is_file()
-            && now.len() == self.before.len()
-            && now.modified().ok()? == self.before.modified().ok()?)
-        .then_some(())
-    }
-}
-
 async fn inspect_video(
     bin: &str,
     path: &Path,
-    mut input: VideoInput,
+    mut input: LocalInput,
     start: usize,
     until: Instant,
 ) -> Option<(VideoWindow, Vec<(Hit, Vec<u8>)>)> {
@@ -536,7 +486,7 @@ pub async fn video_window(
         ));
     }
     let input =
-        VideoInput::open(path).ok_or_else(|| invalid("Cannot open a regular local video"))?;
+        LocalInput::open(path).ok_or_else(|| invalid("Cannot open a regular local video"))?;
     let (client, url, _) = probe(&cfg.liquid.base_url)
         .await
         .filter(|(_, _, m)| m.as_array().is_some_and(|a| a.iter().any(|v| v == "image")))
@@ -631,9 +581,9 @@ fn video_input_rejects_links_fifos_and_file_swaps() {
     fs::write(&path, b"abc").unwrap();
     symlink(&path, &link).unwrap();
     mkfifoat(CWD, &pipe, Mode::RUSR | Mode::WUSR).unwrap();
-    assert!(VideoInput::open(&link).is_none());
-    assert!(VideoInput::open(&pipe).is_none());
-    let input = VideoInput::open(&path).unwrap();
+    assert!(LocalInput::open(&link).is_none());
+    assert!(LocalInput::open(&pipe).is_none());
+    let input = LocalInput::open(&path).unwrap();
     assert!(input.unchanged(&path).is_some());
     fs::rename(&path, dir.path().join("old.mkv")).unwrap();
     fs::write(&path, b"def").unwrap();
