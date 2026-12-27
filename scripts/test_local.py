@@ -82,6 +82,9 @@ def check_files(d, root, binary, private):
                                        env=dict(os.environ, LSS_MEDIA_PYTHON=sys.executable))
     assert "yamnet.onnx" in json.loads(trailing)
     assert call("inspect", "python", private)["result"]["issues"][0]["reason"] == "syntax"
+
+
+def record_tools(root, binary):
     import io, zipfile
     def tree(data, *args, fail=False):
         p = subprocess.run([binary, "local", "tree", *args], input=data, cwd=root,
@@ -104,6 +107,11 @@ def check_files(d, root, binary, private):
                 archive.writestr(name, "PRIVATE")
         return buf.getvalue()
 
+    return tree, gedzip
+
+
+def check_records(d, root, binary, private):
+    tree, gedzip = record_tools(root, binary)
     ged = """0 HEAD
 1 CHAR UTF-8
 0 @I1@ INDI
@@ -212,6 +220,10 @@ def check_files(d, root, binary, private):
     point = tree(precise, "--map")["features"][0]
     assert point["properties"]["latitude_text"] == "N40.123456789012345"
     assert point["geometry"]["coordinates"] == [-75.123456789012345, 40.123456789012345]
+
+
+def check_family_pages(d, root, binary, private):
+    tree, _ = record_tools(root, binary)
     long = b'1 NOTE here '+b'"'*3745+b'\n2 CONC '+b'"'*3750+b'\n'
     block = b'0 HEAD\n0 @I1@ INDI\n'+long*3+b'0 TRLR\n'
     hit = tree(block, "here")
@@ -395,6 +407,9 @@ def check_files(d, root, binary, private):
     assert [r["row"] for page in pages(q,big) for r in page["matches"]] == list(range(1,9))
     assert genealogy(dict(q,focus=20000),dense)["matches"][0]["row"] == 20000
 
+
+def check_places(d, root, binary, private):
+    tree, gedzip = record_tools(root, binary)
     def places(op, data, db, fail=False):
         p = subprocess.run([binary, "local", "places", op, db], input=data, cwd=root,
                            env=dict(os.environ, LSS_LOCAL_PYTHON=sys.executable),
@@ -524,6 +539,8 @@ def check_files(d, root, binary, private):
     invalid("registers", blob[:-5], blob.replace(b"5 LATI N10",b"5 LATI N91"))
     assert len(list(folder.iterdir())) == 7
 
+
+def check_collection(d, root, binary, private):
     def collect(name, raw, *args, fail=False, local=False, stdin=None):
         cmd = ["local", "dataset"] if local else ["collect"]
         run = subprocess.run([binary, "--config", private, *cmd, name, "--source", "study", *args],
@@ -809,10 +826,12 @@ def run(check):
             raise RuntimeError(f'{check.__name__} exited before completing') from error
 
 
-# Independent workspaces let the two groups use the same filenames and launch
-# real processes concurrently. Wait for both cleanups before reporting success.
-with ThreadPoolExecutor(max_workers=2) as pool:
-    jobs = [pool.submit(run, check) for check in (check_files, check_board)]
+# Copy the CLI and fixtures separately for each group. Let every workspace
+# finish cleanup before reporting a failure from any of the workers.
+with ThreadPoolExecutor(max_workers=3) as pool:
+    checks = (check_family_pages, check_places, check_board,
+              check_records, check_files, check_collection)
+    jobs = [pool.submit(run, check) for check in checks]
     for job in jobs:
         job.result()
 print("Portable local CLI passed")
