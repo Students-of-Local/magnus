@@ -245,7 +245,7 @@ mod tests {
         route.private_mode = false;
         assert!(log.lock().unwrap().is_empty());
         let index = || response(200, format!("{ROWS:256}"));
-        let html = "<p>Historical evidence</p>";
+        let html = r#"<p>Historical evidence</p><a href="/reports/data.html">Data</a><a href="guide.html">Guide</a>"#;
         let mut partial = response(200, html.into());
         partial
             .headers_mut()
@@ -273,6 +273,23 @@ mod tests {
         assert!(found.used_archive_fallback && found.untrusted_source);
         assert!(found.markdown.contains("Historical evidence"));
         assert_eq!(found.url, TARGET);
+        assert!(
+            found
+                .links
+                .iter()
+                .any(|s| s == "https://pub.example/reports/data.html")
+        );
+        assert!(
+            found
+                .links
+                .iter()
+                .any(|s| s == "https://pub.example/guide.html")
+        );
+        assert!(
+            found
+                .markdown
+                .contains("https://pub.example/reports/data.html")
+        );
         let calls = log.lock().unwrap();
         assert_eq!(calls.len(), 2);
         assert!(calls[0].starts_with(

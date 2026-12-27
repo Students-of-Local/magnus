@@ -366,7 +366,10 @@ fn build_scrape_result(
     include_raw_html: bool,
     started: Instant,
 ) -> Result<ScrapeResult> {
-    let extracted = markdown::extract_html(html, final_url, max_chars);
+    // Raw archive captures preserve the publisher's relative links. The
+    // snapshot URL identifies the evidence, not the original document base.
+    let base = if used_archive { url } else { final_url };
+    let extracted = markdown::extract_html(html, base, max_chars);
     if let Some(kind) = extracted.challenge_detected {
         return Err(LssError::ChallengeBlocked {
             url: final_url.into(),
