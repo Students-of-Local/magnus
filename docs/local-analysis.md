@@ -1,6 +1,6 @@
 # Inspect local data and calculate with one variable
 
-Use Python 3.11 or newer. Python source inspection uses the standard library. CSV needs NumPy. STL also needs trimesh and SciPy. Symbolic operations need SymPy. Choose interpreters with those packages already available. The programs make no network requests or installations.
+Use Python 3.11 or newer. Python source inspection uses the standard library. CSV needs NumPy. STL topology inspection also needs trimesh and SciPy. Symbolic operations need SymPy. Choose interpreters with those packages already available. The programs make no network requests or installations.
 
 ```sh
 python3 -I crates/lss-cli/src/local/inspect_data.py csv samples.csv temperature
@@ -111,3 +111,19 @@ ms bytes records '48:u16le:0:5=21,12:f32le=0..2' --stride 50 --from 84 < part.st
 - Supply a stride of 1 to 65,536 bytes. The first record begins at `--from` (default zero). Stop before `--to` (default end of file). Set the end explicitly to exclude a trailer. A partial record, out-of-range field or short file fails the request. This reads the layout you give it. Check the format and declared count first.
 - All 1 to 8 conditions must match the same record. Use the field syntax above with a byte offset **within** each record. Append `=value` or an inclusive `=min..max`. Use decimal integers or unsigned `0x` values. Finite float bounds round directly to the field precision. Both signs of zero compare equal. Stored infinities and NaNs never match. Keep the expression within 4,096 bytes. Command arguments can appear in process lists and history.
 - Each offset is the absolute starting byte of a matching record. Ask for 1 to 64 hits with `--limit` (default 10). When `more` is true, use `next_from` as the new `--from`. Keep the end, stride, expression and original file, and add `--expect` with the original SHA-256. To inspect a hit at byte 184, run `ms bytes fields '196:f32le,232:u16le' --expect "$digest" < part.stl` with that digest.
+
+## Find an STL facet
+
+Use binary stdin with Python 3.11 or newer. The standard library is enough for this route. Use `local inspect stl` for topology and nearest points.
+
+~~~sh
+ms local mesh stl --box -1 -1 0 1 1 2 --limit 3 < part.stl
+ms local mesh stl --face 7 < part.stl
+ms local mesh stl --at 384 < part.stl
+~~~
+
+With no filter you get the first eight facets. Choose one filter. `--face` counts from 1 across all solids. `--at` finds the record containing a decimal byte offset from 0. `--box` takes minimum x, y, z then maximum x, y, z in stored coordinates. Clipping includes contact and crossings with all three vertices outside. Floating point rounding can affect near-contact results. STL supplies no standard unit. Check the evidence before using it for measurements or manufacturing.
+
+Each hit has the original normal, vertices, solid number, byte offset and length. Text ranges run from the beginning of the facet line through the endfacet line including indentation and line endings. A binary hit is exactly 50 bytes with the final two bytes reported as an unsigned attribute. Binary size takes priority over header text. A single trailing LF or CRLF is counted separately. Use the SHA-256 to confirm every page came from the same file. Continue with `--after` and the returned `next` while `more` is true. The total `matched` includes earlier pages.
+
+The reader checks the full file before returning a page. Limits are 128 MiB, two million facets, 4096 bytes per text line, 512 UTF-8 bytes per printable name, absolute numeric values through one billion, 1 to 32 hits and 32 KiB of JSON. For a text exporter that changes a solid's name on its closing line, `--recover-labels` keeps the opening label and reports the number of disagreements and both line offsets of the first one. Treat the label as disputed.
