@@ -378,16 +378,72 @@ fn pooled(
 const MAX_PACED_HOSTS: usize = 512;
 const MAX_RETRY_AFTER_CAP: Duration = Duration::from_secs(60);
 
-/// Lightweight in-memory per-host rate limiter and `Retry-After` backoff guard
-/// so LSS never bursts or triggers IP bans on public endpoints.
+/// In-memory per-host pacing and `Retry-After` backoff for public endpoints.
 #[derive(Default)]
 pub struct HostRateLimiter {
-    next_allowed: Mutex<HashMap<String, Instant>>,
+    schedule: Mutex<HostSchedule>,
+}
+
+#[derive(Default)]
+struct HostSchedule {
+    next_allowed: HashMap<String, Instant>,
+    // At capacity, remember the longest untracked cooldown even after a slot frees up.
+    untracked_until: Option<Instant>,
+}
+
+impl HostSchedule {
+    fn next(&mut self, host: &str, now: Instant) -> Option<Instant> {
+        if let Some(&next) = self.next_allowed.get(host) {
+            return Some(next);
+        }
+        if self.next_allowed.len() >= MAX_PACED_HOSTS {
+            self.next_allowed.retain(|_, next| *next > now);
+        }
+        (self.next_allowed.len() < MAX_PACED_HOSTS).then_some(self.untracked_until.unwrap_or(now))
+    }
+
+    fn try_acquire(
+        &mut self,
+        host: &str,
+        started: Instant,
+        now: Instant,
+        min_interval: Duration,
+        max_wait: Duration,
+    ) -> Result<Option<Instant>> {
+        let next = self.next(host, now).ok_or_else(|| LssError::RateLimited {
+            provider: host.to_owned(),
+            reason: "host pacing table is full".into(),
+        })?;
+        if next.max(now).duration_since(started) > max_wait {
+            return Err(LssError::RateLimited {
+                provider: host.to_owned(),
+                reason: format!(
+                    "host in Retry-After cooldown ({}ms remaining, cap {}ms)",
+                    next.saturating_duration_since(now).as_millis(),
+                    max_wait.as_millis()
+                ),
+            });
+        }
+        if next > now {
+            return Ok(Some(next));
+        }
+        self.next_allowed
+            .insert(host.to_owned(), now + min_interval);
+        Ok(None)
+    }
 }
 
 impl HostRateLimiter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn paced_host(host: &str) -> Option<String> {
+        let key = host.trim().to_ascii_lowercase();
+        match key.as_str() {
+            "" | "localhost" | "127.0.0.1" | "::1" => None,
+            _ => Some(key),
+        }
     }
 
     /// Wait politely until the next slot for `host` opens, advancing the host schedule
@@ -399,65 +455,37 @@ impl HostRateLimiter {
         min_interval: Duration,
         max_wait: Duration,
     ) -> Result<()> {
-        let key = host.trim().to_ascii_lowercase();
-        if key.is_empty() || key == "localhost" || key == "127.0.0.1" || key == "::1" {
+        let Some(key) = Self::paced_host(host) else {
             return Ok(());
-        }
-
-        let wait = {
-            let mut guard = self
-                .next_allowed
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let now = Instant::now();
-            if guard.len() >= MAX_PACED_HOSTS {
-                guard.retain(|_, &mut next| next > now);
-                if guard.len() >= MAX_PACED_HOSTS {
-                    guard.clear();
-                }
-            }
-            let next = guard.get(&key).copied().unwrap_or(now);
-            if next > now {
-                let needed = next.saturating_duration_since(now);
-                if needed > max_wait {
-                    return Err(LssError::RateLimited {
-                        provider: key,
-                        reason: format!(
-                            "host in Retry-After cooldown ({}ms remaining, cap {}ms)",
-                            needed.as_millis(),
-                            max_wait.as_millis()
-                        ),
-                    });
-                }
-                guard.insert(key, next + min_interval);
-                needed
-            } else {
-                guard.insert(key, now + min_interval);
-                Duration::ZERO
-            }
         };
 
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
+        let mut started = None;
+        loop {
+            let wake = {
+                let mut schedule = self.schedule.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                let start = *started.get_or_insert(now);
+                schedule.try_acquire(&key, start, now, min_interval, max_wait)?
+            };
+            let Some(wake) = wake else {
+                return Ok(());
+            };
+            tokio::time::sleep_until(wake.into()).await;
         }
-        Ok(())
     }
 
     /// Record a server-requested cooldown (`Retry-After`) for `host`.
     pub fn record_retry_after(&self, host: &str, delay: Duration) {
-        let key = host.trim().to_ascii_lowercase();
-        if key.is_empty() {
+        let Some(key) = Self::paced_host(host) else {
             return;
-        }
-        let capped = delay.min(MAX_RETRY_AFTER_CAP);
-        let until = Instant::now() + capped;
-        let mut guard = self
-            .next_allowed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.entry(key).or_insert(until);
-        if until > *entry {
-            *entry = until;
+        };
+        let mut schedule = self.schedule.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let until = now + delay.min(MAX_RETRY_AFTER_CAP);
+        if let Some(next) = schedule.next(&key, now) {
+            schedule.next_allowed.insert(key, next.max(until));
+        } else {
+            schedule.untracked_until = Some(schedule.untracked_until.unwrap_or(now).max(until));
         }
     }
 }
@@ -785,6 +813,99 @@ mod tests {
 
         let past = (chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc2822();
         assert_eq!(parse_retry_after(&past), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn host_rate_limiter_spaces_waiters_with_their_original_budgets() {
+        let mut schedule = HostSchedule::default();
+        let host = "shared.example";
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let at = |t| start + ms(t);
+        let attempt = |schedule: &mut HostSchedule, t, budget| {
+            schedule.try_acquire(host, start, at(t), ms(30), ms(budget))
+        };
+        schedule.next_allowed.insert(host.into(), at(80));
+        for budget in [100, 150, 150] {
+            assert_eq!(attempt(&mut schedule, 0, budget).unwrap(), Some(at(80)));
+        }
+        schedule.next_allowed.insert(host.into(), at(120));
+        assert!(matches!(
+            attempt(&mut schedule, 80, 100),
+            Err(LssError::RateLimited { .. })
+        ));
+        for _ in 0..2 {
+            assert_eq!(attempt(&mut schedule, 80, 150).unwrap(), Some(at(120)));
+        }
+        assert_eq!(attempt(&mut schedule, 120, 150).unwrap(), None);
+        assert_eq!(attempt(&mut schedule, 120, 150).unwrap(), Some(at(150)));
+        assert_eq!(attempt(&mut schedule, 150, 150).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn host_rate_limiter_rechecks_on_wake() {
+        let limiter = HostRateLimiter::new();
+        let host = "queued.example";
+        limiter.record_retry_after(host, Duration::from_millis(80));
+        let mut queued =
+            std::pin::pin!(limiter.acquire(host, Duration::ZERO, Duration::from_secs(2)));
+        assert!(futures::poll!(&mut queued).is_pending());
+        limiter.record_retry_after(" QUEUED.example ", MAX_RETRY_AFTER_CAP);
+        limiter
+            .acquire("other.example", Duration::ZERO, Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(matches!(queued.await, Err(LssError::RateLimited { .. })));
+    }
+
+    #[tokio::test]
+    async fn host_rate_limiter_cancel_does_not_reserve_a_slot() {
+        let limiter = HostRateLimiter::new();
+        let host = "cancel.example";
+        let interval = Duration::from_secs(5);
+        limiter
+            .acquire(host, interval, Duration::ZERO)
+            .await
+            .unwrap();
+        let before = limiter.schedule.lock().unwrap().next_allowed[host];
+        {
+            let mut pending = std::pin::pin!(limiter.acquire(host, interval, interval));
+            assert!(futures::poll!(&mut pending).is_pending());
+        }
+        assert_eq!(limiter.schedule.lock().unwrap().next_allowed[host], before);
+    }
+
+    #[tokio::test]
+    async fn host_rate_limiter_keeps_active_cooldowns_at_capacity() {
+        let limiter = HostRateLimiter::new();
+        for index in 0..MAX_PACED_HOSTS {
+            limiter.record_retry_after(&format!("{index}.example"), MAX_RETRY_AFTER_CAP);
+        }
+        for host in ["0.example", "extra.example"] {
+            assert!(matches!(
+                limiter.acquire(host, Duration::ZERO, Duration::ZERO).await,
+                Err(LssError::RateLimited { .. })
+            ));
+        }
+        let zero = Duration::ZERO;
+        limiter.record_retry_after("localhost", MAX_RETRY_AFTER_CAP);
+        limiter.acquire("localhost", zero, zero).await.unwrap();
+        assert!(limiter.schedule.lock().unwrap().untracked_until.is_none());
+        let extra = "extra.example";
+        limiter.record_retry_after(extra, MAX_RETRY_AFTER_CAP);
+        let mut schedule = limiter.schedule.lock().unwrap();
+        assert_eq!(schedule.next_allowed.len(), MAX_PACED_HOSTS);
+        let now = Instant::now();
+        schedule.next_allowed.insert("1.example".into(), now);
+        assert!(schedule.next(extra, now).unwrap() > now);
+        assert_eq!(schedule.next_allowed.len(), MAX_PACED_HOSTS - 1);
+        let later = now + MAX_RETRY_AFTER_CAP;
+        assert_eq!(
+            schedule
+                .try_acquire(extra, later, later, zero, zero)
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
