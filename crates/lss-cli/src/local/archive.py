@@ -31,20 +31,22 @@ def fold(s):
 def entries(raw):
     files, bounds = directory(raw)
     require(min(bounds) == 0)
-    seen, parents = {}, set()
+    spellings, seen, parents = {}, {}, set()
     for f in files:
         name = f.filename
         require(len(name.encode()) <= 1024 and printable(name))
         require(not re.search("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]", name))
         pieces = fold(normalized(name.removesuffix("/"))).split("/")
         require(len(pieces) <= 64 and all(not p.endswith(".") and p == p.rstrip() and ":" not in p for p in pieces))
-        key = "/".join(pieces)
-        require(key not in seen and (f.is_dir() or key not in parents))
-        seen[key] = f.is_dir()
-        for i in range(1, len(pieces)):
-            parent = "/".join(pieces[:i])
-            require(seen.get(parent, True))
-            parents.add(parent)
+        # Intern each path component once, including implicit parent folders.
+        node = 0
+        for key, part in zip(pieces, name.removesuffix("/").split("/"), strict=True):
+            require(seen.get(node, True))
+            parents.add(node)
+            node, original = spellings.setdefault((node, key), (len(spellings)+1, part))
+            require(original == part)
+        require(node not in seen and (f.is_dir() or node not in parents))
+        seen[node] = f.is_dir()
         require(stat.S_IFMT(f.external_attr >> 16) in (0, stat.S_IFDIR if f.is_dir() else stat.S_IFREG))
         data = payload(raw, f, bounds[f.header_offset], strict=True)
         if f.is_dir():
@@ -53,30 +55,39 @@ def entries(raw):
             yield f, data
 
 
+def origins(text, fold_case):
+    # Canonical decomposition gives both strings the same sequence of units.
+    # Reorder their source indexes with the marks, preserving equal classes.
+    marks = []
+    for i, char in enumerate(text):
+        for c in unicodedata.normalize("NFD", char.casefold() if fold_case else char):
+            order = unicodedata.combining(c)
+            if order:
+                marks.append((order, i))
+            else:
+                if marks:
+                    yield from (k for _, k in sorted(marks))
+                    marks.clear()
+                yield i
+    yield from (k for _, k in sorted(marks))
+
+
 def span(text, folded, at, end):
-    if text.isascii():
+    if text.isascii() or text == folded:
         return at, end
-    # Folding can expand one character, then NFC can compose across two.
-    # Measure both edges in canonical decomposition units instead.
-    def units(s):
-        return len(unicodedata.normalize("NFD", s))
-    left, right = units(folded[:at]), units(folded[:end])
-    pos = start = 0
-    for i, c in enumerate(text):
-        width = units(c.casefold())
-        if pos <= left < pos+width:
-            start = i
-        pos += width
-        if pos >= right:
-            return start, i+1
-    raise ValueError
+    positions = zip(origins(text, True), origins(folded, False), strict=True)
+    source = [i for i,j in positions if at <= j < end]
+    return min(source), max(source)+1
 
 
 def passage(data, query):
-    codec = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig"
+    codec = "utf-16" if data.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8"
     match = None
     try:
-        with io.TextIOWrapper(io.BytesIO(data), encoding=codec) as source:
+        stream = io.BytesIO(data)
+        if data.startswith(b"\xef\xbb\xbf"):
+            stream.seek(3)
+        with io.TextIOWrapper(stream, encoding=codec) as source:
             for n, raw in enumerate(iter(lambda: source.readline(65538), ""), 1):
                 line = raw.removesuffix("\n").replace("\t", " ")
                 if len(line) > 65536 or n > 500000:
@@ -84,8 +95,8 @@ def passage(data, query):
                 if not printable(line):
                     return None, "control"
                 text = normalized(line)
+                folded = fold(text)
                 if match is None:
-                    folded = fold(text)
                     at = folded.find(query)
                     if at >= 0:
                         at, end = span(text, folded, at, at+len(query))

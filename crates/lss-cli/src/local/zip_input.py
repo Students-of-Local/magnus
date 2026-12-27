@@ -27,7 +27,7 @@ def directory(raw):
     require(pos is not None)
     disk, start, here, count, size, offset, comment = struct.unpack_from("<4H2IH", raw, pos+4)
     require(pos+22+comment == len(raw) and disk == start == 0 and 0 < here == count <= 4096)
-    require(offset+size == pos and size <= 1024**2 and raw[pos-20:pos-16] != b"PK\x06\x07")
+    require(offset+size == pos and size <= 1024**2)
     # ZipFile reads by byte length even when the declared count is too small.
     at = offset
     for _ in range(count):
@@ -37,6 +37,11 @@ def directory(raw):
         at += 46+n+extra+note
     require(at == pos)
     headers = raw[:pos+20]+b"\0\0" if comment else raw
+    if raw[pos-20:pos-16] == b"PK\x06\x07":
+        # The entire directory was accounted for. A locator signature within
+        # the final comment is inert, even to the library's ZIP64 detector.
+        require(note >= 20)
+        headers = headers[:pos-20] + bytes(20) + headers[pos:]
     with zipfile.ZipFile(io.BytesIO(headers)) as archive:
         files = archive.infolist()
     require(len(files) == count)

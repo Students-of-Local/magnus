@@ -1091,6 +1091,44 @@ def check_archive(d, root, binary, private):
         else:
             raise AssertionError("inconsistent ZIP count accepted")
     archive(forged, fail=True)
+    # Every eligible line must pass the same decoding and folding limits after a hit.
+    long_mark = archive_bytes([("x","found\nİ"+"\u0300"*64)])
+    for term in ("found","absent"):
+        assert archive(long_mark,term)["skipped"] == {"normalization":1}
+    for incomplete in (b"\xef", b"\xef\xbb"):
+        assert archive(archive_bytes([("x",incomplete)]))["skipped"] == {"encoding":1}
+    text = "s"*253+"ß\u0316\u0301"
+    hit, = archive(archive_bytes([("x","x"*100+text)]),"ß"*127+"ś")["hits"]
+    assert hit["excerpt"] == text and "match_clipped" not in hit
+    for first,second in [("Café","Cafe\u0301"),("Cafe\u0301","Café")]:
+        files = [(first+"/one",b"Vila"),(second+"/two",b"")]
+        for extra in [[],[(first+"/",b"")]]:
+            for args in [(),("--names-only",)]:
+                archive(archive_bytes(files+extra),"one","--limit","1",*args,fail=True)
+        assert archive(archive_bytes([(first+"/one","Vila"),(first+"/two","Vila")]))["matched"] == 2
+    note = zipfile.ZipInfo("Vila")
+    note.comment = b"PK\x06\x07"+b"\0"*16
+    for args in [(),("--names-only",)]:
+        assert archive(archive_bytes([(note,b"Vila")]),"Vila",*args)["matched"] == 1
+
+    # A final directory listing cannot catch transient writes or network calls.
+    local = Path(__file__).resolve().parents[1]/"crates/lss-cli/src/local"
+    code = "\n".join((local/f).read_text() for f in ("zip_input.py","archive.py"))
+    guard = """
+import os, sys, argparse, hashlib, json, re, stat, unicodedata, zipfile, zlib, encodings.cp437
+def audit(event, args):
+    if event.startswith(('socket.', 'subprocess.', 'os.system', 'os.exec', 'os.posix_spawn',
+                         'os.spawn', 'os.mkdir', 'os.link', 'os.rename', 'os.remove', 'os.symlink')):
+        os._exit(70)
+    if event == 'open' and args[2] & (os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC):
+        os._exit(71)
+sys.addaudithook(audit)
+exec(sys.argv.pop(1))
+"""
+    nested = archive_bytes([("inside.zip",archive_bytes([("letter","nested word")]))])
+    p = subprocess.run([sys.executable,"-I","-B","-c",guard,code,"nested word"],
+                       input=nested,cwd=root,capture_output=True,timeout=10)
+    assert p.returncode == 0 and not p.stderr and not json.loads(p.stdout)["hits"]
 
 
 def check_mesh(d, root, binary, private):

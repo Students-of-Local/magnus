@@ -118,7 +118,7 @@ For [data inspection and symbolic math](local-analysis.md), try `lss local inspe
 
 ## Find a file or passage inside a ZIP
 
-Use an authorized local ZIP, including a GEDZIP. Use classic ZIP headers requiring version 1.0 or 2.0. The reader rejects ZIP64, alternate paths, ASi and PKWARE Unix link metadata, conflicting file types and duplicate paths after Unicode normalization and case folding. An empty stored folder with all attributes unset is allowed for OpenDocument compatibility. These checks cannot detect every visual lookalike. Nothing is extracted on disk. The copied CLI uses Python 3.11 or newer. A filename hit can point to an image, model, audio file or any other format.
+Use an authorized local ZIP, including a GEDZIP. Use classic ZIP headers requiring version 1.0 or 2.0. The reader rejects ZIP64, alternate paths, ASi and PKWARE Unix link metadata, conflicting file types and duplicate paths after Unicode normalization and case folding. Each directory must use one spelling throughout the archive, including paths that only imply a directory. An empty stored folder with all attributes unset is allowed for OpenDocument compatibility. These checks cannot detect every visual lookalike. Nothing is extracted on disk. The copied CLI uses Python 3.11 or newer. A filename hit can point to an image, model, audio file or any other format.
 
 ```sh
 ms local archive "folio 73" < collection.zip
