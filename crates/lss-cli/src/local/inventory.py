@@ -89,7 +89,7 @@ def torrent(stream):
         parts = [root] + [component(p.decode()) for p in path]
         name = "/".join(parts)
         require(len(name.encode()) <= 1024)
-        key = ud.normalize("NFC", name.casefold())
+        key = fold(name)
         require(key not in seen and key not in parents)
         seen.add(key)
         while "/" in key:
@@ -133,11 +133,26 @@ def snapshot(root):
 
 def fold(text):
     # Compare canonically equivalent spellings without changing the reported path.
-    return ud.normalize("NFC", text.casefold())
+    return ud.normalize("NFC", ud.normalize("NFD", text).casefold())
 
 
 def words(text):
-    return re.findall(r"[^\W_]+", fold(text))
+    value = fold(text)
+    if value.isascii():
+        return re.findall(r"[a-z0-9]+", value)
+    # Keep vowel signs and other combining marks attached to their base.
+    terms = []
+    start = None
+    for i, char in enumerate(value):
+        if char.isalnum():
+            if start is None:
+                start = i
+        elif start is not None and not ud.category(char).startswith("M"):
+            terms.append(value[start:i])
+            start = None
+    if start is not None:
+        terms.append(value[start:])
+    return terms
 
 
 def inventory():
@@ -148,8 +163,9 @@ def inventory():
     kind, query, limit = req["kind"], req["query"], req.get("limit", 10)
     require(type(query) is str and len(query.encode()) <= 256)
     require(type(limit) is int and 1 <= limit <= 50 and not req.keys() - {"kind","query","limit","root"})
-    terms = set(words(query))
-    require(1 <= len(terms) <= 12)
+    tokens = words(query)
+    require(1 <= len(tokens) <= 12)
+    terms = set(tokens)
     if kind == "torrent":
         require("root" not in req)
         rows = torrent(stream)
