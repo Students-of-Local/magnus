@@ -310,7 +310,7 @@ pub async fn fetch_thread_with_client(
     let (sub_hint, post_id) =
         parse_reddit_thread_target(url_or_id).ok_or_else(|| LssError::InvalidArgument {
             field: "thread".to_string(),
-            message: format!("could not extract Reddit post ID from '{url_or_id}'"),
+            message: "Expected a Reddit post ID or thread link.".into(),
         })?;
 
     // Tier 1: Official Reddit OAuth
@@ -1177,7 +1177,7 @@ pub fn is_reddit_host(url_str: &str) -> bool {
 
 pub fn filter_web_index_reddit_hits(hits: Vec<SearchHit>, limit: usize) -> Vec<RedditPost> {
     hits.into_iter()
-        .filter(|h| is_reddit_host(&h.url))
+        .filter(|h| is_reddit_host(&h.url) && parse_reddit_thread_target(&h.url).is_some())
         .take(limit)
         .map(|h| {
             let (sub, id) = parse_reddit_thread_target(&h.url).unwrap_or((None, String::new()));
@@ -1215,43 +1215,58 @@ fn validate_reddit_post_id(raw: &str) -> Option<String> {
 
 pub fn parse_reddit_thread_target(input: &str) -> Option<(Option<String>, String)> {
     let trimmed = input.trim();
-    if trimmed.is_empty() {
+    if let Some(id) = validate_reddit_post_id(trimmed) {
+        return Some((None, id));
+    }
+    let (host, parts) = crate::x::social_path(trimmed)?;
+    if host == "redd.it" {
+        let [id] = parts.as_slice() else {
+            return None;
+        };
+        return Some((None, validate_reddit_post_id(id)?));
+    }
+    if !matches!(
+        host.as_str(),
+        "reddit.com"
+            | "www.reddit.com"
+            | "old.reddit.com"
+            | "new.reddit.com"
+            | "np.reddit.com"
+            | "m.reddit.com"
+            | "sh.reddit.com"
+            | "i.reddit.com"
+    ) {
         return None;
     }
-    if let Ok(u) = url::Url::parse(trimmed) {
-        if !matches!(u.scheme(), "http" | "https") {
-            return None;
+    let (sub, id, tail) = match parts.as_slice() {
+        ["comments", id, tail @ ..] => (None, *id, tail),
+        ["user", name, "comments", id, tail @ ..]
+            if name.len() <= 32
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
+        {
+            (None, *id, tail)
         }
-        let host = u.host_str().unwrap_or("").to_ascii_lowercase();
-        if !(host == "reddit.com" || host.ends_with(".reddit.com") || host == "redd.it") {
-            return None;
+        ["r", sub, "comments", id, tail @ ..]
+            if sub.len() <= 32 && clean_subreddit(sub) == *sub =>
+        {
+            (Some(sub.to_string()), *id, tail)
         }
-        let segs: Vec<&str> = u.path_segments()?.filter(|s| !s.is_empty()).collect();
-        if host == "redd.it" {
-            let id = validate_reddit_post_id(segs.first().copied()?)?;
-            return Some((None, id));
-        }
-        // /r/{sub}/comments/{id}/... or /comments/{id}/...
-        for (i, seg) in segs.iter().enumerate() {
-            if *seg == "comments"
-                && let Some(raw_id) = segs.get(i + 1)
-            {
-                let id = validate_reddit_post_id(raw_id)?;
-                let sub = if i >= 2 && segs[i - 2] == "r" {
-                    let cleaned = clean_subreddit(segs[i - 1]);
-                    if cleaned.is_empty() || cleaned != segs[i - 1] {
-                        return None;
-                    }
-                    Some(cleaned)
-                } else {
-                    None
-                };
-                return Some((sub, id));
-            }
-        }
+        _ => return None,
+    };
+    if tail.len() > 2
+        || tail.get(1).is_some_and(|comment| {
+            let id = comment
+                .strip_suffix(".json")
+                .or_else(|| comment.strip_suffix(".rss"))
+                .unwrap_or(comment);
+            id.len() > 12 || id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+    {
         return None;
     }
-    validate_reddit_post_id(trimmed).map(|id| (None, id))
+    Some((sub, validate_reddit_post_id(id)?))
 }
 
 fn clean_subreddit(raw: &str) -> String {
@@ -1574,6 +1589,34 @@ mod tests {
         assert_eq!(
             parse_reddit_thread_target("https://old.reddit.com/r/rust/comments/1abcde.json"),
             Some((Some("rust".to_string()), "1abcde".to_string()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod permalink_tests {
+    use super::*;
+    #[test]
+    fn social_permalink_rejects_ambiguous_threads() {
+        for target in [
+            "https://name@www.reddit.com/comments/abcde",
+            "https://reddit.com:8080/comments/abcde",
+            "https://reddit.com/a/comments/abcde",
+            "https://reddit.com/r/demo/../demo/comments/abcde",
+            "https://redd.it/abcde/other",
+            "https://reddit.com/a?url=/comments/abcde",
+            "https://reddit.com.example.org/comments/abcde",
+            "https://reddit.com/r/demo/comments/abcde/title/comments/xyz12",
+            "https://reddit.com/r/demo/comments/abcde/title/bad-id!",
+            "https://reddit.com/user/invalid!/comments/abcde/title/",
+        ] {
+            assert!(parse_reddit_thread_target(target).is_none());
+        }
+        assert_eq!(
+            parse_reddit_thread_target(
+                "https://old.reddit.com/r/demo/comments/abcde/title/pqrst?x=/comments/other#abc"
+            ),
+            Some((Some("demo".into()), "abcde".into()))
         );
     }
 }
