@@ -67,6 +67,8 @@ Check `failed`, `omitted` and source warnings when present. Retry a thin fast se
 
 For 1920 US census cards, `ms archive soundex PA T615 --json` sends the state series to Internet Archive and filters codes locally. Check every matching item. Use `ms archive frame ITEM COUNT` offline. Add exclusive `--after` and `--before` bounds only after reading all cards on a sorted image. Confirm names on the original schedule. Treat gaps as unknown.
 
+For a file inside a public Hugging Face repo, use full `search` with `{"sources":["builtin:hf:files"],"query":"dataset ylecun/mnist | test parquet"}`. Replace `dataset` with `model` or `space` as needed. Cite the revision and file page. Check the byte size, license and any reported hash before using a file.
+
 ## Work offline
 
 For [recurring issues in approved public feedback](../../docs/feedback.md), pipe a group definition such as `{"groups":{"access":["weekend hours"]}}` then JSONL rows with `text` and optional `source` into `ms local feedback`. Report sample size, distinct texts and source coverage. Check matching and unmatched rows in context. Phrase counts cannot show causes or public opinion. Review repetition without labeling accounts.
