@@ -83,6 +83,8 @@ For a [CSV or TSV export](../../docs/datasets.md#search-an-export-without-an-ind
 
 For cached shards, pipe a JSON line like `{"kind":"snapshot","root":"./snapshot","query":"train_00001 parquet"}` to `ms local inventory` on Unix. For a v1 torrent use `{"kind":"torrent","query":"parquet"}` followed by a newline and raw metadata. No network or payload reads. Check `omitted`. Never execute names or trust declared sizes as proof.
 
+For [public trial exports](../../README.md#search-public-drug-trial-records-by-lead-sponsor), use `scripts/lss-evidence --db records.db import snapshot1 --format trials` on stdin. In `search-stream` send `{"source":"trials","lead_sponsor":true,"query":"Novartis"}` for sponsor names only. Keep the NCT link, batch, input hash, field pointer and dates together. A registration is not a result. Never send a private link to an archive.
+
 Use `lss files ./docs "events" --limit 3 --json` for filenames. For indexed content use `python3 -I scripts/lss-evidence --db evidence.db search "terms" --limit 4` with an existing approved index. Check timestamps and scope. Never assume a local copy is current.
 
 Only save or export when requested. Use approved destinations and return the receipt. Never run retrieved files. Check the original rights statement before reuse.
