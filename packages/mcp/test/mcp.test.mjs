@@ -1813,6 +1813,46 @@ test("local table returns only requested cells and checks the whole export", asy
   const tsv = "case\tforce\nabc\t-8e-4\nxy\t 0.003\n";
   assert.equal(run({format:"tsv",select:["case"],where:[["force","lt","0"]]},tsv).hits[0].values.case,"abc");
   assert.equal(run({select:["id"],where:[["name","is","missing"]]},csv).matched,0);
+  const day = {calendar_column:"style",since:"1917-11-07",before:"1917-11-08"};
+  const onDay = (range, more = []) => ({
+    select:["date","style","place"],where:[["date","civil",range],...more]
+  });
+  const register = "date,style,place,note\n" +
+    "1917-10-25,Julian,Petrograd,SENTINEL\n1917-11-07,Gregorian,Petrograd,SENTINEL\n" +
+    "1917-10-26,julian,Petrograd,SENTINEL\n1917-11-06,gregorian,Petrograd,SENTINEL\n" +
+    "1917-10-25,unknown,Elsewhere,SENTINEL\n1917-11,gregorian,Elsewhere,SENTINEL\n";
+  for (const format of ["csv","tsv"]) {
+    const data = format === "csv" ? register : register.replaceAll(",", "\t");
+    const result = run({format,...onDay(day,[["place","is","Petrograd"]])},data);
+    assert.deepEqual([result.matched,result.invalid_rows],[2,2]);
+    assert.deepEqual(result.hits.map(h => [h.start,h.values]),[
+      [2,{date:"1917-10-25",style:"Julian",place:"Petrograd"}],
+      [3,{date:"1917-11-07",style:"Gregorian",place:"Petrograd"}],
+    ]);
+  }
+  for (const [old,since,before] of [
+    ["0001-01-03","0001-01-01","0001-01-02"],
+    ["1582-10-04","1582-10-14","1582-10-15"],
+    ["1752-09-02","1752-09-13","1752-09-14"],
+    ["1900-02-29","1900-03-13","1900-03-14"],
+    ["2100-03-01","2100-03-15","2100-03-16"],
+  ]) {
+    const r = run(onDay({...day,since,before}),"date,style,place\n"+old+",julian,A\n");
+    assert.equal(r.matched,1,old);
+  }
+  const edge = run(onDay({calendar_column:"style",since:"9999-12-31"}),
+    "date,style,place\n9999-12-31,gregorian,A\n9999-12-31,julian,B\n0001-01-01,julian,C\n" +
+    "0000-02-29,julian,D\n1900-02-29,gregorian,E\n1901-02-29,julian,F\n1917-11-07,Julıan,G\n");
+  assert.deepEqual([edge.matched,edge.invalid_rows],[1,6]);
+  const paired = run(onDay(day,[["end","civil",day]]),
+    "date,style,place,end\n1917-10-25,julian,A,1917-10-26\nbad,julian,B,bad\n1917-10-24,julian,C,bad\n");
+  assert.deepEqual([paired.matched,paired.invalid_rows],[0,2]);
+  for (const bad of [null, [], "julian", {}, {...day,calendar_column:"Style"},
+      {...day,calendar_column:"date"}, {...day,since:"19171107"}, {...day,since:"1917-02-29"},
+      {...day,before:day.since}, {...day,before:null}, {...day,extra:1}]) {
+    run(onDay(bad),register,true);
+  }
+
   const one = {select:["id"],limit:1};
   for (const [a,b] of [["OK","second"],["a".repeat(16250),"OK"]]) {
     const actual = run(one,"id\n"+a+"\n"+b+"\n");
@@ -2631,6 +2671,136 @@ test("offline mentions verifies scopes before exporting any text", async t => {
   run(Array(513).fill(search),2);
   run(Array.from({length:34},(_,i)=>replies("c1",v,"r"+i,"C++ "+"x".repeat(65000))),2);
   assert.deepEqual(readdirSync(root),[binary]);
+});
+
+test("pinned local history distinguishes observations, claims and people", async t => {
+  const {spawnSync} = await import("node:child_process");
+  const {createHash} = await import("node:crypto");
+  const sha = input => createHash("sha256").update(input).digest("hex");
+  const run = (input, ok = true, pin = sha(input)) => {
+    const p = spawnSync(resolveLssBinary(),["local","provenance","--history",pin],{input,encoding:"utf8"});
+    assert.equal(p.status,ok ? 0 : 2,p.stdout.slice(0,120));
+    assert.doesNotMatch(p.stdout + p.stderr,/SENTINEL/);
+    const result = JSON.parse(p.stdout);
+    if (!ok) assert.deepEqual(Object.keys(result),["error"]);
+    else {
+      assert.equal(result.sha256,sha(input));
+      assert.match(result.safety_notice,/UNTRUSTED/);
+    }
+    return result;
+  };
+  const url = "https://journal.example/post";
+  const id = "https://journal.example/profile";
+  const person = {"@type":"Person",name:"J. Reed",url:id};
+  const article = {"@type":"Article",author:[person,{name:"J. Reed"}],editor:{...person,"@id":url},
+    publisher:{name:"Paper"},dateModified:"1909-05-03"};
+  const obs = (seen, node, text = "SENTINEL") => ({seen,page:{final_url:url,status:200,
+    untrusted_source:true,used_archive_fallback:false,js_heavy_detected:false,markdown:text,
+    json_ld:[{"@context":"https://schema.org","@graph":[node]}]}});
+  const first = obs("2020-01-02T01:00:00+02:00",article);
+  const next = obs("2020-01-02T00:00:00Z",Object.fromEntries(Object.entries(article).reverse()),"changed");
+  const last = obs("2020-01-03T00:00:00Z",{...article,author:[...article.author].reverse()},"changed");
+  const bio = obs(first.seen,{...person,birthDate:"1901-03-05",alumniOf:{name:"University"}});
+  bio.page.final_url = id;
+  const book = obs(first.seen,{"@type":"Book",name:"Journal",author:person});
+  book.page.final_url = url+"/book";
+  const lines = rows => rows.map(r=>JSON.stringify(r)).join("\n")+"\n";
+  const input = lines([next,bio,first,last,book]);
+  const result = run(input);
+  assert.deepEqual(result.pages[url].map(r=>[r.line,r.markdown_changed,r.json_ld_changed]),
+    [[3,undefined,undefined],[1,true,false],[4,false,true]]);
+  assert.equal(result.pages[url][1].since_utc,"2020-01-01T23:00:00+00:00");
+  assert.equal(result.pages[id][0].claims[0].birth_year,1901);
+  assert.equal(result.pages[id][0].claims[0].alumniOf[0].name,"University");
+  assert.deepEqual(Object.keys(result.profiles),[id]);
+  assert.deepEqual(result.profiles[id].map(e=>[e.line,e.role]),[[1,"author"],[2,"self"],[3,"author"],[4,"author"],[5,"author"]]);
+  assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
+  run(input.replace("SENTINEL","edited"),false,sha(input));
+  const author = {...person,"@type":["Person"],birthDate:"1901",affiliation:"College",alumniOf:{name:"School"}};
+  const nested = structuredClone(first);
+  nested.page.json_ld = [[{"@context":"https://schema.org","@type":["Article"],headline:"A",author}]];
+  const linked = run(lines([nested]));
+  const work = linked.pages[url][0].claims[0];
+  assert.equal(work.pointer,"/page/json_ld/0/0");
+  assert.equal(work.headline,"A");
+  assert.equal(work.author[0].birth_year,1901);
+  assert.equal(work.author[0].affiliation[0].name,"College");
+  assert.equal(work.author[0].alumniOf[0].name,"School");
+  assert.equal(linked.profiles[id][0].pointer,"/page/json_ld/0/0/author");
+  author.url = "https://home.arpa/";
+  assert.deepEqual(run(lines([nested])).profiles,{});
+  run(lines([{...first,page:{...first.page,final_url:author.url}}]),false);
+  run(lines([first,{...first,seen:"2020-01-01T23:00:00Z"}]),false);
+  for (const patch of [{status:429},{injection_warnings:["SENTINEL"]},{partial:true},{truncated:true},
+      {final_url:url+"?q=SENTINEL"},{final_url:"http://127.0.0.1/"},{used_archive_fallback:true},
+      {json_ld:[{"@context":"https://schema.org",author:{"@context":{"name":"SENTINEL"}}}]}]) {
+    run(lines([{...first,page:{...first.page,...patch}}]),false);
+  }
+  run(lines([{...first,page:{...first.page,injection_warnings:[]}}]));
+  for (const status of ['"status":200,"sta\\u0074us":201','"status":201,"status":200']) {
+    run(lines([first]).replace('"status":200',status),false);
+  }
+  run(lines([first]).replace('"name":"J. Reed"','"name":"SENTINEL","name":"J. Reed"'),false);
+  run(lines([obs(first.seen,{name:"SENTINEL","@type":"Unknown"})]));
+  run(lines([obs(first.seen,{...article,headline:"SENTINEL".repeat(17000)})]),false);
+  const large = Array.from({length:9},(_,i)=>{
+    const row = obs("2020-01-0"+(i+1)+"T00:00:00Z",article);
+    const s = lines([row]);
+    return s.replace("SENTINEL","x".repeat(1024*1024 - s.length + 8));
+  });
+  run(large.slice(0,8).join(""));
+  run(large.join(""),false);
+  run(" "+large.slice(0,8).join(""),false);
+  const rows = Array.from({length:129},(_,i)=>obs(new Date(1000*i).toISOString().replace(".000",""),{}));
+  run(lines(rows.slice(0,128)));
+  run(lines(rows),false);
+  const many = obs(first.seen,{"@type":"Article",headline:["A","B"],datePublished:["2020-01-01"],
+    dateModified:["2020-02-02"],author:Array(129).fill({...person,name:["Name"],birthDate:["1901"],
+      alumniOf:[{name:["School"]}]})},"x".repeat(1<<20));
+  many.page.json_ld.push(...Array(513).fill({}));
+  const full = run(lines([many]));
+  const record = full.pages[url][0];
+  assert.equal(record.skipped,514);
+  const byline = record.claims[0];
+  assert.deepEqual(byline.headline,["A","B"]);
+  assert.deepEqual(byline.datePublished,["2020-01-01"]);
+  assert.deepEqual(byline.dateModified,["2020-02-02"]);
+  assert.deepEqual(byline.author[128].name,["Name"]);
+  assert.deepEqual(byline.author[128].birth_year,[1901]);
+  assert.deepEqual(byline.author[128].alumniOf[0].name,["School"]);
+  assert.equal(full.profiles[id][128].pointer,"/page/json_ld/0/@graph/0/author/128");
+});
+
+test("verified copy never replaces a destination or publishes mismatched input", {skip:process.platform==="win32"}, async t => {
+  const {spawnSync} = await import("node:child_process");
+  const {createHash} = await import("node:crypto");
+  const {statSync,realpathSync} = await import("node:fs");
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(),"verified-")));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const raw = Buffer.from([0,1,255,13,10]);
+  const sha = createHash("sha256").update(raw).digest("hex");
+  const file = path.join(dir,"raw");
+  const copy = (dest,input,ok = false) => {
+    const p = spawnSync(resolveLssBinary(),["local","provenance","--copy",sha,dest],{input,encoding:"utf8"});
+    assert.equal(p.status,ok ? 0 : 2,p.stdout);
+    if (ok) assert.equal(JSON.parse(p.stdout).bytes,raw.length);
+    else assert.deepEqual(Object.keys(JSON.parse(p.stdout)),["error"]);
+  };
+  copy(file,"other");
+  assert.deepEqual(readdirSync(dir),[]);
+  chmodSync(dir,0o755);
+  copy(file,raw);
+  chmodSync(dir,0o700);
+  symlinkSync(dir,path.join(dir,"link"));
+  copy(path.join(dir,"link","new"),raw);
+  copy(dir+"/../"+path.basename(dir)+"/new",raw);
+  copy(file,raw,true);
+  assert.equal(statSync(file).mode & 0o777,0o600);
+  const before = statSync(file).ino;
+  copy(file,raw);
+  assert.equal(statSync(file).ino,before);
+  assert.deepEqual(readFileSync(file),raw);
+  assert.deepEqual(readdirSync(dir).sort(),["link","raw"]);
 });
 
 test("offline provenance separates platform hints, publisher claims and package declarations", { skip: process.platform === "win32" }, async t => {

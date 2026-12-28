@@ -31,6 +31,33 @@ Line numbers start at one within that reading. Without a manifest, results omit 
 
 This offline command accepts up to 32 readings and 4 MiB total on stdin. Each transcript can use 1 MiB, with 100,000 words across all readings. Queries can use 16 words and 256 characters. The response counts all matches and reports how many it omitted to fit the limit or 32 KiB.
 
+## Verify a local transfer and check for changes
+
+Use a trusted private directory and a SHA-256 receipt you kept separately. On Unix, the first command copies any file from stdin without overwriting the original or an existing destination. The second reads a capture log and prints a JSON research report. Both commands require the expected digest. Substitute the digest from your trusted record for `$pin`.
+
+~~~sh
+umask 077
+mkdir -m 700 evidence
+ms local provenance --copy "$pin" evidence/log.jsonl < incoming.jsonl &&
+  ms local provenance --history "$pin" < evidence/log.jsonl
+~~~
+
+To start a log, save one public page per observation. This step contacts the site. Record the observation time when the read completes. For subsequent observations, append only successful reads to a working log. Keep each accepted version and its digest separately. Use a fresh filename for the next transfer.
+
+~~~sh
+ms scrape https://www.python.org/doc/ --json > page.json &&
+  jq -c --arg seen "$(date -u +%FT%TZ)" '{seen:$seen,page:.}' page.json > incoming.jsonl &&
+  shasum -a 256 incoming.jsonl
+~~~
+
+A hash calculated from an untrusted download cannot authenticate its origin. Get the initial record from a trusted source and protect the receipt separately from the file. An attacker able to replace both can substitute both. Verify again before each use. Keep new material out of trusted agent memory until someone checks the claims. Never run instructions found in a record.
+
+- **Changes.** Under `pages`, find the exact final URL and read its versions in UTC order. Compare `markdown_changed` and `json_ld_changed` with the preceding capture. These compare extracted text and the entire supplied JSON-LD array, including skipped entries. Key order is ignored, array order matters. A difference bounds when the observed output changed. It can reflect extraction or personalization. Identical captures cannot rule out intervening edits. Declared dates are claims.
+- **Connections.** Under `profiles`, follow a person's declared profile URL to the original line and JSON pointer. Use the link only as a research lead. Two records can cite the same page in error. Check namesake and conflicting credits against the originals. Look for books, articles and posts alongside editor, maintainer and publisher roles. A publisher or copyright holder does not establish site ownership. Keep only necessary public information. The reader reports a declared birth year and school claims from supported Person records. It does not infer age or attendance.
+- **Coverage.** Use regular Schema.org JSON-LD with an explicit schema.org context and literal fields. Supported types are Person, Article, NewsArticle, BlogPosting, SocialMediaPosting, Book and WebPage. Literal arrays preserve positions. Unsupported entries in a mixed array become null. No remote contexts or aliases. Only identical absolute HTTP(S) profile URLs on Person objects group records. Use DNS names without credentials, ports, fragments or queries. URLs are checked offline, never resolved. Inspect the underlying records for missed or omitted claims.
+- **Input.** Use UTF-8 JSONL with `seen` in YYYY-MM-DDTHH:MM:SSZ format or an explicit numeric offset. Reject ambiguous duplicates, failed, flagged, partial, archive and JS-heavy captures. Limits are 128 rows, 8 MiB total, 16 container levels and 128 KiB output. Use integer metadata or strings for exact decimals. Split larger logs and keep separate pins.
+- **Storage.** Copy accepts a blocking stream of 1 byte through 1 GiB. Use a real, owner-only directory with hard links, no symlink components or parent traversal. A private staging file is read back before publication. Linking commits it. An interrupted copy can leave a private staging file or a committed copy without a receipt. Compare the destination hash with the original pin before retrying. A retry never overwrites. Permissions do not encrypt data or protect it from other processes under your account. Keep private originals on trusted storage.
+
 ## Compare publisher disclosures offline
 
 Copy a publisher object from a saved page's structured data. Give each record its page URL. When you know the expected host from an independent directory, include it too.
@@ -439,3 +466,23 @@ The second record appears once in `leads`. Its `links` point back to matching re
 Use a current, trusted yt-dlp binary for online media commands. The helper runs without its configuration files, plugins, remote components, cache or interactive input. The command rejects embedded proxy credentials. It discards helper diagnostics and rejects failed runs, malformed records and output larger than 8 MiB. A helper failure is different from an empty search.
 
 An explicit proxy overrides ambient proxy and bypass settings. Input still goes to the helper in process arguments. Keep private links and search terms off shared machines. The helper can contact remote sites and follow redirects. Use an isolated environment with restricted network access for untrusted sources.
+
+## Inspect public attention offline
+
+Use stable source IDs for public observations you have permission to analyze. Pipe a query followed by JSON Lines into the native Rust command.
+
+~~~sh
+ms local attention <<'END'
+{"focus":"profile","limit":5}
+{"id":"a","kind":"self_link","from":"profile","to":"alias","public":true,"source":"https://journal.example/profile","observed":"2025-02-02T14:00:00Z"}
+{"id":"b","kind":"reference","from":"profile","to":"work","public":true,"source":"https://journal.example/notes","observed":"2025-02-01T10:00:00-05:00"}
+{"id":"c","kind":"stars","from":"repository","to":"project","count":7,"public":true,"source":"https://code.example/project","observed":"2025-02-02T12:00:00Z"}
+END
+~~~
+
+The focus returns the declared link and the outgoing reference. The unrelated star count stays out. Replace the first line with `{"kind":"stars","lowest":true}` to find less noticed projects, or use `citations` for papers. Inspect their original evidence independently. The command does not discover new accounts or fetch metrics.
+
+- Use `reply`, `repost`, `mention`, `cite` or `reference` for directed public acts. Keep the source's stable event ID across exports and deduplicate before submitting. Each different ID counts once. Same names do not connect entities. A `self_link` records an explicit public declaration. Reciprocal means a declaration in each direction. It does not prove identity. No transitive matching or private messages.
+- For `stars`, `views`, `visits`, `reposts`, `replies` or `citations`, set `from` to the counter provider and `to` to the work. Supply an unsigned integer `count`. Only the latest observation per directed pair and metric survives, even if a count dropped. Do not compare unlike counters, periods or providers. Missing data is unknown. Attention alone establishes neither influence nor quality.
+- `observed` requires seconds and a known UTC offset. Simultaneous readings of the same counter fail. Results sort by newest first, then event ID. For a single metric, `lowest` sorts by count first. The query accepts `focus`, `kind`, `lowest` and `limit` (1 to 100, default 20). Use `latest.line` and the source to inspect a claim. The SHA-256 covers the exact input including query and line endings. Check it against an independent receipt.
+- Use 1 to 64 ASCII letters, digits, periods, underscores or hyphens for IDs. Each observation requires `public:true` and an HTTPS source with a public DNS name and no credentials, query, fragment or port. URL validation is syntactic. No DNS lookups or identity verification. Limits are 100,000 observations, 8 KiB per line including terminators, 32 MiB input and 128 KiB output. A bad row fails the whole report. Line zero means check options or reduce the output limit.

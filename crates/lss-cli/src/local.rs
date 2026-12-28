@@ -1,3 +1,4 @@
+mod attention;
 use std::ffi::OsString;
 use std::process::{Command, Stdio};
 
@@ -5,6 +6,8 @@ use std::process::{Command, Stdio};
 pub enum Tool {
     /// Search ZIP filenames and text from stdin. Use --names-only to skip member contents.
     Archive,
+    /// Inspect directed public evidence and attention snapshots from JSONL stdin.
+    Attention,
     /// Search offline torrent or cached snapshot names from a piped JSON request.
     Inventory,
     /// Check stdin for possible disclosure. Use --jsonl for JSON Lines. Reports counts, line numbers and warning categories.
@@ -37,7 +40,7 @@ pub enum Tool {
     Math,
     /// Offline GPS. Use index, index-geojson, index-gpx or index-kml, then find or stream. Also roads/route and trails/trail.
     Places,
-    /// Compare publisher claims, hosting hints and declared dependencies from JSON stdin.
+    /// Compare site claims, inspect --history SHA256 or verify and --copy SHA256 DEST from stdin.
     Provenance,
     /// Search alternate handwriting readings of the same scan on stdin.
     Readings,
@@ -83,10 +86,22 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     #[cfg(unix)]
     let import;
     let program = match tool {
+        Tool::Attention => return attention::run(args),
         Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
         Tool::Capture => include_str!("local/capture.py"),
-        Tool::Dataset | Tool::Coverage | Tool::Table => include_str!("local/dataset.py"),
+        // Embed only the needed definitions to stay within the Windows command line limit.
+        Tool::Dataset => concat!(
+            include_str!("local/collect.py"),
+            "\n",
+            include_str!("local/dataset.py")
+        ),
+        Tool::Coverage => include_str!("local/dataset.py"),
+        Tool::Table => concat!(
+            include_str!("local/table_dates.py"),
+            "\n",
+            include_str!("local/dataset.py")
+        ),
         Tool::Events => include_str!("local/events.py"),
         Tool::Feedback => include_str!("local/feedback.py"),
         Tool::Genealogy => include_str!("local/genealogy.py"),
