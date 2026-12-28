@@ -407,7 +407,12 @@ impl ProxyPool {
             "verified_now":false, "system_vpn_or_tunnel":"unknown", "tor":"unprobed",
             "web":{"proxy":"optional","private":"required_route_or_error","proxy_only_may_fall_back_direct":true},
             "x_keyword":{"access":"official_authorization_required","private":"required_route_or_error"},
-            "youtube_metadata":{"direct_only":true,"proxy_or_private":"unsupported"}
+            "youtube_metadata":{"direct_only":true,"proxy_or_private":"unsupported"},
+            "possible_recipients":{
+                "x_post_id_and_handle":["x_api_if_configured","x_public","configured_embeds","wayback"],
+                "reddit_search_terms":["reddit_oauth_if_configured","reddit_rss","subreddit_archive_if_scoped","duckduckgo"],
+                "youtube_media_terms":["yt_dlp","youtube"]
+            }
         })
     }
 
@@ -525,6 +530,31 @@ mod tests {
         assert_eq!(r["web"]["private"], "required_route_or_error");
         assert_eq!(r["youtube_metadata"]["direct_only"], true);
         assert_eq!(r["x_keyword"]["access"], "official_authorization_required");
+        let recipients = &r["possible_recipients"];
+        assert_eq!(recipients, &duplicate["possible_recipients"]);
+        assert_eq!(
+            recipients["x_post_id_and_handle"],
+            serde_json::json!([
+                "x_api_if_configured",
+                "x_public",
+                "configured_embeds",
+                "wayback"
+            ])
+        );
+        assert_eq!(
+            recipients["reddit_search_terms"],
+            serde_json::json!([
+                "reddit_oauth_if_configured",
+                "reddit_rss",
+                "subreddit_archive_if_scoped",
+                "duckduckgo"
+            ])
+        );
+        assert_eq!(
+            recipients["youtube_media_terms"],
+            serde_json::json!(["yt_dlp", "youtube"])
+        );
+        assert!(!r.to_string().contains("://"));
         assert!(r.to_string().len() < 1024 && !r.to_string().contains("private-"));
     }
 
