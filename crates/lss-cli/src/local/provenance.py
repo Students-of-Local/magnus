@@ -231,22 +231,44 @@ def kinds(node):
     return value if isinstance(value, list) else [value]
 
 
-def person_details(node, claim, pointer):
-    birth = node.get("birthDate")
-    if isinstance(birth, str):
+def literals(value, convert=lambda s: s):
+    if isinstance(value, list):
+        # Preserve positions even when a sibling isn't a supported literal.
+        values = [literals(v, convert) for v in value]
+        return values if any(v is not None for v in values) else None
+    if isinstance(value, str):
+        return convert(value)
+    return None
+
+
+def birth_year(value):
+    if re.fullmatch("[0-9]{4}", value):
+        value += "-01-01"
+    if re.fullmatch("[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
         try:
-            value = birth + "-01-01" if re.fullmatch("[0-9]{4}", birth) else birth
-            if re.fullmatch("[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
-                claim["birth_year"] = date.fromisoformat(value).year
+            return date.fromisoformat(value).year
         except ValueError:
             pass
+    return None
+
+
+def append_claim(claim, field, item):
+    # Every emitted claim contains at least a pointer and another field.
+    entries = claim.setdefault(field, [])
+    require(len(entries) < (128 * 1024) // 16)
+    entries.append(item)
+
+
+def person_details(node, claim, pointer):
+    years = literals(node.get("birthDate"), birth_year)
+    if years is not None:
+        claim["birth_year"] = years
     for field in ("affiliation", "alumniOf"):
         if field in node:
             for item, path in items(node[field], pointer + "/" + field):
                 name = item.get("name") if isinstance(item, dict) else item
-                if isinstance(name, str):
-                    claim.setdefault(field, []).append(dict(name=name, pointer=path))
-                    require(len(claim[field]) <= 128)
+                if (text := literals(name)) is not None:
+                    append_claim(claim, field, dict(name=text, pointer=path))
 
 
 def profile(node):
@@ -264,7 +286,6 @@ def profile(node):
 def claims(value, path, inherited, record, profiles):
     types = ("Article", "NewsArticle", "BlogPosting", "SocialMediaPosting", "Book", "WebPage", "Person")
     for node, pointer in items(value, path):
-        require(len(record["claims"]) + record["skipped"] < 512)
         if not isinstance(node, dict):
             record["skipped"] += 1
             continue
@@ -277,18 +298,17 @@ def claims(value, path, inherited, record, profiles):
             continue
         claim = dict(pointer=pointer, type=supported[0] if len(supported) == 1 else supported)
         for field in ("name", "headline", "datePublished", "dateModified"):
-            if isinstance(node.get(field), str):
-                claim[field] = node[field]
+            if (text := literals(node.get(field))) is not None:
+                claim[field] = text
         if "Person" in supported:
             person_details(node, claim, pointer)
-        record["claims"].append(claim)
+        append_claim(record, "claims", claim)
         for role in ("self", "author", "editor", "maintainer", "publisher", "copyrightHolder"):
             if role != "self" and role not in node:
                 continue
             if role == "self":
                 members = [(node, pointer)]
             else:
-                require(not isinstance(node[role], list) or len(node[role]) <= 128)
                 members = items(node[role], pointer + "/" + role)
             for person, location in members:
                 entry = person if isinstance(person, dict) else {"name": person}
@@ -297,17 +317,15 @@ def claims(value, path, inherited, record, profiles):
                     profiles.setdefault(link, []).append(dict(line=record["line"], pointer=location, role=role))
                 if role != "self":
                     member = dict(pointer=location)
-                    if isinstance(entry.get("name"), str):
-                        member["name"] = entry["name"]
+                    if (name := literals(entry.get("name"))) is not None:
+                        member["name"] = name
                     if "Person" in kinds(entry):
                         person_details(entry, member, location)
                     if len(member) > 1:
-                        claim.setdefault(role, []).append(member)
-                        require(len(claim[role]) <= 128)
+                        append_claim(claim, role, member)
 
 
 def observation(line, index, profiles):
-    require(len(line) <= 1 << 20)
     row = json.loads(line.decode(), object_pairs_hook=unique, parse_constant=invalid, parse_float=Decimal)
     bounded(row)
     page, seen = row["page"], row["seen"]
@@ -322,7 +340,6 @@ def observation(line, index, profiles):
         require(all(obj.get(k, False) is False for k in ("partial", "truncated", "challenge", "blocked")))
     data = page.get("json_ld", [])
     require(isinstance(data, list))
-    require(len(data) <= 512)
     schema_context(data)
     canonical = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
     record = dict(line=index, seen_utc=instant.isoformat(), skipped=0, claims=[],

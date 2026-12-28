@@ -2534,6 +2534,25 @@ test("pinned local history distinguishes observations, claims and people", async
   });
   run(large.slice(0,8).join(""));
   run(large.join(""),false);
+  run(" "+large.slice(0,8).join(""),false);
+  const rows = Array.from({length:129},(_,i)=>obs(new Date(1000*i).toISOString().replace(".000",""),{}));
+  run(lines(rows.slice(0,128)));
+  run(lines(rows),false);
+  const many = obs(first.seen,{"@type":"Article",headline:["A","B"],datePublished:["2020-01-01"],
+    dateModified:["2020-02-02"],author:Array(129).fill({...person,name:["Name"],birthDate:["1901"],
+      alumniOf:[{name:["School"]}]})},"x".repeat(1<<20));
+  many.page.json_ld.push(...Array(513).fill({}));
+  const full = run(lines([many]));
+  const record = full.pages[url][0];
+  assert.equal(record.skipped,514);
+  const byline = record.claims[0];
+  assert.deepEqual(byline.headline,["A","B"]);
+  assert.deepEqual(byline.datePublished,["2020-01-01"]);
+  assert.deepEqual(byline.dateModified,["2020-02-02"]);
+  assert.deepEqual(byline.author[128].name,["Name"]);
+  assert.deepEqual(byline.author[128].birth_year,[1901]);
+  assert.deepEqual(byline.author[128].alumniOf[0].name,["School"]);
+  assert.equal(full.profiles[id][128].pointer,"/page/json_ld/0/@graph/0/author/128");
 });
 
 test("verified copy never replaces a destination or publishes mismatched input", {skip:process.platform==="win32"}, async t => {
