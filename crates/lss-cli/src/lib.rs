@@ -2,6 +2,7 @@ mod bytes;
 mod doctor;
 mod extra_cmds;
 mod files;
+mod key_help;
 mod local;
 mod microfilm;
 mod page;
@@ -68,6 +69,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Show one provider's official access guide offline. Never supply a token.
+    KeyHelp { provider: String },
     /// Advertise private map and crawl support before receiving a site name.
     #[command(hide = true)]
     SiteRoute,
@@ -1101,6 +1104,9 @@ pub fn start(name: &'static str) {
                 .and_then(|mut matches| Cli::from_arg_matches_mut(&mut matches));
             let cli = match parsed {
                 Ok(cli) => cli,
+                Err(e) if e.use_stderr() && is_command("key-help", std::env::args_os().skip(1)) => {
+                    return json_exit(Err(key_help::invalid()));
+                }
                 Err(e) if e.use_stderr() && is_command("page", std::env::args_os().skip(1)) => {
                     return json_exit(Err(page::invalid()));
                 }
@@ -1143,6 +1149,9 @@ pub fn start(name: &'static str) {
                 }
                 Err(e) => e.exit(),
             };
+            if let Commands::KeyHelp { provider } = &cli.command {
+                return json_exit(key_help::guide(provider));
+            }
             if let Commands::SiteRoute = cli.command {
                 return json_exit(Ok(json!({"private_sites": 1})));
             }
@@ -1282,6 +1291,7 @@ async fn run(cli: Cli) -> Result<()> {
 
     match cli.command {
         Commands::CheckSource
+        | Commands::KeyHelp { .. }
         | Commands::SiteRoute
         | Commands::Page(_)
         | Commands::Bytes(_)

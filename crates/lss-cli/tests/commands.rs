@@ -1029,6 +1029,64 @@ fn data_probe_scan_keeps_real_openers_after_short_lookalikes() {
 }
 
 #[test]
+fn key_help_is_explicit_local_and_does_not_echo_inputs() {
+    let lookup = |binary: &str, args: &[&str]| {
+        Command::new(binary)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env_clear()
+            .env("X_BEARER_TOKEN", "SENTINEL")
+            .env("REDDIT_ACCESS_TOKEN", "SENTINEL")
+            .args(["--config", "src/lib.rs"])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for (name, host) in [
+        ("x", "docs.x.com"),
+        ("reddit", "support.reddithelp.com"),
+        ("github", "docs.github.com"),
+        ("hf", "huggingface.co"),
+        ("youtube", "developers.google.com"),
+        ("twitch", "dev.twitch.tv"),
+        ("bluesky", "docs.bsky.app"),
+    ] {
+        let out = lookup(MS, &["key-help", name]);
+        assert!(out.status.success() && out.stderr.is_empty());
+        assert!(
+            out.stdout.len() < 1024 && !String::from_utf8_lossy(&out.stdout).contains("SENTINEL")
+        );
+        let guide: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let path = guide["url"].as_str().unwrap();
+        assert!(path.starts_with(&format!("https://{host}/")) && !path.contains(['?', '#', '@']));
+        assert_eq!(
+            guide["environment"].is_string(),
+            matches!(name, "x" | "reddit")
+        );
+    }
+    for (alias, provider) in [("twitter", "x"), ("huggingface", "hf"), ("bsky", "bluesky")] {
+        let out = lookup(LSS, &["key-help", alias]);
+        assert!(out.status.success());
+        assert_eq!(out.stdout, lookup(MS, &["key-help", provider]).stdout);
+    }
+    for args in [
+        &["key-help"][..],
+        &["key-help", "SENTINEL"],
+        &["key-help", "x", "--SENTINEL"],
+    ] {
+        let out = lookup(MS, args);
+        assert!(!out.status.success() && out.stderr.is_empty());
+        let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(reply.get("url").is_none() && !reply.to_string().contains("SENTINEL"));
+    }
+    for args in [&["--help"][..], &["search", "invalid", "--bad"]] {
+        let out = lookup(MS, args);
+        for bytes in [out.stdout, out.stderr] {
+            assert!(!String::from_utf8_lossy(&bytes).contains("docs.x.com"));
+        }
+    }
+}
+
+#[test]
 fn saved_evidence_is_searchable_outside_the_checkout() {
     struct Fixture(std::path::PathBuf);
     impl Drop for Fixture {
