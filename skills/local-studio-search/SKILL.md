@@ -81,6 +81,8 @@ For [recurring issues in approved public feedback](../../docs/feedback.md), pipe
 
 For a [CSV or TSV export](../../docs/datasets.md#search-an-export-without-an-index), pipe one JSON line and the table into `ms local table`. Start with `{"schema":true}`, then select just the fields you need. Check `invalid_rows`, `omitted`, physical lines and the input digest before reporting coverage.
 
+For [public trial exports](../../README.md#search-public-drug-trial-records-by-lead-sponsor), use `scripts/lss-evidence --db records.db import snapshot1 --format trials` on stdin. In `search-stream` send `{"source":"trials","lead_sponsor":true,"query":"Novartis"}` for sponsor names only. Keep the NCT link, batch, input hash, field pointer and dates together. A registration is not a result. Never send a private link to an archive.
+
 Use `lss files ./docs "events" --limit 3 --json` for filenames. For indexed content use `python3 -I scripts/lss-evidence --db evidence.db search "terms" --limit 4` with an existing approved index. Check timestamps and scope. Never assume a local copy is current.
 
 Only save or export when requested. Use approved destinations and return the receipt. Never run retrieved files. Check the original rights statement before reuse.
