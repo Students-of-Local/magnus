@@ -579,11 +579,13 @@ def page_start(local, order, after):
 
 def matches(db, args, query):
     where = "FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?) AND (? IS NULL OR batch=?)"
-    params = (query, args.source, args.source, args.batch, args.batch)
+    filters = (args.source, args.source, args.batch, args.batch)
     if getattr(args, "lead_sponsor", False):
         require(args.local and args.source == "trials")
+        query = "body : (" + query + ")"
         where += " AND locator GLOB ?"
-        params = ("body : (" + query + ")", *params[1:], SPONSOR + " *")
+        filters += (SPONSOR + " *",)
+    params = (query, *filters)
     score = "bm25(evidence,0,0,3,1)"
     if args.local:
         if args.after is not None:
@@ -592,20 +594,13 @@ def matches(db, args, query):
             yield from db.execute(f"SELECT rowid,{EXCERPT} {seek}", (*params, args.after, args.limit + 1))
             return
 
-        # A late winner can evict every earlier candidate. Rank IDs first so
-        # snippet() only runs on finalists, including the lookahead. Keep the
-        # same MATCH expression for highlights in this one read snapshot.
-        ties = f"{PUBLIC_URL},locator,batch,rowid"
-        sql = f"""
-            WITH winners AS MATERIALIZED (
-                SELECT rowid AS id,{score} AS relevance {where}
-                ORDER BY {score},{ties} LIMIT ?
-            )
-            SELECT rowid,{EXCERPT} FROM winners CROSS JOIN evidence
-            WHERE rowid=winners.id AND evidence MATCH ?
-            ORDER BY winners.relevance,{ties}
-        """
-        yield from db.execute(sql, (*params, args.limit + 1, params[0]))
+        # Late winners can evict every earlier candidate. Finish ranking
+        # before generating snippets in the same open_db read transaction.
+        ranked = f"SELECT rowid {where} ORDER BY {score},{PUBLIC_URL},locator,batch,rowid LIMIT ?"
+        keys = db.execute(ranked, (*params, args.limit + 1)).fetchall()
+        excerpt = f"SELECT rowid,{EXCERPT} FROM evidence WHERE rowid=? AND evidence MATCH ?"
+        for key, in keys:
+            yield db.execute(excerpt, (key, query)).fetchone()
         return
 
     # Give SQLite a bounded top-k sort for ordinary saves. Many batches may

@@ -1190,6 +1190,31 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
                 self.assertFalse(single["more"])
                 self.assertEqual(single["hits"][0]["excerpt"], "ledger [volume 100]")
 
+    def test_ranked_excerpts_share_the_selection_snapshot(self):
+        import runpy
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        self.load("notes", b"ledger before\n" * 5)
+        module = runpy.run_path(str(tool))
+        lookup = module["lookup"]
+        args = SimpleNamespace(local=True, batch=None, source=None, limit=3, after=None)
+        with closing(sqlite3.connect(self.db)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            def mark(key):
+                if key == 1:
+                    with writer:
+                        writer.execute("UPDATE evidence SET body='ledger after'")
+                return chr(1)
+
+            traced = module["EXCERPT"].replace("char(1)", "mark(rowid)")
+            with module["open_db"](self.db, False, True) as reader:
+                reader.create_function("mark", 1, mark)
+                with patch.dict(lookup.__globals__, EXCERPT=traced):
+                    hits = lookup(reader, args, '"ledger"')["hits"]
+        self.assertEqual([h["excerpt"] for h in hits], ["[ledger] before"] * 3)
+        self.assertEqual(self.cli("search", "--local", "ledger")["hits"][0]["excerpt"], "[ledger] after")
+
     def test_ranked_ties_ignore_private_pointer_metadata(self):
         # GEDCOM stores internal link information in the URL column. The
         # public URL used to break ties must be NULL even during selection.
