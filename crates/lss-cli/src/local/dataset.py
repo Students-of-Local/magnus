@@ -385,6 +385,8 @@ COVERAGE_HELP = """Pipe a JSON line followed by JSONL objects, CSV or TSV.
 {"identity":"/id","split":"/split","group":"/series","required":["/label"]}
 Use format "csv" or "tsv" for a table with a header. Add expect for distinct
 identities, splits for expected partition names, source_partial for a receipt.
+Add manifest {"rows":2,"field":"/skill","minimum":1} and pipe one JSON string
+or integer per expected value before the data. The field defaults to identity.
 Exit 0 passed configured checks, 1 found gaps, 2 rejected the input."""
 
 
@@ -401,6 +403,68 @@ def field(row, path):
         return None
 
 
+def fingerprint(value):
+    if type(value) in (str, int) and present(value):
+        return hashlib.sha256(encode(value)).digest()
+    return None
+
+
+class Manifest:
+    """Keep counts in input order so examples can point back to private labels."""
+    def __init__(self, request, identity):
+        bad = "Check manifest rows, field and minimum."
+        require(isinstance(request, dict) and request.keys() <= {"rows", "field", "minimum"}, bad)
+        rows = request.get("rows")
+        self.minimum = request.get("minimum", 1)
+        require(all(type(n) is int and 1 <= n <= 250000 for n in (rows, self.minimum)), bad)
+        require(isinstance(request.get("field", identity), str), bad)
+        self.path = pointer(request.get("field", identity))
+        self.counts = {}
+        size = 0
+        for _ in range(rows):
+            line = sys.stdin.buffer.readline(4097)
+            size += len(line)
+            require(len(line) <= 4096 and line.endswith(b"\n") and size <= 16 * MIB,
+                    "Supply all manifest lines within the byte limits.")
+            key = fingerprint(json.loads(line.decode()))
+            require(key is not None and key not in self.counts,
+                    "Manifest values must be distinct nonblank strings or integers.")
+            self.counts[key] = 0
+        self.invalid = self.unexpected = 0
+        self.invalid_examples = []
+        self.unexpected_examples = []
+
+    def add(self, key, row, fresh):
+        if key is None:
+            self.invalid += 1
+            if self.invalid <= 5:
+                self.invalid_examples.append(row)
+        elif key not in self.counts:
+            self.unexpected += 1
+            if self.unexpected <= 5:
+                self.unexpected_examples.append(row)
+        elif fresh:
+            self.counts[key] += 1
+
+    def summary(self):
+        missing = underfilled = 0
+        absent, short = [], []
+        for line, count in enumerate(self.counts.values(), 1):
+            if not count:
+                missing += 1
+                if missing <= 5:
+                    absent.append(line)
+            elif count < self.minimum:
+                underfilled += 1
+                if underfilled <= 5:
+                    short.append([line, count])
+        return dict(expected=len(self.counts), minimum=self.minimum,
+                    matched=len(self.counts) - missing - underfilled, missing=missing,
+                    underfilled=underfilled, missing_examples=absent, underfilled_examples=short,
+                    invalid_rows=self.invalid, invalid_examples=self.invalid_examples,
+                    unexpected_rows=self.unexpected, unexpected_examples=self.unexpected_examples)
+
+
 class Occurrences:
     """One entry per distinct key. Remember the first valid split, not every pair."""
     def __init__(self):
@@ -409,11 +473,10 @@ class Occurrences:
         self.conflicts = []
         self.duplicates = []
 
-    def add(self, value, part, row):
-        if type(value) not in (str, int) or not present(value):
+    def add(self, key, part, row):
+        if key is None:
             self.missing += 1
             return
-        key = hashlib.sha256(encode(value)).digest()
         first = self.seen.get(key)
         if first is None:
             self.seen[key] = [row, part, row]
@@ -447,7 +510,7 @@ def coverage():
     line = sys.stdin.buffer.readline(8193)
     require(len(line) <= 8192 and line.endswith(b"\n"), bad)
     req = json.loads(line.decode(), object_pairs_hook=unique, parse_constant=number)
-    keys = {"identity", "split", "group", "required", "splits", "expect", "format", "source_partial"}
+    keys = {"identity", "split", "group", "required", "splits", "expect", "format", "source_partial", "manifest"}
     require(isinstance(req, dict) and "identity" in req and req.keys() <= keys, bad)
     encode(req)  # Reject unmatched Unicode surrogates.
     fmt = req.get("format", "jsonl")
@@ -472,6 +535,7 @@ def coverage():
     expected = req.get("splits", [])
     partitions = {key: i for i, key in enumerate(expected)}
     counts = [0] * len(expected)
+    manifest = Manifest(req["manifest"], req["identity"]) if "manifest" in req else None
     identities, groups = Occurrences(), Occurrences()
     source = Input()
     rows = unknown = unassigned = 0
@@ -493,9 +557,13 @@ def coverage():
                     counts[part] += 1
                 elif expected:
                     unknown += 1
-        identities.add(field(row, paths["identity"]), part, rows)
+        identity = fingerprint(field(row, paths["identity"]))
+        if manifest:
+            key = identity if manifest.path == paths["identity"] else fingerprint(field(row, manifest.path))
+            manifest.add(key, rows, identity is not None and identity not in identities.seen)
+        identities.add(identity, part, rows)
         if "group" in paths:
-            groups.add(field(row, paths["group"]), part, rows)
+            groups.add(fingerprint(field(row, paths["group"])), part, rows)
         for i, path in enumerate(required):
             if not present(field(row, path)):
                 missing[i] += 1
@@ -513,6 +581,11 @@ def coverage():
                       + len(partitions) - len(expected))
     if "group" in paths:
         result["group"] = groups.summary()
+    if manifest:
+        report = manifest.summary()
+        result["manifest"] = report
+        clean &= report["matched"] == report["expected"] and not (manifest.invalid or manifest.unexpected)
+        result["clean"] = clean
     output = encode(result) + b"\n"
     require(len(output) <= MAX_REPLY, "Coverage report exceeds the output limit.")
     sys.stdout.buffer.write(output)
