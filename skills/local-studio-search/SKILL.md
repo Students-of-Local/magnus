@@ -79,7 +79,7 @@ For a file inside a public Hugging Face repo, use full `search` with `{"sources"
 
 For [recurring issues in approved public feedback](../../docs/feedback.md), pipe a group definition such as `{"groups":{"access":["weekend hours"]}}` then JSONL rows with `text` and optional `source` into `ms local feedback`. Report sample size, distinct texts and source coverage. Check matching and unmatched rows in context. Phrase counts cannot show causes or public opinion. Review repetition without labeling accounts.
 
-For a [CSV or TSV export](../../docs/datasets.md#search-an-export-without-an-index), pipe one JSON line and the table into `ms local table`. Start with `{"schema":true}`, then select just the fields you need. Check `invalid_rows`, `omitted`, physical lines and the input digest before reporting coverage.
+For a [CSV or TSV export](../../docs/datasets.md#search-an-export-without-an-index), pipe one JSON line and the table into `ms local table`. Start with `{"schema":true}`, then select just the fields you need. For observations, use [`time` and `near`](../../docs/datasets.md#search-observations-across-time-zones-and-the-date-line) for a UTC interval and radius. Supply the recorded zone for local wall times. Check `invalid_rows`, `omitted`, physical lines and the input digest before reporting coverage.
 
 For [public trial exports](../../README.md#search-public-drug-trial-records-by-lead-sponsor), use `scripts/lss-evidence --db records.db import snapshot1 --format trials` on stdin. In `search-stream` send `{"source":"trials","lead_sponsor":true,"query":"Novartis"}` for sponsor names only. Keep the NCT link, batch, input hash, field pointer and dates together. A registration is not a result. Never send a private link to an archive.
 

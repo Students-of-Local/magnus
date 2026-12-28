@@ -1,7 +1,7 @@
 """Offline dataset collection. All source content comes from stdin."""
 import argparse
 import csv
-from datetime import date
+from datetime import date, datetime, timezone
 import operator
 import unicodedata
 from decimal import Decimal, InvalidOperation
@@ -247,7 +247,8 @@ TABLE_HELP = """Pipe a JSON line, then CSV or TSV with a header.
 {"schema":true}
 {"select":["date","label"],"where":[["amount","gt","2.50"]],"limit":10}
 Use format "tsv" for tabs. All filters must match. Use is, contains, lt, le, gt, ge,
-eq, since or before with string operands. See docs/datasets.md for limits."""
+eq, since or before with string operands. Add time for an instant range or near
+for a radius in km. See docs/datasets.md for examples and limits."""
 
 
 def normalized(text):
@@ -299,6 +300,88 @@ def predicate(condition, columns):
     return check
 
 
+INSTANT = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+    r"(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?"
+)
+
+
+def instant(value, zone=None):
+    match = isinstance(value, str) and INSTANT.fullmatch(value)
+    if not match or match[1] == "-00:00":
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            if zone is None:
+                return None
+            stamp = stamp.replace(tzinfo=zone)
+            # A different offset for fold=1 signals a repeated or skipped wall time.
+            if stamp.utcoffset() != stamp.replace(fold=1).utcoffset():
+                return None
+        return stamp.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def time_window(spec, columns):
+    msg = "Check time column, since and before with explicit offsets, and optional zone."
+    require(isinstance(spec, dict) and spec.keys() <= {"column", "since", "before", "zone"}, msg)
+    col = spec.get("column")
+    require(isinstance(col, str) and col in columns, msg)
+    index = columns[col]
+    start, end = instant(spec.get("since")), instant(spec.get("before"))
+    require(start and end and start < end, msg)
+    zone = None
+    if "zone" in spec:
+        name = spec["zone"]
+        zone = timezone.utc
+        if name != "UTC":
+            from zoneinfo import ZoneInfo, available_timezones
+            require(isinstance(name, str) and name not in ("localtime", "posixrules")
+                    and name in available_timezones(), "Use an installed IANA zone or UTC.")
+            zone = ZoneInfo(name)
+
+    def check(row):
+        stamp = instant(row[index], zone)
+        return None if stamp is None else start <= stamp < end
+    return check
+
+
+def nearby(spec, columns):
+    msg = "Use near with lat and lon columns, center [latitude, longitude] and positive km."
+    require(isinstance(spec, dict) and spec.keys() == {"lat", "lon", "center", "km"}, msg)
+    names = spec["lat"], spec["lon"]
+    require(all(isinstance(k, str) and k in columns for k in names) and names[0] != names[1], msg)
+    y, x = (columns[k] for k in names)
+    center, km = spec["center"], spec["km"]
+    require(isinstance(center, list) and len(center) == 2 and
+            all(type(v) in (int, Decimal) for v in [*center, km]) and
+            -90 <= center[0] <= 90 and -180 <= center[1] <= 180 and
+            0 < km <= sys.float_info.max and float(km) > 0, msg)
+    lat, lon = map(float, center)
+    km = float(km)
+
+    def cosine(deg):
+        return 0 if abs(deg) == 90 else math.cos(math.radians(deg))
+
+    scale = cosine(lat)
+
+    def check(row):
+        a, b = row[y], row[x]
+        if len(a) > 128 or len(b) > 128 or not DECIMAL.fullmatch(a) or not DECIMAL.fullmatch(b):
+            return None
+        a, b = Decimal(a), Decimal(b)
+        if not (-90 <= a <= 90 and -180 <= b <= 180):
+            return None
+        a, b = float(a), float(b)
+        dy = math.radians(a - lat)
+        dx = math.radians(math.remainder(b - lon, 360))
+        h = math.sin(dy / 2)**2 + scale * cosine(a) * math.sin(dx / 2)**2
+        return 2 * 6371.0088 * math.asin(math.sqrt(min(1, h))) <= km
+    return check
+
+
 def table():
     if sys.argv[1:] in (["-h"], ["--help"]):
         print(TABLE_HELP)
@@ -310,7 +393,7 @@ def table():
         require(os.get_blocking(sys.stdin.fileno()), "Supply a blocking input stream.")
     line = sys.stdin.buffer.readline(8193)
     require(len(line) <= 8192 and line.endswith(b"\n"), message)
-    req = json.loads(line.decode(), object_pairs_hook=unique)
+    req = json.loads(line.decode(), object_pairs_hook=unique, parse_float=Decimal, parse_constant=number)
     require(isinstance(req, dict), message)
     fmt = req.get("format", "csv")
     require(fmt in ("csv", "tsv"), message)
@@ -318,7 +401,7 @@ def table():
     if schema:
         require(req.keys() <= {"format", "schema"}, message)
     else:
-        require(req.keys() <= {"format", "select", "where", "limit"}, message)
+        require(req.keys() <= {"format", "select", "where", "limit", "near", "time"}, message)
     cap = req.get("limit", 10)
     fields, filters = req.get("select", []), req.get("where", [])
     require(type(cap) is int and 1 <= cap <= 50 and isinstance(filters, list) and
@@ -331,6 +414,10 @@ def table():
     require(schema or (fields and all(isinstance(k, str) and k in columns for k in fields)
                        and len(fields) == len(set(fields))), "Select distinct, existing columns.")
     checks = [predicate(f, columns) for f in filters]
+    if "time" in req:
+        checks.append(time_window(req["time"], columns))
+    if "near" in req:
+        checks.append(nearby(req["near"], columns))
     # At most 33 bytes are uncertain until all five counters are known.
     # A hit needs at least 37 bytes, so any borderline hit must be the last.
     max_rows = 1_000_000

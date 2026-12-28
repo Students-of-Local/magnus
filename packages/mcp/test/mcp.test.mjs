@@ -1795,6 +1795,66 @@ test("local table returns only requested cells and checks the whole export", asy
     }
     return b;
   };
+  const time = {column:"t", since:"2026-01-01T00:00Z", before:"2026-01-01T01:00:00+00:00"};
+  const near = {lat:"y", lon:"x", center:[0,179.9], km:25};
+  const request = {select:["id"], where:[["kind","is","station"]], time, near, limit:1};
+  const header = "id,t,y,x,kind,note\n";
+  const observations = header +
+    "start,2025-12-31T19:00-05:00,0,-179.9,station,SENTINEL\n" +
+    "omit,2026-01-01 06:29:59.999999+05:30,0,179.9,station,SENTINEL\n" +
+    "end,2026-01-01T01:00Z,0,179.9,station,SENTINEL\n" +
+    "far,2026-01-01T00:00Z,0,179.6,station,SENTINEL\n" +
+    "skip,2026-01-01T00:00Z,0,179.9,aircraft,SENTINEL\n" +
+    "both,invalid,91,NaN,ship,SENTINEL\n" +
+    "naive,2026-01-01T00:00,0,179.9,station,SENTINEL\n";
+  const hits = run(request,observations);
+  assert.deepEqual(hits.hits,[{start:2,end:2,values:{id:"start"}}]);
+  assert.deepEqual([hits.rows,hits.matched,hits.omitted,hits.invalid_rows],[7,2,1,2]);
+  const utc = {...time,zone:"UTC"};
+  assert.equal(run({...request,time:utc},observations).matched,3);
+  const badTimes = ["-00:00","+00:60","+24:00","z",":00.0000001Z",":60Z"].map(
+    end => "2026-01-01T00:00" + end).concat(["0001-01-01T00:00+01:00","2026-02-29T00:00Z"]);
+  assert.equal(run({select:["t"],time:utc},"t\n"+badTimes.join("\n")).invalid_rows,badTimes.length);
+  for(const t of [{...time,zone:"../SENTINEL"}, {...time,column:"missing"}, {...time,before:time.since},
+    {...time,since:"2025-12-31T23:00",zone:"UTC"}, {...time,before:42}, {...time,extra:1},null])
+    run({...request,time:t},observations,true);
+  for(const n of [{...near,lat:"x"}, {...near,lon:"missing"}, {...near,km:false}, {...near,km:0},
+    {...near,center:[true,0]}, {...near,center:[0,181]}, {...near,extra:1},null])
+    run({...request,near:n},observations,true);
+  run('{"select":["id"],"near":{"lat":"y","lon":"x","center":[90.0000000000000001,0],"km":1}}',observations,true);
+  const distance = {select:["x"], near:{...near,center:[0,0],km:6371.0088*(Math.PI/180)}};
+  const around = run(distance,"y,x\n0,0.999999\n0,1\n0,1.000001\n-91,0\n0,-181\n0,NaN\n0,1e1000\n90.0000000000000001,0\n");
+  assert.deepEqual(around.hits.map(h=>h.values.x),["0.999999","1"]);
+  assert.equal(around.invalid_rows,5);
+  assert.equal(run({select:["y"],near:{...near,center:[90,-180],km:1e-15}},"y,x\n90,20\n").matched,1);
+  const wall = {column:"t",since:"2026-01-01T00:00Z",before:"2027-01-01T00:00Z",zone:"America/New_York"};
+  const transitions = "t\n2026-03-08T02:30\n2026-11-01T01:30\n2026-11-01T01:30-04:00\n2026-11-01T01:30-05:00\n2026-01-01T00:00\n";
+  if (spawnSync("python3",["-I","-c","from zoneinfo import ZoneInfo; ZoneInfo('America/New_York')"]).status===0) {
+    const local = run({select:["t"],time:wall},transitions);
+    assert.deepEqual(local.hits.map(h=>h.start),[4,5,6]);
+    assert.equal(local.invalid_rows,2);
+    const boundary = run({select:["t"],time:{...time,zone:wall.zone}},"t\n2025-12-31T19:00\n2026-01-01T00:00\n");
+    assert.deepEqual(boundary.hits.map(h=>h.start),[2]);
+  }
+  // Simulate a Python runtime with no system tzdb or third-party packages.
+  const cwd = path.resolve(here, "../../../crates/lss-cli/src");
+  const isolated = `
+import pathlib, subprocess, sys, zoneinfo
+zoneinfo.reset_tzpath(())
+source = pathlib.Path("local/dataset.py").read_text("utf8")
+start = pathlib.Path("local.rs").read_text("utf8").split('const START: &str = r#"')[1].split('"#;')[0]
+args = ["python3", "-I", "-c", start, source.replace("\\n", "\\r\\n"), "table", "--help"]
+assert len(subprocess.list2cmdline(args).encode("utf-16-le")) // 2 + 1 <= 32000
+sys.argv = ["lss local table"]
+exec(source)
+`;
+  for (const [zone,expected] of [[wall.zone,2],["UTC",0]]) {
+    const input = JSON.stringify({select:["t"],time:{...wall,zone}})+"\n"+transitions;
+    const p = spawnSync("python3",["-I","-S","-c",isolated],{cwd,input,encoding:"utf8"});
+    assert.equal(p.status,expected,p.stderr);
+    if (expected) assert.match(JSON.parse(p.stdout).error,/installed IANA/);
+    else assert.equal(JSON.parse(p.stdout).matched,5);
+  }
   const csv = "\ufeffid,date,name,amount,note\r\n" +
     '0012,2024-02-29,"Cafe\u0301,\r\nSouth",9007199254740993.01,SENTINEL\r\n' +
     '12,2024-02-28,Café,9007199254740993.00,SENTINEL\r\n' +
