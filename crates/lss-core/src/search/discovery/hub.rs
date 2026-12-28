@@ -4,16 +4,26 @@ use regex::Regex;
 use std::sync::LazyLock;
 
 pub(super) const PREFIX: &str = "builtin:hf:";
+mod files;
+pub(super) use files::decode as decode_files;
+pub(crate) const FILES: &str = "builtin:hf:files";
+pub(crate) const BODY_LIMIT: usize = 2_000_000;
 const SAMPLE: usize = 30;
 static PAPER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^arxiv:[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}$").unwrap());
 
 pub(super) fn valid(kind: &str, query: &str) -> bool {
+    if kind == "files" {
+        return files::request(query).is_some();
+    }
     matches!(kind, "models" | "datasets" | "spaces")
         && (!query.to_ascii_lowercase().starts_with("arxiv:") || PAPER.is_match(query))
 }
 
 pub(super) fn request(kind: &str, query: &str) -> String {
+    if kind == "files" {
+        return files::request(query).expect("validated repository");
+    }
     let mut url = Url::parse("https://huggingface.co/api/").unwrap();
     url.path_segments_mut().unwrap().pop_if_empty().push(kind);
     let key = if PAPER.is_match(query) {
