@@ -756,6 +756,11 @@ pub async fn meta_search(
                     "bsky" | "bluesky" => web::search_bluesky(&c, &q, per_source).await,
                     "github" => web::search_github(&c, &q, per_source).await,
                     "wikileaks" => archives::search_wikileaks(&c, &q, per_source).await,
+                    "archive" if filters.filetype.as_deref() == Some("torrent") => {
+                        let url = archives::torrent_url(&q,per_source)?;
+                        let response=crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await?;
+                        archives::torrent_results(response, &url, per_source)
+                    }
                     "archive" => archives::search_internet_archive(&c, &q, per_source).await,
                     "builtin:wayback" if capture.is_some() => capture.expect("validated capture").lookup(async |url|{
                         crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
