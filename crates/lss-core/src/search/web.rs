@@ -463,9 +463,18 @@ fn hn_hits(val: &Value, limit: usize) -> Vec<SearchHit> {
     hits
 }
 
-/// Official open zero-auth Bluesky AppView search (`api.bsky.app` / `public.api.bsky.app`, zero ban risk).
-/// Races both official AppView hosts concurrently so regional CDN blocks never stall or fail search.
+/// Search public Bluesky posts. The first AppView with results wins.
+/// Prefer the primary host when both replies are ready together.
 pub async fn search_bluesky(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+    search_bluesky_filtered(client, query, limit, &Default::default()).await
+}
+
+pub(super) async fn search_bluesky_filtered(
+    client: &Client,
+    query: &str,
+    limit: usize,
+    filters: &super::operators::ParsedQuery,
+) -> Result<Vec<SearchHit>> {
     let encoded = urlencoding_component(query);
     let capped = limit.clamp(1, 25);
     let primary_url =
@@ -474,20 +483,48 @@ pub async fn search_bluesky(client: &Client, query: &str, limit: usize) -> Resul
         "https://public.api.bsky.app/xrpc/app.bsky.feed.searchPosts?q={encoded}&limit={capped}"
     );
 
-    let (primary_res, public_res) = tokio::join!(
+    race_bluesky(
         fetch_bluesky_endpoint(client, "api.bsky.app", &primary_url, capped),
         fetch_bluesky_endpoint(client, "public.api.bsky.app", &public_url, capped),
-    );
-    match primary_res {
-        Ok(hits) if !hits.is_empty() => Ok(hits),
-        Ok(_) => match public_res {
-            Ok(hits) => Ok(hits),
-            Err(_) => Ok(Vec::new()),
-        },
-        Err(primary_err) => match public_res {
-            Ok(hits) => Ok(hits),
-            Err(_) => Err(primary_err),
-        },
+        filters,
+    )
+    .await
+}
+
+async fn race_bluesky(
+    primary: impl Future<Output = Result<Vec<SearchHit>>>,
+    public: impl Future<Output = Result<Vec<SearchHit>>>,
+    filters: &super::operators::ParsedQuery,
+) -> Result<Vec<SearchHit>> {
+    // Keep the full batch for source counts and ranking. Only eligibility
+    // determines whether we can stop waiting for the other AppView.
+    let useful = |batch: &Result<Vec<SearchHit>>| {
+        batch
+            .as_ref()
+            .is_ok_and(|hits| hits.iter().any(|hit| filters.matches_hit(hit)))
+    };
+    tokio::pin!(primary, public);
+    let (primary, public) = tokio::select! {
+        biased;
+        batch = &mut primary => {
+            if useful(&batch) {
+                return batch;
+            }
+            (batch, public.await)
+        }
+        batch = &mut public => {
+            if useful(&batch) {
+                return batch;
+            }
+            (primary.await, batch)
+        }
+    };
+
+    // A late public match beats an excluded primary. Otherwise preserve
+    // the original nonempty primary, any success, then the primary error.
+    match primary {
+        Ok(hits) if !hits.is_empty() && !useful(&public) => Ok(hits),
+        fallback => public.or(fallback),
     }
 }
 
@@ -1062,6 +1099,127 @@ mod tests {
         assert_eq!(hits[0].url, "https://example.org/doc");
         assert!(hits[1].url.ends_with("item?id=2"));
         assert_eq!(hits[2].snippet, "words");
+    }
+
+    fn bluesky_posts(handle: &str) -> Vec<SearchHit> {
+        parse_bluesky_posts(
+            &json!({"posts": [{"author": {"handle": handle}, "record": {"text": "post"}}]}),
+            1,
+        )
+    }
+
+    #[tokio::test]
+    async fn bluesky_drops_either_stalled_peer_on_the_first_useful_batch() {
+        for primary_wins in [true, false] {
+            let (tx, mut rx) = tokio::sync::oneshot::channel::<()>();
+            let stalled = async move {
+                std::future::pending::<()>().await;
+                drop(tx);
+                Ok(Vec::new())
+            };
+            let useful = async {
+                tokio::task::yield_now().await;
+                Ok(bluesky_posts("winner"))
+            };
+            let filters = Default::default();
+            let mut race = std::pin::pin!(async {
+                if primary_wins {
+                    race_bluesky(useful, stalled, &filters).await
+                } else {
+                    race_bluesky(stalled, useful, &filters).await
+                }
+            });
+            assert!(futures::poll!(&mut race).is_pending());
+            let std::task::Poll::Ready(Ok(hits)) = futures::poll!(&mut race) else {
+                panic!("a useful batch waited for the stalled host");
+            };
+            assert_eq!(hits[0].author.as_deref(), Some("winner"));
+            assert_eq!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn bluesky_primary_wins_a_useful_tie() {
+        let hits = race_bluesky(
+            async { Ok(bluesky_posts("primary")) },
+            async { Ok(bluesky_posts("public")) },
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(hits[0].author.as_deref(), Some("primary"));
+    }
+
+    #[tokio::test]
+    async fn bluesky_preserves_fallback_and_looks_past_unusable_batches_in_either_order() {
+        use crate::search::operators::ParsedQuery;
+        type Batch = std::result::Result<&'static [&'static str], &'static str>;
+        async fn reply(batch: Batch, late: bool) -> Result<Vec<SearchHit>> {
+            if late {
+                tokio::task::yield_now().await;
+            }
+            batch
+                .map(|handles| {
+                    handles
+                        .iter()
+                        .flat_map(|handle| bluesky_posts(handle))
+                        .collect()
+                })
+                .map_err(|host| LssError::Upstream {
+                    provider: host.into(),
+                    message: "down".into(),
+                })
+        }
+
+        let filters = ParsedQuery::parse("intitle:match", &[], &[], None);
+        let primary_error: Batch = Err("primary");
+        let public_error: Batch = Err("public");
+        let empty: Batch = Ok(&[]);
+        let primary_miss: Batch = Ok(&["a"]);
+        let public_miss: Batch = Ok(&["b"]);
+        let useful: Batch = Ok(&["other", "match"]);
+        for primary_late in [true, false] {
+            for (primary, public, expected) in [
+                (primary_error, public_error, primary_error),
+                (primary_error, empty, empty),
+                (empty, public_error, empty),
+                (empty, empty, empty),
+                (primary_error, public_miss, public_miss),
+                (primary_miss, public_error, primary_miss),
+                (primary_miss, empty, primary_miss),
+                (empty, public_miss, public_miss),
+                (primary_miss, public_miss, primary_miss),
+                (primary_miss, useful, useful),
+                (useful, public_miss, useful),
+                (primary_error, useful, useful),
+                (useful, public_error, useful),
+                (empty, useful, useful),
+                (useful, empty, useful),
+            ] {
+                let result = race_bluesky(
+                    reply(primary, primary_late),
+                    reply(public, !primary_late),
+                    &filters,
+                )
+                .await;
+                let actual = match &result {
+                    Ok(hits) => Ok(hits
+                        .iter()
+                        .map(|hit| hit.author.as_deref().unwrap())
+                        .collect::<Vec<_>>()),
+                    Err(LssError::Upstream { provider, .. }) => Err(provider.as_str()),
+                    Err(err) => panic!("unexpected error: {err}"),
+                };
+                assert_eq!(
+                    actual.as_deref().map_err(|e| *e),
+                    expected,
+                    "{primary:?}, {public:?}, primary late {primary_late}"
+                );
+            }
+        }
     }
 
     #[test]
