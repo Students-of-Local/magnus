@@ -579,13 +579,11 @@ def page_start(local, order, after):
 
 def matches(db, args, query):
     where = "FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?) AND (? IS NULL OR batch=?)"
-    filters = (args.source, args.source, args.batch, args.batch)
+    params = (query, args.source, args.source, args.batch, args.batch)
     if getattr(args, "lead_sponsor", False):
         require(args.local and args.source == "trials")
-        query = "body : (" + query + ")"
         where += " AND locator GLOB ?"
-        filters += (SPONSOR + " *",)
-    params = (query, *filters)
+        params = ("body : (" + query + ")", *params[1:], SPONSOR + " *")
     score = "bm25(evidence,0,0,3,1)"
     if args.local:
         if args.after is not None:
@@ -600,7 +598,8 @@ def matches(db, args, query):
         keys = db.execute(ranked, (*params, args.limit + 1)).fetchall()
         excerpt = f"SELECT rowid,{EXCERPT} FROM evidence WHERE rowid=? AND evidence MATCH ?"
         for key, in keys:
-            yield db.execute(excerpt, (key, query)).fetchone()
+            # params[0] includes the body-only filter for sponsor searches.
+            yield db.execute(excerpt, (key, params[0])).fetchone()
         return
 
     # Give SQLite a bounded top-k sort for ordinary saves. Many batches may
