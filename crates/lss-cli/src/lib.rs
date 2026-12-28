@@ -768,6 +768,20 @@ enum RedditAction {
 
 #[derive(Subcommand)]
 enum MediaAction {
+    /// Find text in a public YouTube description, up to 50 top-level comments or captions. Returns JSON.
+    YoutubeText {
+        #[arg(allow_hyphen_values = true)]
+        video_id: String,
+        query: String,
+        #[arg(long,default_value="description",value_parser=["description","comments","transcript"])]
+        field: String,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long, short, default_value_t = 5)]
+        limit: usize,
+        #[arg(long)]
+        proxy: bool,
+    },
     /// Search currently live Twitch channels. Direct public request with explicit authorization.
     Live {
         query: String,
@@ -1939,6 +1953,31 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Media { action } => match action {
+            MediaAction::YoutubeText {
+                video_id,
+                query,
+                field,
+                lang,
+                limit,
+                proxy,
+            } => {
+                let search = media::youtube_text::Search::new(video_id, query, field, lang, limit)?;
+                let transport = resolve_transport(
+                    global_private,
+                    global_tor,
+                    proxy,
+                    None,
+                    &cfg,
+                    Some(&proxies),
+                )
+                .await?;
+                println!(
+                    "{}",
+                    search
+                        .run(transport.proxy_url.as_deref(), &cfg.media)
+                        .await?
+                );
+            }
             MediaAction::Live {
                 query,
                 twitch_stdin,
