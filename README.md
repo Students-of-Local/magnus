@@ -636,7 +636,7 @@ ms search 'CID 2519' --sources builtin:pubchem --json
 
 Choose one source in the CLI or full MCP. Use public terms only. Each lookup makes at most one catalog request. Check `diagnostics` before interpreting an empty page.
 
-* **WHO** matches all words locally against the [indicator list](https://ghoapi.azureedge.net/api/Indicator). Try `topic DTP3 coverage` if the first word resembles a code. Copy the indicator code and add a three-letter uppercase country and four-digit year to request up to 25 observations. Cite the row link, reported range and dimensions together. Check the indicator definition for units and avoid combining subgroups.
+* **WHO** matches all words locally against the [indicator list](https://ghoapi.azureedge.net/api/Indicator). Prefix a topic with `topic` when a code or number could look like an observation request, as in `topic DTP3 coverage` or `topic mortality under 5`. Copy the indicator code and add a three-letter uppercase country and four-digit year to request up to 25 observations. Cite the row link, reported range and dimensions together. Check the indicator definition for units and avoid combining subgroups.
 * **CDC** searches a sample of up to 12 [official catalog](https://data.cdc.gov/) datasets. Use `meta.schema_url` to check definitions and `meta.data_url` for the data endpoint. Check observation periods, geography, suppression and units before comparing values. The catalog update time describes the dataset.
 * **PubChem** returns candidate compound identities for names. Verify the formula and InChIKey, then repeat with `CID` and a positive integer for an exact [compound record](https://pubchem.ncbi.nlm.nih.gov/compound/2519). Reuse one process for paced requests. Separate processes do not share a rate limit.
 

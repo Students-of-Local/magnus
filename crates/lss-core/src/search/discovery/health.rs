@@ -76,15 +76,19 @@ pub(super) fn request(source: &str, q: &str) -> Option<String> {
                     .append_pair("$top", "25");
                 return Some(url.into());
             }
-            let selector = !q.starts_with("topic ")
-                && (first.contains('_')
-                    || first.bytes().any(|c| c.is_ascii_digit())
-                    || q.split_whitespace().nth(1).is_some_and(|cc| {
-                        cc.len() == 3
-                            && cc.bytes().all(|c| c.is_ascii_uppercase())
-                            && q.split_whitespace().count() >= 3
-                    }));
-            if !plain || (selector && first != q) {
+            // A numeric year still signals an observation when the country is mistyped.
+            // An acronym alone can be part of a topic such as "new HIV infections".
+            let looks_like_code = first.contains('_') || first.bytes().any(|c| c.is_ascii_digit());
+            let mut words = q.split_whitespace().skip(1);
+            let second = words.next().unwrap_or_default();
+            let looks_like_year = words
+                .next()
+                .unwrap_or(second)
+                .bytes()
+                .any(|c| c.is_ascii_digit());
+            if !plain
+                || (first != q && !q.starts_with("topic ") && (looks_like_code || looks_like_year))
+            {
                 return None;
             }
             Some(format!("{GHO}/Indicator"))
@@ -309,6 +313,20 @@ fn compound(r: &Value, exact: Option<u64>) -> Option<SearchHit> {
     Some(h)
 }
 
+// Identical citation URLs cannot identify two distinct records in the same sample.
+fn unique_hits(
+    rows: &[Value],
+    mut convert: impl FnMut(&Value) -> Option<SearchHit>,
+) -> Option<Vec<SearchHit>> {
+    let mut citations = std::collections::HashSet::new();
+    rows.iter()
+        .map(|row| {
+            let h = convert(row)?;
+            citations.insert(h.url.clone()).then_some(h)
+        })
+        .collect()
+}
+
 pub(super) fn parse(source: &str, q: &str, body: &[u8]) -> Option<Vec<SearchHit>> {
     if body.len() > 1_000_000 {
         return None;
@@ -321,10 +339,17 @@ pub(super) fn parse(source: &str, q: &str, body: &[u8]) -> Option<Vec<SearchHit>
         WHO => {
             let rows = d["value"].as_array()?;
             if let Some((id, cc, yr)) = observation(q) {
-                if rows.len() > 25 {
+                let more = !d["@odata.nextLink"].is_null();
+                if rows.len() > 25 || (more && rows.len() < 25) {
                     return None;
                 }
-                rows.iter().map(|r| observed(r, id, cc, yr)).collect()
+                if let Some(count) = d.get("@odata.count") {
+                    let total = count.as_u64()?;
+                    if rows.len() != total.min(25) as usize || (more && total <= 25) {
+                        return None;
+                    }
+                }
+                unique_hits(rows, |r| observed(r, id, cc, yr))
             } else {
                 if !d["@odata.nextLink"].is_null()
                     || rows.len() > 10000
@@ -342,7 +367,7 @@ pub(super) fn parse(source: &str, q: &str, body: &[u8]) -> Option<Vec<SearchHit>
             if rows.len() != count.min(12) as usize {
                 return None;
             }
-            rows.iter().map(dataset).collect()
+            unique_hits(rows, dataset)
         }
         CHEM => {
             let rows = d["PropertyTable"]["Properties"].as_array()?;
@@ -354,15 +379,7 @@ pub(super) fn parse(source: &str, q: &str, body: &[u8]) -> Option<Vec<SearchHit>
             if rows.len() > 50 || (exact.is_some() && rows.len() != 1) {
                 return None;
             }
-            let mut ids = std::collections::HashSet::new();
-            rows.iter()
-                .map(|r| {
-                    if !ids.insert(r["CID"].as_u64()?) {
-                        return None;
-                    }
-                    compound(r, exact)
-                })
-                .collect()
+            unique_hits(rows, |r| compound(r, exact))
         }
         _ => None,
     }
@@ -557,6 +574,97 @@ mod tests {
     }
 
     #[test]
+    fn observation_page_requires_consistent_counts_and_unique_citations() {
+        let row = |id| json!({"Id":id,"IndicatorCode":"abc","SpatialDim":"CAN","SpatialDimType":"COUNTRY","TimeDimType":"YEAR","TimeDim":2019,"Value":"42"});
+        let lookup = |rows: Vec<Value>, count: Value| {
+            parse(
+                WHO,
+                "abc CAN 2019",
+                json!({"value":rows, "@odata.count":count})
+                    .to_string()
+                    .as_bytes(),
+            )
+        };
+        for count in [json!(3), json!(-1), json!("0"), Value::Null] {
+            assert!(lookup(vec![], count).is_none());
+        }
+        assert!(lookup(vec![], json!(0)).unwrap().is_empty());
+        for (size, total, ok) in [
+            (2, 1, false),
+            (2, 3, false),
+            (2, 2, true),
+            (24, 26, false),
+            (25, 26, true),
+            (26, 26, false),
+        ] {
+            assert_eq!(
+                lookup((0..size).map(row).collect(), json!(total)).is_some(),
+                ok,
+                "{size}/{total}"
+            );
+        }
+        let mut other = row(77);
+        other["Value"] = json!("84");
+        assert!(lookup(vec![row(77), other], json!(2)).is_none());
+        assert!(
+            parse(
+                WHO,
+                "abc CAN 2019",
+                br#"{"value":[],"@odata.nextLink":"more"}"#
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn catalog_sample_respects_the_requested_limit() {
+        let row = |id| json!({"resource":{"id":format!("abcd-{id:04}"),"name":"Survey","type":"dataset"},"metadata":{"domain":"data.cdc.gov"}});
+        for (size, total, ok) in [
+            (1, 1, true),
+            (12, 12, true),
+            (12, 13, true),
+            (11, 13, false),
+            (13, 13, false),
+        ] {
+            let rows: Vec<_> = (0..size).map(row).collect();
+            let body = json!({"results":rows,"resultSetSize":total}).to_string();
+            assert_eq!(
+                parse(CDC, "survey", body.as_bytes()).is_some(),
+                ok,
+                "{size}/{total}"
+            );
+        }
+        let repeat = json!({"results":[row(1),row(1)],"resultSetSize":2}).to_string();
+        assert!(parse(CDC, "survey", repeat.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn distinguish_observation_typos_from_topics() {
+        assert!(request(WHO, "abc CAN 2019").unwrap().contains("/abc?"));
+        for q in [
+            "abc can 2019",
+            "abc CA 2019",
+            "abc 2019",
+            "abc CAN 201x",
+            "abc CAN -19",
+            "abc CAN xx19",
+            "abc CAN 2019 extra",
+            "abc 123 2019",
+        ] {
+            assert!(plan(&[WHO.into()], q).is_err(), "{q}");
+        }
+        for q in [
+            "new HIV infections",
+            "vitamin D3 deficiency",
+            "topic abc CA 2019",
+            "topic HIV 2019",
+            "new HIV infections in children",
+        ] {
+            assert_eq!(request(WHO, q).unwrap(), format!("{GHO}/Indicator"));
+        }
+    }
+
+    #[test]
     fn reject_partial_or_inconsistent_catalog_pages() {
         for bad in [json!(3), json!("0"), json!(-1), json!(null)] {
             assert!(
@@ -616,7 +724,11 @@ mod tests {
         );
         assert!(lookup("CID 962", vec![row(963)]).is_none());
         assert!(lookup("CID 962", vec![row(962), row(963)]).is_none());
-        assert!(lookup("water", vec![row(962); 51]).is_none());
+        assert_eq!(
+            lookup("water", (1..=50).map(row).collect()).unwrap().len(),
+            50
+        );
+        assert!(lookup("water", (1..=51).map(row).collect()).is_none());
         let mut padded =
             serde_json::to_vec(&json!({"PropertyTable":{"Properties":[row(962)]}})).unwrap();
         padded.resize(1_000_000, b' ');
