@@ -1030,7 +1030,7 @@ fn data_probe_scan_keeps_real_openers_after_short_lookalikes() {
 
 #[test]
 fn saved_evidence_is_searchable_outside_the_checkout() {
-    let dir = std::env::temp_dir().join(format!("magnus-index-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("evidence-index-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
     let run = |bin: &str, args: &[&str], input: &[u8]| {
         let mut cmd = Command::new(bin);
