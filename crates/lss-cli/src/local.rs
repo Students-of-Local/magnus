@@ -1,3 +1,4 @@
+mod attention;
 use std::ffi::OsString;
 use std::process::{Command, Stdio};
 
@@ -5,6 +6,8 @@ use std::process::{Command, Stdio};
 pub enum Tool {
     /// Search ZIP filenames and text from stdin. Use --names-only to skip member contents.
     Archive,
+    /// Inspect directed public evidence and attention snapshots from JSONL stdin.
+    Attention,
     /// Check stdin for possible disclosure. Use --jsonl for JSON Lines. Reports counts, line numbers and warning categories.
     Audit,
     /// Read research cards with show or gaps. Collect report text with report.
@@ -81,6 +84,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     #[cfg(unix)]
     let import;
     let program = match tool {
+        Tool::Attention => return attention::run(args),
         Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
         Tool::Capture => include_str!("local/capture.py"),
