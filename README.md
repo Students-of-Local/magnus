@@ -76,7 +76,7 @@ Check the exit status and the printed receipt before using the file. A failed pr
 | Investigate software | [API definitions](#find-the-definition-of-an-api-symbol) · [Pull requests and tests](#find-pull-requests-and-tests-in-a-public-github-repository) · [Models and datasets](#trace-a-hugging-face-repository-to-a-paper-and-back) |
 | Find practical help | [Public services](#find-public-services-in-english-or-spanish) · [Funding and jobs](#find-funding-jobs-and-free-courses) · [Public records](#look-up-a-public-record) · [Prices](#look-up-us-monthly-prices-and-indicators) |
 | Search your own material | [CSV and TSV](docs/datasets.md#search-an-export-without-an-index) · [Files](#find-files-on-this-machine) · [Notes and family trees](#build-a-private-file-from-notes-tables-and-family-trees) · [Sessions and traces](docs/local.md#search-sessions-and-compare-experiment-runs) |
-| Reuse a result | [Build a dataset](docs/datasets.md) · [Footage and rights](#find-footage-and-check-reuse-claims) · [Book figures](#find-a-picture-or-a-detail-in-a-book) · [Scans and clips](docs/local.md#give-an-agent-a-file-to-hand-back) |
+| Reuse a result | [Build a dataset](docs/datasets.md) · [Compare recurring issues in public feedback](docs/feedback.md) · [Check gaps and split overlap](docs/datasets.md#check-dataset-gaps-offline) · [Footage and rights](#find-footage-and-check-reuse-claims) · [Book figures](#find-a-picture-or-a-detail-in-a-book) · [Scans and clips](docs/local.md#give-an-agent-a-file-to-hand-back) |
 | Control disclosure | [Private search](#private-search-for-people-and-agents) · [Offline evidence](#search-saved-evidence-offline) · [Check a link](#check-a-suspicious-link-offline) |
 
 ## Choose a starting point
@@ -545,6 +545,22 @@ Each search asks the public [Hub API](https://huggingface.co/docs/hub/api) for u
 
 The CLI returns links and access in `meta`. An unknown access value means the Hub did not specify gating. Dates refer to repository creation. Plain search only fetches metadata. It never opens a Space, runs code or downloads weights.
 
+### Find a file before downloading a model or dataset
+
+Use a public repository ID. Add `@<commit>` to check a known revision. The optional words after `|` must all occur in the file path.
+
+~~~sh
+ms search "model ggml-org/GLM-OCR-GGUF | mmproj" --sources builtin:hf:files --json
+ms search "dataset ylecun/mnist | test parquet" --sources builtin:hf:files --json
+ms search "space gradio/hello_world | app.py" --sources builtin:hf:files --json
+~~~
+
+Try `train_00000 parquet` to find a shard named `mnist/train-00000-of-00001.parquet`. Exact case-sensitive paths and filenames rank ahead of case-insensitive matches. A shorter shard number does not match part of a longer one. For words joined by hyphens or underscores, the filter also tries adjacent whole words separated by spaces, underscores or hyphens. It keeps folder and dot boundaries intact.
+
+The Hub receives the repository and optional 40-character lowercase commit. The command filters the returned paths locally, preferring an exact path and then an exact filename. Results include the revision, a pinned file page and `meta.bytes`. The Hub supplies any `reported_sha256` and `repository_licenses`. Verify the downloaded bytes and check the terms for that file separately.
+
+Use this source alone. Gated, disabled and private repositories, redirects, malformed listings, responses over 2,000,000 bytes and lists over 10,000 files fail the search. A successful empty response means no matching path appeared in the returned listing.
+
 ## Find a passage for an agent
 
 On macOS or Linux with Python 3.11+, use a local debug build (`cargo build --locked --bin lss`). Supply only public terms. YouTube needs a working local yt-dlp. Search contacts the selected public services and can expose your IP address. The script uses an isolated temporary configuration with no account or saved search history.
@@ -558,6 +574,19 @@ Omit `--read` for up to three leads per source. With it, inspect just the first 
 The script runs up to four LSS commands, two at once, with a 20 second limit and 4 MiB of stdout each. It returns under 8 KiB. Exit 2 means invalid input or all discovery calls failed. Run `python3 scripts/check-scout.py` offline.
 
 ## Core capabilities
+
+### Find published datasets across repositories
+
+```sh
+ms search "ocean temperature" --sources builtin:datacite --timeout-ms 15000 --json
+ms search "10.57760/sciencedb.35026" --sources builtin:datacite --timeout-ms 15000 --json
+```
+
+Use one public title query or a DOI in the CLI or full MCP. The search checks up to ten [DataCite](https://support.datacite.org/docs/api-queries) dataset records and keeps titles containing every word, including translated titles. Use up to 12 words. Hyphens and underscores separate words. Only plain DOI suffixes with letters, digits and `-._;()/` are supported.
+
+For a citation, keep the DOI and `meta.title_pointer` together. The pointer starts at the matching DataCite record, inside `data`. For title searches, each pair in `meta.title_match_bytes` locates the first occurrence of a distinct query word in source order. Count UTF-8 bytes from zero in the original decoded title, excluding the end offset. The displayed title can be shorter. The snippet preserves the matched words for offline search. They may be far apart.
+
+Check the publisher, publication year, version and DOI. The catalog total precedes local title checks and your result limit. A small sample can miss real datasets. Check diagnostics for failures, then try fewer words or a known DOI. Confirm access and reuse terms at the source before downloading. This lookup only reads catalog metadata.
 
 ### 1. Parallel multi-source search and auto-research
 
@@ -1039,6 +1068,8 @@ An agent skill lives at [skills/local-studio-search/SKILL.md](skills/local-studi
 
 ## Search saved evidence offline
 
+To [count mentions of a product or business](docs/mentions.md), pipe approved search pages, Reddit threads or scoped YouTube video and comment exports into `ms local mentions`. Check the sample warnings even when there are no matches. Text stays out of the report unless you request `--export`.
+
 The optional `scripts/lss-evidence` companion uses Python 3.11+ with SQLite FTS5 (3.35+). Give it an LSS JSON response on standard input. It never scans folders or calls a provider. Keep this private, unencrypted index in a directory only you control. Only import public, non-sensitive material. Common credential fields and inline links are stripped, but arbitrary secrets in prose cannot be detected reliably.
 
 ```sh
@@ -1085,7 +1116,7 @@ with subprocess.Popen(
         print([(hit["batch"], hit["locator"]) for hit in reply["hits"]])
 ```
 
-Send one UTF-8 JSON object per line, up to 4096 bytes including the newline. For a search, only the string `query` is required. To reopen a page, send just its `page_ref` field. The same query and output limits apply as in `search-many`. Set `source` to `notes`, `csv`, `gedcom` or `pages`, `batch` to an import name and `limit` to 1 through 20 (default 4). A malformed request returns `invalid_request`. An unreadable or wrong index returns `index_unavailable`. Both allow a new request. An oversized or unterminated line ends the process with an error. Close stdin to finish.
+Send one UTF-8 JSON object per line, up to 4096 bytes including the newline. For a search, only the string `query` is required. To reopen a page, send just its `page_ref` field. The same query and output limits apply as in `search-many`. Set `source` to `notes`, `csv`, `gedcom`, `pages` or `trials`, `batch` to an import name and `limit` to 1 through 20 (default 4). A malformed request returns `invalid_request`. An unreadable or wrong index returns `index_unavailable`. Both allow a new request. An oversized or unterminated line ends the process with an error. Close stdin to finish.
 
 Choose `"phrase": true` for consecutive words in order or `"near": 3` for SQLite FTS5 proximity within a single indexed field. For two terms this allows up to three intervening words in either order. With three or more terms the distance counts words between the first and last matches, including intervening search terms. Use 2 to 24 terms and a distance from 0 to 50. A CSV row is indexed as one body, so matches can span cells. The same options are available as `--phrase` and `--near 3` on `search` and `search-many`. Without either option all terms must occur in the record.
 
@@ -1120,6 +1151,29 @@ with subprocess.Popen(
 
 Always check `more`, even on a short page. The byte limit can cut a page short. Copy `next_after` exactly as an integer in the range 1 through 9223372036854775807. It marks the last returned record. The CLI accepts `search --local --order index` with an optional `--after`. Use `search-many --local --order index` for first pages only, then continue each query separately. Public evidence searches support ranked order only.
 
+### Search public drug trial records by lead sponsor
+
+From the repository root, import a public [ClinicalTrials.gov API v2](https://clinicaltrials.gov/data-api/api) study or one results page. For offline work, start with an approved local JSON export. Only the optional download below sends the public sponsor query to the registry. Use a new private directory and keep the original file for verification.
+
+```bash
+(
+  set -eu
+  umask 077
+  mkdir trial-snapshot
+  curl --fail --silent --show-error --max-time 30 --max-filesize 8388608 \
+    'https://clinicaltrials.gov/api/v2/studies?query.lead=Novartis&fields=NCTId,BriefTitle,LeadSponsorName,LastUpdatePostDate,OverallStatus,Condition,InterventionName,PrimaryOutcomeMeasure&pageSize=10' \
+    -o trial-snapshot/public.json
+  python3 -I scripts/lss-evidence --db trial-snapshot/index.db import page1 --format trials < trial-snapshot/public.json
+  python3 -I scripts/lss-evidence --db trial-snapshot/index.db search Novartis --local --source trials --lead-sponsor
+)
+```
+
+Use one batch name per page and snapshot. Reusing a name replaces that batch. Import `more` reports the presence of a next-page token. The index never follows or stores that token. Supply at most 1,000 studies, 8 MiB of input and 20,000 fields per import. Include the NCT ID, brief title, lead sponsor name and full last update posting date. The sample can miss studies. A lead sponsor can differ from a drug's manufacturer.
+
+Omit `--lead-sponsor` to search individual fields including status, condition, intervention name and registered primary outcome measure or description. Terms must match within one field. Search for an NCT ID or a posting date to cite that specific field. A registered measure describes what investigators planned to assess. Check posted results separately. Each hit includes the study URL and a JSON pointer (`locator`) relative to the original study. Match the NCT ID inside `studies` first. The index keeps cleaned text. Verify quotes against the saved bytes using `input_sha256`.
+
+`last_update_posted` comes from the record. `imported_at` is the local UTC import time. Neither proves when a claim first appeared. The [optional Wayback lookup](#find-an-internet-archive-record-or-an-earlier-page) sends the public study link and date to a third party. Use it only with permission. Inspect the actual archived fields before citing a capture. The offline importer makes no archive request.
+
 ### Build a private file from notes, tables and family trees
 
 Use a separate database in a private directory. Pipe one authorized export at a time. A batch name identifies the file, so use different names for different trees. Import the same batch again to replace it. An empty or malformed import leaves the previous batch in place.
@@ -1134,7 +1188,7 @@ scripts/lss-evidence --db records.db search --local --batch census "Oak Street" 
 scripts/lss-evidence --db records.db show family '@I1@' --follow
 ```
 
-A hit includes its batch and a line number, physical CSV line range, GEDCOM ID or page number. Use `--source notes`, `csv`, `gedcom` or `pages` to narrow a local search. Follow a pointer such as `FAMC @F1@` with `show family '@F1@'`. Follow `SOUR` the same way and check `PAGE` in the referring record. A missing target gives `record: null`. These are claims in the export. Verify each relationship against the originals.
+A hit includes its batch and a line number, physical CSV line range, GEDCOM ID, trial field or page number. Use `--source notes`, `csv`, `gedcom`, `trials` or `pages` to narrow a local search. Follow a pointer such as `FAMC @F1@` with `show family '@F1@'`. Follow `SOUR` the same way and check `PAGE` in the referring record. A missing target gives `record: null`. These are claims in the export. Verify each relationship against the originals.
 
 To check a citation in one call, add `--follow` to `show`. Read the root and its `linked` records from one snapshot of that batch. Each entry names the referring ID (`from`), pointer tag, target ID (`locator`) and record. LSS follows family links (FAMC and FAMS), sources (SOUR) and notes (NOTE and SNOTE). This keeps linked individuals out of citation lookups.
 

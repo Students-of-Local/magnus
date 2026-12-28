@@ -15,14 +15,20 @@ pub enum Tool {
     Capture,
     /// Collect stdin as a private JSON Lines file. Also available as lss collect.
     Dataset,
+    /// Check piped dataset rows for gaps, duplicates and train/test overlap.
+    Coverage,
     /// Index, find and extract audio or video. See events models for pinned weights.
     Events,
+    /// Count recurring phrases in approved public feedback. Pipe a group definition then JSONL.
+    Feedback,
     /// Find family and associate leads. Pipe a JSON name request line followed by CSV.
     Genealogy,
     /// Track small motion in MP4 START_MS END_MS with OpenCV and FFmpeg.
     Motion,
     /// Search STL faces, byte offsets and bounding boxes from binary stdin.
     Mesh,
+    /// Find literal mentions in approved public exports. Use --export to include matching fields.
+    Mentions,
     /// Inspect csv FILE COLUMN, python FILE or stl FILE [--near X Y Z].
     Inspect,
     /// Run diff, integrate, series or factor on an expression in x with SymPy.
@@ -78,11 +84,13 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
         Tool::Capture => include_str!("local/capture.py"),
-        Tool::Dataset | Tool::Table => include_str!("local/dataset.py"),
+        Tool::Dataset | Tool::Coverage | Tool::Table => include_str!("local/dataset.py"),
         Tool::Events => include_str!("local/events.py"),
+        Tool::Feedback => include_str!("local/feedback.py"),
         Tool::Genealogy => include_str!("local/genealogy.py"),
         Tool::Motion => include_str!("local/motion.py"),
         Tool::Mesh => include_str!("local/mesh.py"),
+        Tool::Mentions => include_str!("local/mentions.py"),
         Tool::Inspect => include_str!("local/inspect_data.py"),
         Tool::Math => include_str!("local/calculus.py"),
         Tool::Readings => include_str!("local/readings.py"),
@@ -116,6 +124,9 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         args => args,
     };
     let mut cmd = Command::new(runtime);
+    if matches!(tool, Tool::Coverage | Tool::Feedback) {
+        cmd.arg("-B");
+    }
     cmd.args([
         "-I",
         "-c",
@@ -134,10 +145,13 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
                 | Tool::Genealogy
                 | Tool::Traces
                 | Tool::Tree
+                | Tool::Mentions
                 | Tool::Provenance
                 | Tool::Readings
                 | Tool::Mesh
                 | Tool::Dataset
+                | Tool::Coverage
+                | Tool::Feedback
                 | Tool::Table
         ) {
             Stdio::inherit()
