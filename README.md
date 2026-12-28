@@ -1073,6 +1073,8 @@ An agent skill lives at [skills/local-studio-search/SKILL.md](skills/local-studi
 
 ## Search saved evidence offline
 
+To [count mentions of a product or business](docs/mentions.md), pipe approved search pages, Reddit threads or scoped YouTube video and comment exports into `ms local mentions`. Check the sample warnings even when there are no matches. Text stays out of the report unless you request `--export`.
+
 The optional `scripts/lss-evidence` companion uses Python 3.11+ with SQLite FTS5 (3.35+). Give it an LSS JSON response on standard input. It never scans folders or calls a provider. Keep this private, unencrypted index in a directory only you control. Only import public, non-sensitive material. Common credential fields and inline links are stripped, but arbitrary secrets in prose cannot be detected reliably.
 
 ```sh
