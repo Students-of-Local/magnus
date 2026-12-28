@@ -793,6 +793,32 @@ def check_board(d, root, binary, private):
     nested = {"post": dict(post("1", "summary"), article={"plain_text": "Details " + link}),
               "article": {"title": "Report"}}
     assert b"missing-42" in brief(nested) and b"Details" in brief(nested) and b"Report" in brief(nested)
+    nested["article"]["preview_text"] = "Only a preview"
+    for docs in ((nested,), (nested, cited)):
+        result = brief(*docs)
+        assert b"Report" in result and b"Details" in result and b"Only a preview" not in result
+        assert (b"missing-42" in result) == (len(docs) == 1)
+        assert b'"cites"' in result
+    reversed_fields = {"article": {"plain_text": "Full body"},
+                       "post": dict(post("1", "summary"), article={"preview_text": "Ignored"})}
+    assert b"Full body" in brief(reversed_fields) and b"Ignored" not in brief(reversed_fields)
+
+    def discussion(text):
+        return dict(comments, comments=[{"id": "c1", "body": text}])
+
+    for path in ("a(b)?token=PRIVATE", "search?q=(annual)&token=PRIVATE", "a(b(c))#PRIVATE"):
+        result = brief(discussion("[report](https://example.org/" + path + ")—retained"))
+        assert b"PRIVATE" not in result and "[report]([link])—retained".encode() in result
+    opinions = [discussion("(see " + link + ")—" + word) for word in ("approved", "rejected")]
+    result = brief(*opinions)
+    assert b"approved" in result and b"rejected" in result
+    assert board(result, "--backlinks", "missing-42")["total"] == 2
+    assert b"missing-42" not in brief(*opinions, cited)
+    # U+1FAE8 became printable in Unicode 15. Preserve it even as a standalone post.
+    symbol = "\U0001fae8"
+    recent = {"post": dict(post("5", symbol), created_at=symbol)}
+    result = board(json.dumps(recent).encode(), "brief", "--topic", symbol)
+    assert result.count(b"[U+1FAE8]") == 3 and board(result)["total"] == 2
     conflicting = [dict(comments, comments=[{"id": "c1", "body": "[report](https://example.org)—" + word}])
                    for word in ("approved", "rejected")]
     evidence = brief(*conflicting)

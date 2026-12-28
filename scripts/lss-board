@@ -362,44 +362,104 @@ def documents():
 
 STATUS = re.compile(r"(?i:https://(?:www\.)?(?:x|twitter)\.com)/(?:[A-Za-z0-9_]{1,15}|i/web)/status/([1-9][0-9]{0,19})/?", re.ASCII)
 WRAPPERS = {"(": ")", "[": "]", "<": ">", "'": "'", '"': '"', "“": "”", "‘": "’"}
-# Prefer the matching closing delimiter to the end of a whitespace token.
-WEB = re.compile("|".join(
-    rf"(?<={re.escape(left)})https?://[^\s{re.escape(right)}]+(?={re.escape(right)})"
-    for left, right in WRAPPERS.items()) + r"|https?://\S+", re.I)
+WEB = re.compile(r"https?://(?=\S)", re.I | re.ASCII)
+
+# Keep the board's printable-only contract on Python 3.11 through 3.14.
+# Ranges where chr(i).isprintable() changed between Unicode 14 and 16.
+NEW_PRINTABLE = re.compile(
+    "["
+    r"\u0897\u0cf3\u0ece\u1b4e-\u1b4f\u1b7f\u1c89-\u1c8a\u2427-\u2429\u2ffc-\u2fff\u31e4-\u31e5"
+    r"\u31ef\ua7cb-\ua7cd\ua7da-\ua7dc\U000105c0-\U000105f3\U00010d40-\U00010d65"
+    r"\U00010d69-\U00010d85\U00010d8e-\U00010d8f\U00010ec2-\U00010ec4\U00010efc-\U00010eff"
+    r"\U0001123f-\U00011241\U00011380-\U00011389\U0001138b\U0001138e\U00011390-\U000113b5"
+    r"\U000113b7-\U000113c0\U000113c2\U000113c5\U000113c7-\U000113ca\U000113cc-\U000113d5"
+    r"\U000113d7-\U000113d8\U000113e1-\U000113e2\U000116d0-\U000116e3\U00011b00-\U00011b09"
+    r"\U00011bc0-\U00011be1\U00011bf0-\U00011bf9\U00011f00-\U00011f10\U00011f12-\U00011f3a"
+    r"\U00011f3e-\U00011f5a\U0001342f\U00013440-\U00013455\U00013460-\U000143fa"
+    r"\U00016100-\U00016139\U00016d40-\U00016d79\U00018cff\U0001b132\U0001b155"
+    r"\U0001cc00-\U0001ccf9\U0001cd00-\U0001ceb3\U0001d2c0-\U0001d2d3\U0001df25-\U0001df2a"
+    r"\U0001e030-\U0001e06d\U0001e08f\U0001e4d0-\U0001e4f9\U0001e5d0-\U0001e5fa\U0001e5ff"
+    r"\U0001f6dc\U0001f774-\U0001f776\U0001f77b-\U0001f77f\U0001f7d9\U0001f8b2-\U0001f8bb"
+    r"\U0001f8c0-\U0001f8c1\U0001fa75-\U0001fa77\U0001fa87-\U0001fa89\U0001fa8f"
+    r"\U0001faad-\U0001faaf\U0001fabb-\U0001fabf\U0001fac6\U0001face-\U0001facf"
+    r"\U0001fada-\U0001fadc\U0001fadf\U0001fae8-\U0001fae9\U0001faf7-\U0001faf8"
+    r"\U0001fbcb-\U0001fbef\U0002b739\U0002ebf0-\U0002ee5d\U00031350-\U000323af"
+    "]")
 
 
-def status_reference(m):
-    raw = m[0]
-    before = m.string[m.start()-1] if m.start() else " "
-    if before in WRAPPERS:
-        if m.string[m.end():m.end()+1] != WRAPPERS[before]:
-            return None
-    elif before.isspace():
-        raw = raw.rstrip(".,;:!?。！？")
-        if raw.endswith(")"):
+def portable(text):
+    return NEW_PRINTABLE.sub(lambda m: f"[U+{ord(m[0]):04X}]", text)
+
+
+def excerpt(parts):
+    # Keep one extra character for the truncation label. Bound expansion even
+    # when an entire multi-megabyte field consists of recent Unicode symbols.
+    result = []
+    gap = False
+    for char in " ".join(parts):
+        if char == " " or (not char.isprintable() and not NEW_PRINTABLE.fullmatch(char)):
+            gap = bool(result)
+            continue
+        if gap:
+            result.append(" ")
+            gap = False
+        result.extend(portable(char) if not char.isascii() else char)
+        if len(result) > 800:
+            break
+    return "".join(result)
+
+
+def redact(text, refs=None, status=None):
+    """Use one left-to-right scan for both link removal and citation discovery."""
+    pieces = []
+    pos = 0
+    while match := WEB.search(text, pos):
+        start, end = match.span()
+        before = text[start-1] if start else " "
+        close = WRAPPERS.get(before)
+        if before.isspace():
             # A parenthetical can contain a label before its final citation.
-            context = m.string[max(0, m.start()-256):m.start()].rsplit("\n", 1)[-1]
+            context = text[max(0, start-256):start].rsplit("\n", 1)[-1]
             if context.rfind("(") > context.rfind(")"):
-                raw = raw[:-1]
-    else:
-        return None
-    found = STATUS.fullmatch(re.split("[?#]", raw, maxsplit=1)[0])
-    return found[1] if found and int(found[1]) < 1 << 64 else None
+                close = ")"
+        depth = 0
+        while end < len(text) and not text[end].isspace():
+            char = text[end]
+            if char == close:
+                if not depth:
+                    break
+                depth -= 1
+            elif (close == ")" and char == "(") or (close == "]" and char == "["):
+                depth += 1
+            end += 1
+        pieces.extend((text[pos:start], "[link]"))
+        pos = end
+        if refs is None or len(refs) > 15:
+            continue
+        if before in WRAPPERS and text[end:end+1] != close:
+            continue
+        if before.isspace() or before in WRAPPERS:
+            raw = text[start:end].rstrip(".,;:!?。！？") if before.isspace() else text[start:end]
+            found = STATUS.fullmatch(re.split("[?#]", raw, maxsplit=1)[0])
+            if found and found[1] != status and int(found[1]) < 1 << 64:
+                refs[found[1]] = None
+    pieces.append(text[pos:])
+    return "".join(pieces)
 
 
 def article_text(article):
     if article is None:
-        return "", ""
+        return "", "", ""
     require(type(article) is dict)
-    for field in ("title", "plain_text", "preview_text"):
+    fields = ("title", "plain_text", "preview_text")
+    for field in fields:
         require(article.get(field) is None or type(article[field]) is str)
-    plain = article.get("plain_text") or ""
-    return article.get("title") or "", plain if plain.strip() else article.get("preview_text") or ""
+    return tuple((article.get(field) or "").strip() for field in fields)
 
 
 def locator(url):
     from urllib.parse import urlsplit
-    require(type(url) is str and url.isprintable() and "\\" not in url and " " not in url)
+    require(type(url) is str and url.isprintable() and not NEW_PRINTABLE.search(url) and "\\" not in url and " " not in url)
     parts = urlsplit(url)
     require(parts.scheme in ("https", "http") and parts.hostname and "@" not in parts.netloc)
     require(not parts.netloc.endswith(":") and parts.port != 0)
@@ -430,11 +490,12 @@ def brief_rows(doc):
         else:
             match = STATUS.fullmatch(url)
             require(match and row["id"] == match[1] and int(match[1]) < 1 << 64)
-            embedded = article_text(row.get("article"))
-            title, body = embedded
+            title, plain, preview = article_text(row.get("article"))
             if group == "post":
-                title = outer[0] if outer[0].strip() else title
-                body = outer[1] if outer[1].strip() else body
+                title = outer[0] or title
+                plain = outer[1] or plain
+                preview = outer[2] or preview
+            body = plain or preview
             yield "X post", "https://x.com/i/status/" + match[1], row.get("created_at"), [title], [row["text"], body], match[1]
 
 
@@ -443,7 +504,7 @@ def brief():
     parser = Parser(description="Compile saved search and social JSON into unverified board leads offline.",
                     allow_abbrev=False)
     parser.add_argument("--topic", required=True)
-    topic = parser.parse_args(sys.argv[2:]).topic.strip()
+    topic = portable(parser.parse_args(sys.argv[2:]).topic.strip())
     require(0 < len(topic) <= 256 and topic.isprintable() and not sys.stdin.isatty())
     question = dict(id="topic", kind="question", owner="desk", text=topic)
     cards, supplied, references = {}, defaultdict(set), {}
@@ -455,20 +516,16 @@ def brief():
             require(rows <= 10000 and all(type(p) is str for p in parts))
             labels = ["unverified"]
             if date is not None:
-                require(type(date) is str and len(date) <= 80 and date.isprintable())
+                require(type(date) is str and len(date) <= 80)
+                date = portable(date)
+                require(len(date) <= 80 and date.isprintable())
                 labels.append("Reported " + date)
             refs = {}
 
             # Titles and index snippets are useful context, never proof of a citation.
-            for body in bodies:
-                for m in WEB.finditer(body):
-                    target = status_reference(m)
-                    if target and target != status:
-                        refs[target] = None
-                    if len(refs) > 15:
-                        break
-            text = WEB.sub("[link]", " ".join(parts))
-            text = " ".join("".join(c if c.isprintable() else " " for c in text).split())
+            cleaned = [redact(value) for value in metadata]
+            cleaned.extend(redact(body, refs, status) for body in bodies)
+            text = excerpt(cleaned)
             require(text)
             if len(text) > 800:
                 labels.append("excerpt")
