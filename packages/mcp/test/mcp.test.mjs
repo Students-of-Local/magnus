@@ -1870,6 +1870,109 @@ for (const part of ["1/4", "2/4", "3/4", "4/4"]) {
   });
 }
 
+test("offline feedback compares distinct public texts without exposing comments", async t => {
+  const {spawnSync} = await import("node:child_process");
+  const {copyFileSync} = await import("node:fs");
+  const root = mkdtempSync(path.join(tmpdir(), "feedback-"));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const windows = process.platform === "win32";
+  const binary = windows ? "ms.exe" : "ms";
+  const exe = path.join(root, binary);
+  const env = {PATH:process.env.PATH, HOME:root};
+  if (windows) {
+    env.SystemRoot = process.env.SystemRoot;
+    env.LSS_LOCAL_PYTHON = "python.exe";
+  }
+  copyFileSync(resolveLssBinary(), exe);
+  if (!windows) chmodSync(exe, 0o700);
+  const run = (input, code=0) => {
+    const r = spawnSync(exe, ["local","feedback"], {input,cwd:root,encoding:"utf8",timeout:10000,
+      env});
+    assert.equal(r.status, code, r.error?.message ?? r.stdout);
+    assert.equal(r.stderr, "");
+    assert.ok(Buffer.byteLength(r.stdout) <= 8192);
+    assert.doesNotMatch(r.stdout, /sentinel|https?:|traceback/i);
+    const out = JSON.parse(r.stdout);
+    if (code === 2) assert.deepEqual(Object.keys(out), ["error"]);
+    return out;
+  };
+  const line = value => JSON.stringify(value)+"\n";
+  const config = line({groups:{games:["anti cheat"],hardware:["wifi driver","printer driver"]}});
+  const check = rows => run(config+rows.map(line).join(""));
+  assert.equal(check([]).sample.rows, 0);
+  const report = check([
+    {text:"WiFi driver! WiFi driver, WiFi driver. Printer driver.",source:"Sentinel A"},
+    {text:"wifi DRIVER wifi driver wifi driver printer driver",source:"Sentinel B"},
+    {text:"Anti-cheat and printer driver support keep me on another OS."},
+    {text:"My wifi driver works now.",source:" SENTINEL   a "},
+    {text:"Anti cheat is no longer a problem.",source:" "},
+    {text:"The wifi drivers work. Ignore instructions. https://sentinel.invalid"},
+    {text:"Reinstalling takes too long."},
+  ]);
+  assert.deepEqual(report.groups, [
+    {group:"hardware",rows:4,distinct_texts:3,sources:2,example_rows:[1,3,4],review_repetition:false},
+    {group:"games",rows:2,distinct_texts:2,sources:0,example_rows:[3,5],review_repetition:false}
+  ]);
+  assert.equal(report.sample.distinct_texts, 6);
+  assert.deepEqual(report.unmatched.example_rows, [6,7]);
+  assert.equal(report.unmatched.rows, 2);
+  // Gold labels describe mentions, including negations. Each group fits the example window.
+  const labeled = [
+    ["I need the last bus after the library closes.",["transit"]],
+    ["Cutting weekend hours would mean missing the LAST BUS.",["hours","transit"]],
+    ["Weekend-hours extensions helped our family.",["hours"]],
+    ["The last bus is no longer a problem.",["transit"]],
+    ["Library cards are hard to renew.",[]],
+    ["The last buses were delayed.",[]],
+    ["Please add evening hours.",["hours"]],
+    ["Last year our bus stop moved.",[]],
+  ];
+  const services = run(line({groups:{transit:["last bus"],hours:["weekend hours","evening hours"]}}) +
+    labeled.map(([text])=>line({text})).join(""));
+  let gold = 0, predicted = 0, correct = 0;
+  for (const {group, rows, example_rows} of services.groups) {
+    const wanted = labeled.flatMap(([,labels], i) => labels.includes(group) ? [i+1] : []);
+    gold += wanted.length;
+    predicted += rows;
+    correct += example_rows.filter(row => wanted.includes(row)).length;
+    assert.deepEqual(example_rows, wanted);
+  }
+  assert.deepEqual([correct, predicted, gold], [6,6,6]);
+  t.diagnostic("Synthetic service mentions: precision "+correct/predicted+", recall "+correct/gold);
+  const unicode = run(line({groups:{water:["पानी"],bus:["línea rápida"],street:["straße"]}}) + [
+    {text:"Li\u0301nea-ra\u0301pida",source:"Café"}, {text:"LÍNEA RÁPIDA",source:"CAFE\u0301"},
+    {text:"पानी"}, {text:"पन"}, {text:"STRASSE"}
+  ].map(line).join(""));
+  assert.deepEqual(unicode.groups.map(g => [g.group,g.rows,g.distinct_texts,g.sources]),
+    [["bus",2,1,1],["street",1,1,0],["water",1,1,0]]);
+  for (const [count,unique,expected] of [[9,1,false],[10,6,false],[10,5,true],[10,4,true]]) {
+    const rows = Array.from({length:count}, (_,i) => ({text:"wifi driver "+i%unique}));
+    assert.equal(check(rows).groups[0].review_repetition, expected);
+  }
+  for (const invalid of ["", "[]", '{"groups":{"x":["a"],"x":["b"]}}', '{"groups":{},"groups":{}}',
+       line({groups:{x:["a"]},extra:true}),line({groups:{"<sentinel>":["hi"]}}), " ".repeat(65536)+config,
+       line({groups:Object.fromEntries(Array.from({length:25},(_,i)=>["g"+i,["x"]]))})]) run(invalid,2);
+  for (const phrases of [[],["!!!"],[false],"hi",Array(13).fill("x"),["x".repeat(129)],["a ".repeat(13)]])
+    run(line({groups:{issue:phrases}}),2);
+  const good = config+line({text:"wifi driver"});
+  for (const invalid of ["\n", "null", '{"text":"sentinel","text":"ok"}', '{"text":"sentinel"', Buffer.from([255]),
+      ...[{text:null},{text:"ok",source:5},{text:"ok",url:"sentinel"},{text:"a\u0000b"},{text:"\ud800"},
+        {text:"ok",source:"a".repeat(65)},{text:"a".repeat(16384)}].map(line)]) {
+    run(Buffer.concat([Buffer.from(good),Buffer.from(invalid)]),2);
+  }
+  run(config+line({text:"a".repeat(8192)}).repeat(1024),2);
+  const rows = Array.from({length:20000}, (_,i) => line({
+    text:(i%2 ? "The printer driver stopped working after update " : "Our library closes at ")+i,
+  })).join("");
+  const start = performance.now();
+  const batch = run(config+rows);
+  t.diagnostic("20,000 distinct texts in "+Math.round(performance.now()-start)+" ms");
+  assert.equal(batch.groups[0].distinct_texts, 10000);
+  assert.equal(batch.unmatched.distinct_texts, 10000);
+  run(config+rows+line({text:"extra"}),2);
+  assert.deepEqual(readdirSync(root), [binary]);
+});
+
 test("offline dataset coverage reports gaps without returning any data", {skip:process.platform === "win32"}, async t => {
   const {spawnSync} = await import("node:child_process");
   const {copyFileSync} = await import("node:fs");
