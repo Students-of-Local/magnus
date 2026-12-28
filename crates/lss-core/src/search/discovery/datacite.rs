@@ -111,13 +111,22 @@ pub(super) fn parse(q: &str, body: &[u8]) -> Option<Vec<SearchHit>> {
             Lookup::Title(terms) => {
                 let Some(t) = titles
                     .iter()
-                    .filter_map(|t| label(&t["title"], 400))
+                    // Match before clipping for display. A clipped word is not a title token.
+                    .filter_map(|t| label(&t["title"], body.len()))
                     .find(|t| {
-                        let name = t.to_lowercase();
-                        terms.iter().all(|word| {
-                            name.split(|c: char| !c.is_alphanumeric())
-                                .any(|w| w == word)
-                        })
+                        // Split before case conversion, as lookup does. Lowercase may add marks.
+                        let mut missing: std::collections::HashSet<_> =
+                            terms.iter().map(String::as_str).collect();
+                        for token in t
+                            .split(|c: char| !c.is_alphanumeric())
+                            .filter(|w| !w.is_empty())
+                        {
+                            missing.remove(token.to_lowercase().as_str());
+                            if missing.is_empty() {
+                                return true;
+                            }
+                        }
+                        false
                     })
                 else {
                     continue;
@@ -202,6 +211,12 @@ mod tests {
             url.query_pairs()
                 .any(|(k, v)| k == "resource-type-id" && v == "dataset")
         );
+        let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();
+        assert_eq!(fields["page[size]"], "10");
+        assert_eq!(
+            fields["fields[dois]"],
+            "doi,titles,publicationYear,publisher,types,rightsList,version"
+        );
     }
 
     fn record(id: &str, title: &str) -> Value {
@@ -211,6 +226,53 @@ mod tests {
     }
     fn body(rows: Vec<Value>) -> Vec<u8> {
         serde_json::to_vec(&json!({"meta":{"total":rows.len()},"data":rows})).unwrap()
+    }
+
+    #[test]
+    fn match_the_full_title_and_preserve_unicode_words() {
+        let page = |t: &str| body(vec![record("10.1234/test", t)]);
+        let long = format!("{} İstanbul rainfall", "data ".repeat(100));
+        for (q, title) in [("rainfall", long.as_str()), ("İstanbul", "İstanbul")] {
+            let hits = parse(q, &page(title)).unwrap();
+            assert_eq!(hits.len(), 1, "{q}");
+            assert!(hits[0].title.chars().count() <= 400);
+        }
+        let partial = format!("{} rainfall", "a".repeat(395));
+        assert!(parse("rain", &page(&partial)).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reject_expansion_before_transport() {
+        use crate::{
+            config::Config,
+            search::{SearchOptions, meta_search},
+        };
+        let proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        proxy.set_nonblocking(true).unwrap();
+        let mut cfg = Config::default();
+        cfg.proxy.tor_socks_url = format!("socks5h://{}", proxy.local_addr().unwrap());
+        for (query, with_highlights, rerank_with_liquid) in [
+            ("climate", true, false),
+            ("climate", false, true),
+            ("climate site:example.org", false, false),
+        ] {
+            let opts = SearchOptions {
+                sources: vec![SOURCE.into()],
+                use_tor: true,
+                source_timeout_ms: 400,
+                with_highlights,
+                rerank_with_liquid,
+                ..Default::default()
+            };
+            assert!(matches!(
+                meta_search(query, &cfg, None, &opts).await,
+                Err(LssError::InvalidArgument { .. })
+            ));
+            assert_eq!(
+                proxy.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+        }
     }
 
     #[tokio::test]
