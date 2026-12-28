@@ -68,6 +68,27 @@ fn label(value: &Value, max: usize) -> Option<String> {
     (!s.is_empty()).then_some(s)
 }
 
+// Offsets refer to the decoded JSON string, before trimming or clipping for display.
+// Split before case conversion because lowercasing can insert combining marks.
+fn title_matches(title: &str, terms: &[String]) -> Option<Vec<[usize; 2]>> {
+    let mut missing: std::collections::HashSet<_> = terms.iter().map(String::as_str).collect();
+    let mut spans = Vec::new();
+    let mut start = 0;
+    for (end, separator) in title
+        .match_indices(|c: char| !c.is_alphanumeric())
+        .chain(std::iter::once((title.len(), "")))
+    {
+        if end > start && missing.remove(title[start..end].to_lowercase().as_str()) {
+            spans.push([start, end]);
+            if missing.is_empty() {
+                return Some(spans);
+            }
+        }
+        start = end + separator.len();
+    }
+    None
+}
+
 pub(super) fn parse(q: &str, body: &[u8]) -> Option<Vec<SearchHit>> {
     if body.len() > 1_000_000 {
         return None;
@@ -101,38 +122,30 @@ pub(super) fn parse(q: &str, body: &[u8]) -> Option<Vec<SearchHit>> {
         }
         let titles = a["titles"].as_array()?;
         let first = label(&titles.first()?["title"], 400)?;
-        let title = match &query {
+        let (index, title, spans) = match &query {
             Lookup::Doi(requested) => {
                 if !requested.eq_ignore_ascii_case(id) {
                     return None;
                 }
-                first
+                (0, first.as_str(), Vec::new())
             }
             Lookup::Title(terms) => {
-                let Some(t) = titles
-                    .iter()
-                    // Match before clipping for display. A clipped word is not a title token.
-                    .filter_map(|t| label(&t["title"], body.len()))
-                    .find(|t| {
-                        // Split before case conversion, as lookup does. Lowercase may add marks.
-                        let mut missing: std::collections::HashSet<_> =
-                            terms.iter().map(String::as_str).collect();
-                        for token in t
-                            .split(|c: char| !c.is_alphanumeric())
-                            .filter(|w| !w.is_empty())
-                        {
-                            missing.remove(token.to_lowercase().as_str());
-                            if missing.is_empty() {
-                                return true;
-                            }
-                        }
-                        false
-                    })
-                else {
+                let Some(found) = titles.iter().enumerate().find_map(|(index, entry)| {
+                    let text = entry["title"].as_str()?;
+                    Some((index, text, title_matches(text, terms)?))
+                }) else {
                     continue;
                 };
-                t
+                found
             }
+        };
+        let pointer = format!("/attributes/titles/{index}/title");
+        // Keep even late matches searchable in saved snippets. Do not imply adjacency.
+        let evidence = if spans.is_empty() {
+            String::new()
+        } else {
+            let words: Vec<_> = spans.iter().map(|&[a, b]| &title[a..b]).collect();
+            format!(" Matched words: {}.", words.join(", "))
         };
         let publisher = label(&a["publisher"], 180)?;
         let year = a["publicationYear"].as_u64()?;
@@ -142,19 +155,21 @@ pub(super) fn parse(q: &str, body: &[u8]) -> Option<Vec<SearchHit>> {
         let mut h = hit(
             SOURCE,
             "dataset",
-            &title,
+            title,
             format!("https://doi.org/{id}"),
             &format!(
-                "DataCite {description}. {publisher} ({year}). DOI {id}. Check access and reuse terms."
+                "DataCite {description}. DOI {id}. {pointer}.{evidence} Check access and reuse terms. {publisher} ({year})."
             ),
         )?;
         h.meta.extend([
             ("doi".into(), json!(id)),
+            ("title_pointer".into(), json!(pointer)),
             ("publisher".into(), json!(publisher)),
             ("publication_year".into(), json!(year)),
             ("sample".into(), json!(total.is_some())),
         ]);
         if let Some(count) = total {
+            h.meta.insert("title_match_bytes".into(), json!(spans));
             h.meta.insert("catalog_total".into(), json!(count));
         }
         if let Some(v) = label(&a["version"], 80) {
@@ -241,6 +256,28 @@ mod tests {
         assert!(parse("rain", &page(&partial)).unwrap().is_empty());
     }
 
+    #[test]
+    fn locate_words_in_the_original_title_even_when_display_clips_them() {
+        let mut row = record("10.1234/one", "Intro");
+        let long = format!("  K {}影像 İstanbul end", "🌍 ".repeat(250));
+        row["attributes"]["titles"] = json!([{"title":"Intro"}, {"title":long}]);
+        let bytes = body(vec![record("10.1234/skip", "Intro"), row]);
+        let hits = parse("İstanbul 影像 影像", &bytes).unwrap();
+        assert_eq!(hits.len(), 1);
+        let hit = &hits[0];
+        assert!(!hit.title.contains("İstanbul"));
+        assert!(hit.snippet.contains("影像") && hit.snippet.contains("İstanbul"));
+        let field = hit.meta["title_pointer"].as_str().unwrap();
+        assert_eq!(field, "/attributes/titles/1/title");
+        let page: Value = serde_json::from_slice(&bytes).unwrap();
+        let title = page["data"][1].pointer(field).unwrap().as_str().unwrap();
+        assert_eq!(title, long);
+        let spans: Vec<[usize; 2]> =
+            serde_json::from_value(hit.meta["title_match_bytes"].clone()).unwrap();
+        let words: Vec<_> = spans.iter().map(|&[a, b]| &title[a..b]).collect();
+        assert_eq!(words, ["影像", "İstanbul"]);
+    }
+
     #[tokio::test]
     async fn reject_expansion_before_transport() {
         use crate::{
@@ -321,7 +358,10 @@ mod tests {
             request(q).unwrap(),
             "https://api.datacite.org/dois/10.1234/demo"
         );
-        assert_eq!(parse(q, &one).unwrap()[0].meta["sample"], false);
+        let exact = &parse(q, &one).unwrap()[0];
+        assert_eq!(exact.meta["sample"], false);
+        assert_eq!(exact.meta["title_pointer"], "/attributes/titles/0/title");
+        assert!(!exact.meta.contains_key("title_match_bytes"));
         assert_eq!(parse(q, &one).unwrap()[0].meta["publisher"], "Archive");
         assert!(parse("10.1234/other", &one).is_none());
         assert!(parse("rain", &body(vec![row.clone()])).unwrap().is_empty());

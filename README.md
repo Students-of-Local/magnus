@@ -574,6 +574,8 @@ ms search "10.57760/sciencedb.35026" --sources builtin:datacite --timeout-ms 150
 
 Use one public title query or a DOI in the CLI or full MCP. The search checks up to ten [DataCite](https://support.datacite.org/docs/api-queries) dataset records and keeps titles containing every word, including translated titles. Use up to 12 words. Hyphens and underscores separate words. Only plain DOI suffixes with letters, digits and `-._;()/` are supported.
 
+For a citation, keep the DOI and `meta.title_pointer` together. The pointer starts at the matching DataCite record, inside `data`. For title searches, each pair in `meta.title_match_bytes` locates the first occurrence of a distinct query word in source order. Count UTF-8 bytes from zero in the original decoded title, excluding the end offset. The displayed title can be shorter. The snippet preserves the matched words for offline search. They may be far apart.
+
 Check the publisher, publication year, version and DOI. The catalog total precedes local title checks and your result limit. A small sample can miss real datasets. Check diagnostics for failures, then try fewer words or a known DOI. Confirm access and reuse terms at the source before downloading. This lookup only reads catalog metadata.
 
 ### 1. Parallel multi-source search and auto-research
