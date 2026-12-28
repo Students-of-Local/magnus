@@ -4,6 +4,7 @@
 import argparse
 from contextlib import closing, contextmanager
 from functools import partial
+from datetime import date, datetime, timezone
 import csv
 import hashlib
 import io
@@ -194,7 +195,7 @@ def invalid_constant(_):
 
 
 XREF = r"@[A-Za-z0-9_.-]{1,64}@"
-LOCAL = ("notes", "csv", "gedcom", "pages")
+LOCAL = ("notes", "csv", "gedcom", "pages", "trials")
 PUBLIC = ("youtube", "reddit", "web")
 
 
@@ -281,6 +282,87 @@ def csv_lines(text):
                     count = 1
         yield line
     require(not quoted)
+
+
+SPONSOR = "/protocolSection/sponsorCollaboratorsModule/leadSponsor/name"
+
+
+def trial_fields(protocol, status):
+    yield "/identificationModule/nctId", protocol["identificationModule"]["nctId"]
+    yield "/statusModule/lastUpdatePostDateStruct/date", status["lastUpdatePostDateStruct"]["date"]
+    yield "/identificationModule/briefTitle", protocol["identificationModule"]["briefTitle"]
+    yield "/sponsorCollaboratorsModule/leadSponsor/name", protocol["sponsorCollaboratorsModule"]["leadSponsor"]["name"]
+    if "overallStatus" in status:
+        yield "/statusModule/overallStatus", status["overallStatus"]
+    for module, field, keys in (
+        ("conditionsModule", "conditions", ()),
+        ("armsInterventionsModule", "interventions", ("name",)),
+        ("outcomesModule", "primaryOutcomes", ("measure", "description")),
+    ):
+        items = protocol.get(module, {}).get(field, [])
+        require(type(items) is list)
+        for i, item in enumerate(items):
+            path = f"/{module}/{field}/{i}"
+            if not keys:
+                yield path, item
+            else:
+                require(type(item) is dict and keys[0] in item)
+                for key in keys:
+                    if key in item:
+                        yield f"{path}/{key}", item[key]
+
+
+def trial_text(value):
+    require(isinstance(value, str))
+    value.encode("utf-8")  # Reject unpaired surrogates before printable() removes them.
+    text = " ".join(printable(value).split())
+    # A registered measure can contain pasted credentials or contact details.
+    # Redact compound labels before dropping destinations, even across line breaks.
+    text = re.sub(r"""(?i)(?<![\w-])[\w-]*(?:secret(?:[_-]?key)?|password|token|api[_-]?key)["']?\s*[:=].*""",
+                  "[redacted]", text)
+    return clean(" ".join(
+        "[redacted]" if "@" in word or "mailto:" in word.lower() else word
+        for word in text.split()
+    ))
+
+
+def trial_rows(raw, result):
+    doc = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique, parse_constant=invalid_constant)
+    require(type(doc) is dict and ("protocolSection" in doc) != ("studies" in doc))
+    if "studies" in doc:
+        require(doc.keys() <= {"studies", "nextPageToken", "totalCount"})
+        studies = doc["studies"]
+        require(type(studies) is list and 1 <= len(studies) <= 1000)
+        if "totalCount" in doc:
+            require(type(doc["totalCount"]) is int and doc["totalCount"] >= len(studies) + ("nextPageToken" in doc))
+        if "nextPageToken" in doc:
+            require(isinstance(doc["nextPageToken"], str) and doc["nextPageToken"].strip())
+            doc["nextPageToken"].encode("utf-8")
+    else:
+        studies = [doc]
+    stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    digest = hashlib.sha256(raw).hexdigest()
+    result.update(studies=len(studies), more="nextPageToken" in doc, imported_at=stamp, input_sha256=digest)
+    seen = set()
+    for study in studies:
+        require(type(study) is dict and study.keys() <= {
+            "protocolSection", "resultsSection", "annotationSection", "documentSection", "derivedSection", "hasResults"
+        })
+        for key, section in study.items():
+            require(type(section) is (bool if key == "hasResults" else dict))
+        protocol = study["protocolSection"]
+        nct = protocol["identificationModule"]["nctId"]
+        require(re.fullmatch(r"NCT[0-9]{8}", nct) and nct != "NCT00000000" and nct not in seen)
+        seen.add(nct)
+        status = protocol["statusModule"]
+        posted = status["lastUpdatePostDateStruct"]["date"]
+        require(date.fromisoformat(posted).isoformat() == posted)
+        # Each field has its own FTS row. Never copy sponsor names across unrelated fields.
+        for path, value in trial_fields(protocol, status):
+            text = trial_text(value)
+            require(text)
+            locator = f"/protocolSection{path} {posted} {stamp} {digest}"
+            yield "", text, locator, "https://clinicaltrials.gov/study/" + nct
 
 
 def local_rows(raw, fmt):
@@ -447,7 +529,8 @@ def replace(path, label, fmt=None):
     records = []
     if fmt:
         total = 0
-        for title, body, locator, *meta in local_rows(raw, fmt):
+        inputs = trial_rows(raw, result) if fmt == "trials" else local_rows(raw, fmt)
+        for title, body, locator, *meta in inputs:
             size = len(encode(body))
             total += size
             require(size <= 12 * 1024 and total <= 16 * 1024 * 1024 and len(records) < 20000)
@@ -496,6 +579,10 @@ def page_start(local, order, after):
 def matches(db, args, query):
     where = "FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?) AND (? IS NULL OR batch=?)"
     params = (query, args.source, args.source, args.batch, args.batch)
+    if getattr(args, "lead_sponsor", False):
+        require(args.local and args.source == "trials")
+        where += " AND locator GLOB ?"
+        params = ("body : (" + query + ")", *params[1:], SPONSOR + " *")
     order = where + " ORDER BY bm25(evidence,0,0,3,1),url,locator,batch"
     if args.local:
         # FTS5 can seek directly to the next rowid. A filter may still
@@ -528,7 +615,7 @@ def lookup(db, args, query):
     for row in matches(db, args, query):
         if args.local:
             key, source, url, title, body, locator, batch = row
-            identity = (batch, locator)
+            identity = (batch, url, locator) if source == "trials" else (batch, locator)
         else:
             key, url, locator = row
             identity = (url, locator)
@@ -548,6 +635,10 @@ def lookup(db, args, query):
         hits.append(
             dict(source=source, url=url, title=title, excerpt=excerpt, locator=locator, batch=batch)
         )
+        if args.local and source == "trials":
+            pointer, posted, stamp, digest = locator.split()
+            hits[-1].update(title=url.rsplit("/", 1)[-1], locator=pointer, last_update_posted=posted,
+                            imported_at=stamp, input_sha256=digest)
         if args.local and source == "pages":
             hits[-1]["page_ref"] = page_ref(key, page_row(db, key))
         # Reserve room for continuation before committing the row. The
@@ -571,7 +662,7 @@ def search(args):
     if (not args.local and args.batch is not None) or (
         args.source is not None and args.source not in (LOCAL if args.local else PUBLIC)
     ):
-        raise SystemExit("Check the LSS response filters. Only notes, csv, gedcom, pages and --batch use --local.")
+        raise SystemExit("Check the LSS response filters. Only notes, csv, gedcom, pages, trials and --batch use --local.")
     if args.action == "search-many":
         raw = sys.stdin.buffer.read(MAX_QUERY_BYTES + 1)
         try:
@@ -611,7 +702,7 @@ def replies(args, queries):
 
 def stream_query(path, data):
     require(isinstance(data, dict) and "query" in data)
-    require(data.keys() <= {"query", "source", "batch", "phrase", "near", "limit", "order", "after"})
+    require(data.keys() <= {"query", "source", "batch", "phrase", "near", "limit", "order", "after", "lead_sponsor"})
     require("after" not in data or data["after"] is not None)
     after = page_start(True, data.get("order", "ranked"), data.get("after"))
     if "source" in data:
@@ -625,6 +716,8 @@ def stream_query(path, data):
         require(type(data["near"]) is int)
     query = match_query(data["query"], phrase, data.get("near"))
     args = argparse.Namespace(db=path, local=True, source=data.get("source"), batch=data.get("batch"), limit=limit, after=after)
+    args.lead_sponsor = data.get("lead_sponsor", False)
+    require(type(args.lead_sponsor) is bool and (not args.lead_sponsor or args.source == "trials"))
     return args, query
 
 
@@ -691,6 +784,7 @@ def main():
         "search-stream", help="query private records over a pipe, one JSON object per line",
         description="Pipe one local query object per UTF-8 line (4096 bytes including newline). "
                     "Fields: query (required), batch, source, limit, phrase or near, order, after. "
+                    "Use lead_sponsor=true only with source=trials. "
                     "Or send only page_ref to reopen a page. Each reply uses a fresh snapshot of the private index.",
         epilog='Example input: {"query":"Oak Street","source":"csv","near":1}',
     )
@@ -701,7 +795,7 @@ def main():
         "search-many", help="search a JSON array from stdin in one snapshot",
         description="Read 1 to 32 query strings as a UTF-8 JSON array on stdin (64 KiB max). "
                     "Each accepts 1 to 24 words and up to 480 characters. Return JSON Lines in order "
-                    "(16 KiB each). Use --local for notes, csv, gedcom, pages and --batch.",
+                    "(16 KiB each). Use --local for notes, csv, gedcom, pages, trials and --batch.",
         epilog="""Example: echo '["oak","elm"]' | scripts/lss-evidence --db records.db search-many --local --limit 2""",
     )
     many.set_defaults(after=None)
@@ -710,6 +804,7 @@ def main():
                           help="rank by relevance (default) or scan --local matches in index order")
         find.add_argument("--local", action="store_true")
         find.add_argument("--batch")
+        find.add_argument("--lead-sponsor", action="store_true", help="only lead sponsor names with --local --source trials")
         find.add_argument("--source", choices=PUBLIC + LOCAL)
         mode = find.add_mutually_exclusive_group()
         mode.add_argument("--phrase", action="store_true")
