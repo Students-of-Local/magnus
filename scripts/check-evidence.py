@@ -109,19 +109,53 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         doc = {"summary_markdown": "fabrication", "citations": [
             citation, dict(citation, origin="page"), dict(citation, origin="search_snippet"),
         ]}
-        self.cli("add", "answer", doc=doc)
+        raw = json.dumps(doc).encode() + b"\n"
+        expected = hashlib.sha256(raw).hexdigest()
+        self.assertEqual(self.cli("add", "answer", doc=raw)["input_sha256"], expected)
         hits = self.cli("search", "tolerance")["hits"]
+        self.assertEqual({h["input_sha256"] for h in hits}, {expected})
         self.assertEqual({(h["locator"], h["origin"], h["injection_warning_count"]) for h in hits},
                          {("/citations/0", "unknown", 1), ("/citations/1", "page", 1),
                           ("/citations/2", "search_snippet", 1)})
         page, = self.cli("search", "tolerance", "--origin", "page", "--limit", "1")["hits"]
         self.assertEqual(page["locator"], "/citations/1")
         self.assertFalse(self.cli("search", "tolerance", "--origin", "archive")["hits"])
-        self.cli("search", "tolerance", "--local", "--origin", "page", ok=False)
         for term in ("fabrication", "secretvalue"):
             self.assertFalse(self.cli("search", term)["hits"])
         with closing(sqlite3.connect(self.db)) as db:
             self.assertNotIn("secretvalue", str(db.execute("SELECT * FROM evidence").fetchall()))
+
+    def test_citation_title_is_for_display_only(self):
+        citation = {"title": "Flanged collar archive item", "url": "https://example.org/a",
+                    "origin": "page", "passage": "Bearing clearance is 2 mm."}
+        self.cli("add", "study", doc={"citations": [citation]})
+        for term in ("flanged collar", "collar bearing"):
+            self.assertFalse(self.cli("search", term)["hits"])
+        hit, = self.cli("search", "bearing")["hits"]
+        self.assertEqual(hit["title"], citation["title"])
+        self.assertFalse(self.cli("search", "bearing", "--origin", "archive")["hits"])
+
+    def test_research_surrogates_leave_previous_batch_intact(self):
+        citation = {"title": "Manual", "url": "https://example.org/a", "passage": "keepme"}
+        self.cli("add", "study", doc={"citations": [citation]})
+        for bad in [
+            {"hits": [], "crawled_pages": [{"final_url": citation["url"], "title": "Manual",
+                "status": 200, "markdown": "\ud800", "used_archive_fallback": False}]},
+            {"citations": [dict(citation, passage="clearance\ud800")]},
+            {"citations": [dict(citation, title="bad\udfff")]},
+            {"hits": [dict(citation, snippet="\ud800")], "crawled_pages": []},
+        ]:
+            self.cli("add", "study", doc=bad, ok=False)
+            self.assertEqual(len(self.cli("search", "keepme")["hits"]), 1)
+
+    def test_local_order_aliases_and_origin_rejection(self):
+        self.cli("import", "memo", "--format", "notes", doc=b"clearance")
+        for cmd, query, data, flag in [
+            ("search", ["clearance"], None, "--o"), ("search-many", [], ["clearance"], "--or"),
+        ]:
+            result = self.cli(cmd, *query, "--local", flag, "index", doc=data)
+            self.assertTrue((result if query else result[0])["hits"])
+            self.cli(cmd, *query, "--local", "--origin", "page", doc=data, ok=False)
 
     def test_saved_pages_rank_within_origin_and_keep_output_bounded(self):
         pages, hits, queries = [], [], []

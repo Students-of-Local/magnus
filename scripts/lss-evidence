@@ -124,14 +124,25 @@ def link(raw):
 
 
 def research_rows(doc, digest, result):
-    # Only generated pointers, known origins and counts go into the locator.
+    def text(value):
+        require(type(value) is str)
+        value.encode("utf-8")  # Reject unpaired surrogates before cleaning.
+        return clean(value)
+
+    # Use the unindexed locator for provenance and display-only citation titles.
     # The digest distinguishes versions, even for the same URL and array index.
     def record(item, pointer, url, origin, body):
         warnings = item.get("injection_warnings", [])
         require(type(warnings) is list and all(type(w) is str for w in warnings))
-        locator = f"{pointer} {origin} {len(warnings)} {digest}"
+        for warning in warnings:
+            warning.encode("utf-8")
+        title = text(item["title"])
+        locator = f"/{origin} {pointer} {len(warnings)} {digest}"
+        if pointer.startswith("/citations/"):
+            locator += " " + title[:220]
+            title = ""
         source, cleaned_url = link(url)
-        return source, cleaned_url, clean(item["title"]), body, locator
+        return source, cleaned_url, title, body, locator
 
     result["input_sha256"] = digest
     if "citations" in doc:
@@ -139,7 +150,7 @@ def research_rows(doc, digest, result):
         for i, item in enumerate(doc["citations"]):
             origin = item.get("origin", "unknown")
             require(origin in ORIGINS)
-            body = clean(item["passage"])
+            body = text(item["passage"])
             require(body)
             yield record(item, f"/citations/{i}", item["url"], origin, body)
         return
@@ -148,12 +159,12 @@ def research_rows(doc, digest, result):
     require(type(hits) is list and type(pages) is list)
     require(len(hits) + len(pages) <= 20000)
     for i, hit in enumerate(hits):
-        yield record(hit, f"/hits/{i}", hit["url"], "search_snippet", clean(hit["snippet"]))
+        yield record(hit, f"/hits/{i}", hit["url"], "search_snippet", text(hit["snippet"]))
     result["skipped_pages"] = 0
     for i, page in enumerate(pages):
         status, archived = page["status"], page["used_archive_fallback"]
         require(type(status) is int and 100 <= status <= 599 and type(archived) is bool)
-        body = clean(page["markdown"])
+        body = text(page["markdown"])
         origin = "archive" if archived else "page"
         row = record(page, f"/crawled_pages/{i}", page["final_url"], origin, body)
         if 200 <= status < 300 and body:
@@ -628,7 +639,7 @@ def matches(db, args, query):
     if getattr(args, "origin", None):
         require(not args.local)
         where += " AND locator GLOB ?"
-        params += (f"/* {args.origin} *",)
+        params += (f"/{args.origin} *",)
     if getattr(args, "lead_sponsor", False):
         require(args.local and args.source == "trials")
         where += " AND locator GLOB ?"
@@ -686,7 +697,9 @@ def lookup(db, args, query):
             dict(source=source, url=url, title=title, excerpt=excerpt, locator=locator, batch=batch)
         )
         if not args.local and locator.startswith("/"):
-            pointer, origin, warnings, digest = locator.split()
+            origin, pointer, warnings, digest, *display = locator[1:].split(" ", 4)
+            if display:
+                hits[-1]["title"] = display[0]
             hits[-1].update(locator=pointer, origin=origin, injection_warning_count=int(warnings),
                             input_sha256=digest)
         if args.local and source == "trials":
@@ -854,7 +867,7 @@ def main():
     )
     many.set_defaults(after=None)
     for find in (single, many):
-        find.add_argument("--order", choices=("ranked", "index"), default="ranked",
+        find.add_argument("--order", "--o", "--or", choices=("ranked", "index"), default="ranked",
                           help="rank by relevance (default) or scan --local matches in index order")
         find.add_argument("--local", action="store_true")
         find.add_argument("--batch")

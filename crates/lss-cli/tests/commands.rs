@@ -1030,8 +1030,16 @@ fn data_probe_scan_keeps_real_openers_after_short_lookalikes() {
 
 #[test]
 fn saved_evidence_is_searchable_outside_the_checkout() {
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("snapshot.db"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
     let dir = std::env::temp_dir().join(format!("evidence-index-{}", std::process::id()));
     std::fs::create_dir(&dir).unwrap();
+    let _cleanup = Fixture(dir.clone());
     let run = |bin: &str, args: &[&str], input: &[u8]| {
         let mut cmd = Command::new(bin);
         #[cfg(windows)]
@@ -1053,8 +1061,6 @@ fn saved_evidence_is_searchable_outside_the_checkout() {
     let failed = run(LSS, &["add", "manual"], b"private-marker");
     let found = run(LSS, &["search-many", "--phrase"], br#"["flanged collar"]"#);
     assert!(saved.status.success(), "{saved:?}");
-    std::fs::remove_file(dir.join("snapshot.db")).unwrap();
-    std::fs::remove_dir(dir).unwrap();
     assert!(!failed.status.success() && failed.stdout.is_empty());
     assert!(!String::from_utf8_lossy(&failed.stderr).contains("private-marker"));
     assert!(found.status.success(), "{found:?}");
@@ -1063,5 +1069,8 @@ fn saved_evidence_is_searchable_outside_the_checkout() {
     let hit = &response["hits"][0];
     assert_eq!(hit["locator"], "/citations/0");
     assert_eq!(hit["origin"], "page");
-    assert_eq!(hit["input_sha256"], receipt["input_sha256"]);
+    use sha2::{Digest, Sha256};
+    let expected = hex::encode(Sha256::digest(doc));
+    assert_eq!(hit["input_sha256"], expected);
+    assert_eq!(receipt["input_sha256"], expected);
 }
