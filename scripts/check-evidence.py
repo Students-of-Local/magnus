@@ -1156,6 +1156,49 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
         self.assertEqual(len(lines), 4)
         self.assertEqual(lines[:2], lines[2:])
 
+    def test_ranked_local_formats_only_finalists(self):
+        import runpy
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        # Every new row wins a tie on locator. Count actual snippet calls,
+        # including the extra match used to report more results.
+        self.load("notes", b"ledger volume\n")
+        module = runpy.run_path(str(tool))
+        lookup = module["lookup"]
+        args = SimpleNamespace(local=True, batch="tree", source="notes", limit=3, after=None)
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("DELETE FROM evidence")
+            db.executemany("INSERT INTO evidence(rowid,source,url,title,body,locator,batch) "
+                           "VALUES(?,'notes',NULL,'',?,?,'tree')",
+                           ((251 - n, f"ledger volume {n}", f"line {n:03}") for n in range(250, 0, -1)))
+            db.execute("INSERT INTO evidence VALUES('notes',NULL,'','ledger','line 000','other')")
+            db.execute("INSERT INTO evidence VALUES('csv',NULL,'','ledger','row 0','tree')")
+            seen = []
+            db.create_function("mark", 1, lambda key: seen.append(key) or chr(1))
+            traced = module["EXCERPT"].replace("char(1)", "mark(rowid)")
+            with patch.dict(lookup.__globals__, EXCERPT=traced):
+                result = lookup(db, args, '"ledger"')
+                self.assertTrue(result["more"])
+                self.assertEqual([h["locator"] for h in result["hits"]], ["line 001", "line 002", "line 003"])
+                self.assertEqual(result["hits"][0]["excerpt"], "[ledger] volume 1")
+                self.assertLessEqual(len(seen), args.limit + 1)
+                self.assertTrue({250, 249, 248} <= set(seen) <= {250, 249, 248, 247})
+                seen.clear()
+                single = lookup(db, args, '"volume 100"')
+                self.assertEqual(seen, [151])
+                self.assertFalse(single["more"])
+                self.assertEqual(single["hits"][0]["excerpt"], "ledger [volume 100]")
+
+    def test_ranked_ties_ignore_private_pointer_metadata(self):
+        # GEDCOM stores internal link information in the URL column. The
+        # public URL used to break ties must be NULL even during selection.
+        self.load("gedcom", b"0 HEAD\n0 @A@ INDI\n1 NOTE ledger\n0 @B@ INDI\n1 NOTE ledger\n"
+                            b"0 @C@ INDI\n1 FAMC ledger\n0 @D@ INDI\n1 FAMC ledger\n0 TRLR\n")
+        result = self.cli("search", "--local", "ledger", "--limit", "2")
+        self.assertEqual([(h["locator"], h["url"]) for h in result["hits"]], [("@A@", None), ("@B@", None)])
+        self.assertTrue(result["more"])
+
     def test_ranking(self):
         self.cli(
             "add",
