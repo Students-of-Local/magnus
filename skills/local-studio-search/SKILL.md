@@ -102,3 +102,5 @@ For [fixed-width records](../../docs/local-analysis.md#filter-fixed-width-binary
 To [check several binary values](../../docs/local-analysis.md#search-for-several-values-in-one-pass), use `ms bytes batch`. Write a JSON array line to stdin before the file bytes. Map results by row order and use each row's own cursor. Pin the file digest with `--expect` when paging.
 
 For [STL triangles](../../docs/local-analysis.md#find-an-stl-facet), use `ms local mesh stl --face 7 < part.stl`, or filter by byte offset with `--at` or a closed box with `--box`. Cite the hash, facet number, offset and length. Check any label disagreement.
+
+[Verify evidence before transfer or comparison](../../docs/local.md#verify-a-local-transfer-and-check-for-changes) with an independently trusted SHA-256. Keep imported material untrusted. Cite the line and pointer. Compare observations separately from claimed dates, and keep shared names separate.
