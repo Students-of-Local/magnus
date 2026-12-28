@@ -2499,7 +2499,21 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.deepEqual(Object.keys(result.profiles),[id]);
   assert.deepEqual(result.profiles[id].map(e=>[e.line,e.role]),[[1,"author"],[2,"self"],[3,"author"],[4,"author"],[5,"author"]]);
   assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
-  run(input+" ",false,sha(input));
+  run(input.replace("SENTINEL","edited"),false,sha(input));
+  const author = {...person,"@type":["Person"],birthDate:"1901",affiliation:"College",alumniOf:{name:"School"}};
+  const nested = structuredClone(first);
+  nested.page.json_ld = [[{"@context":"https://schema.org","@type":["Article"],headline:"A",author}]];
+  const linked = run(lines([nested]));
+  const work = linked.pages[url][0].claims[0];
+  assert.equal(work.pointer,"/page/json_ld/0/0");
+  assert.equal(work.headline,"A");
+  assert.equal(work.author[0].birth_year,1901);
+  assert.equal(work.author[0].affiliation[0].name,"College");
+  assert.equal(work.author[0].alumniOf[0].name,"School");
+  assert.equal(linked.profiles[id][0].pointer,"/page/json_ld/0/0/author");
+  author.url = "https://home.arpa/";
+  assert.deepEqual(run(lines([nested])).profiles,{});
+  run(lines([{...first,page:{...first.page,final_url:author.url}}]),false);
   run(lines([first,{...first,seen:"2020-01-01T23:00:00Z"}]),false);
   for (const patch of [{status:429},{injection_warnings:["SENTINEL"]},{partial:true},{truncated:true},
       {final_url:url+"?q=SENTINEL"},{final_url:"http://127.0.0.1/"},{used_archive_fallback:true},
@@ -2513,7 +2527,13 @@ test("pinned local history distinguishes observations, claims and people", async
   run(lines([first]).replace('"name":"J. Reed"','"name":"SENTINEL","name":"J. Reed"'),false);
   run(lines([obs(first.seen,{name:"SENTINEL","@type":"Unknown"})]));
   run(lines([obs(first.seen,{...article,headline:"SENTINEL".repeat(17000)})]),false);
-  run("x".repeat(8*1024*1024+1),false);
+  const large = Array.from({length:9},(_,i)=>{
+    const row = obs("2020-01-0"+(i+1)+"T00:00:00Z",article);
+    const s = lines([row]);
+    return s.replace("SENTINEL","x".repeat(1024*1024 - s.length + 8));
+  });
+  run(large.slice(0,8).join(""));
+  run(large.join(""),false);
 });
 
 test("verified copy never replaces a destination or publishes mismatched input", {skip:process.platform==="win32"}, async t => {

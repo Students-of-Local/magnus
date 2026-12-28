@@ -201,7 +201,7 @@ def public_url(value):
     require(isinstance(value, str) and value.isascii() and len(value) <= 2048
             and "?" not in value and "#" not in value)
     _, domain, *_ = target(value)
-    require(not domain.endswith((".local", ".localhost", ".internal", ".onion", ".home.arpa",
+    require(domain != "home.arpa" and not domain.endswith((".local", ".localhost", ".internal", ".onion", ".home.arpa",
                                  ".lan", ".invalid", ".test")))
     return value
 
@@ -221,13 +221,36 @@ def schema_context(value):
 def items(value, pointer):
     if isinstance(value, list):
         for i, child in enumerate(value):
-            yield child, pointer + "/" + str(i)
+            yield from items(child, pointer + "/" + str(i))
     else:
         yield value, pointer
 
 
+def kinds(node):
+    value = node.get("@type")
+    return value if isinstance(value, list) else [value]
+
+
+def person_details(node, claim, pointer):
+    birth = node.get("birthDate")
+    if isinstance(birth, str):
+        try:
+            value = birth + "-01-01" if re.fullmatch("[0-9]{4}", birth) else birth
+            if re.fullmatch("[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+                claim["birth_year"] = date.fromisoformat(value).year
+        except ValueError:
+            pass
+    for field in ("affiliation", "alumniOf"):
+        if field in node:
+            for item, path in items(node[field], pointer + "/" + field):
+                name = item.get("name") if isinstance(item, dict) else item
+                if isinstance(name, str):
+                    claim.setdefault(field, []).append(dict(name=name, pointer=path))
+                    require(len(claim[field]) <= 128)
+
+
 def profile(node):
-    if node.get("@type") != "Person":
+    if "Person" not in kinds(node):
         return None
     ids = [node[k] for k in ("url", "@id") if k in node]
     if ids and all(x == ids[0] for x in ids):
@@ -248,22 +271,18 @@ def claims(value, path, inherited, record, profiles):
         known = inherited or "@context" in node
         if "@graph" in node:
             claims(node["@graph"], pointer + "/@graph", known, record, profiles)
-        kind = node.get("@type")
-        if not known or kind not in types:
+        supported = [kind for kind in kinds(node) if kind in types]
+        if not known or not supported:
             record["skipped"] += 1
             continue
-        claim = dict(pointer=pointer, type=kind)
+        claim = dict(pointer=pointer, type=supported[0] if len(supported) == 1 else supported)
         for field in ("name", "headline", "datePublished", "dateModified"):
             if isinstance(node.get(field), str):
                 claim[field] = node[field]
-        if kind == "Person" and isinstance(node.get("birthDate"), str):
-            try:
-                claim["birth_year"] = date.fromisoformat(node["birthDate"]).year
-            except ValueError:
-                pass
+        if "Person" in supported:
+            person_details(node, claim, pointer)
         record["claims"].append(claim)
-        for role in ("self", "author", "editor", "maintainer", "publisher", "copyrightHolder",
-                     "affiliation", "alumniOf"):
+        for role in ("self", "author", "editor", "maintainer", "publisher", "copyrightHolder"):
             if role != "self" and role not in node:
                 continue
             if role == "self":
@@ -276,8 +295,15 @@ def claims(value, path, inherited, record, profiles):
                 link = profile(entry)
                 if link:
                     profiles.setdefault(link, []).append(dict(line=record["line"], pointer=location, role=role))
-                if role != "self" and isinstance(entry.get("name"), str):
-                    claim.setdefault(role, []).append(dict(name=entry["name"], pointer=location))
+                if role != "self":
+                    member = dict(pointer=location)
+                    if isinstance(entry.get("name"), str):
+                        member["name"] = entry["name"]
+                    if "Person" in kinds(entry):
+                        person_details(entry, member, location)
+                    if len(member) > 1:
+                        claim.setdefault(role, []).append(member)
+                        require(len(claim[role]) <= 128)
 
 
 def observation(line, index, profiles):
@@ -307,6 +333,8 @@ def observation(line, index, profiles):
 
 
 def history(pin):
+    if os.name == "posix":
+        require(os.get_blocking(sys.stdin.fileno()))
     limit = 8 << 20
     raw = sys.stdin.buffer.read(limit + 1)
     require(0 < len(raw) <= limit and hashlib.sha256(raw).hexdigest() == pin)
@@ -316,8 +344,8 @@ def history(pin):
     budget = 128 * 1024
     for i, line in enumerate(lines, 1):
         key, record = observation(line, i, profiles)
-        budget -= len(json.dumps(record))
-        require(budget >= 0 and len(json.dumps(profiles)) <= 128 * 1024)
+        budget -= len(json.dumps(record, separators=(",", ":")))
+        require(budget >= 0 and len(json.dumps(profiles, separators=(",", ":"))) <= 128 * 1024)
         pages.setdefault(key, []).append(record)
     for versions in pages.values():
         versions.sort(key=lambda item: item["seen_utc"])

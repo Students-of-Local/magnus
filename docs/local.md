@@ -33,7 +33,7 @@ This offline command accepts up to 32 readings and 4 MiB total on stdin. Each tr
 
 ## Verify a local transfer and check for changes
 
-Use a trusted private directory and a SHA-256 receipt you kept separately. On Unix, the first command copies any file from stdin without overwriting the original or an existing destination. The second reads a capture log into a separate JSON research file. Both commands require the expected digest. Substitute the digest from your trusted record for `$pin`.
+Use a trusted private directory and a SHA-256 receipt you kept separately. On Unix, the first command copies any file from stdin without overwriting the original or an existing destination. The second reads a capture log and prints a JSON research report. Both commands require the expected digest. Substitute the digest from your trusted record for `$pin`.
 
 ~~~sh
 umask 077
