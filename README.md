@@ -535,6 +535,22 @@ Each search asks the public [Hub API](https://huggingface.co/docs/hub/api) for u
 
 The CLI returns links and access in `meta`. An unknown access value means the Hub did not specify gating. Dates refer to repository creation. Plain search only fetches metadata. It never opens a Space, runs code or downloads weights.
 
+### Find a file before downloading a model or dataset
+
+Use a public repository ID. Add `@<commit>` to check a known revision. The optional words after `|` must all occur in the file path.
+
+~~~sh
+ms search "model ggml-org/GLM-OCR-GGUF | mmproj" --sources builtin:hf:files --json
+ms search "dataset ylecun/mnist | test parquet" --sources builtin:hf:files --json
+ms search "space gradio/hello_world | app.py" --sources builtin:hf:files --json
+~~~
+
+Try `train_00000 parquet` to find a shard named `mnist/train-00000-of-00001.parquet`. Exact case-sensitive paths and filenames rank ahead of case-insensitive matches. A shorter shard number does not match part of a longer one. For words joined by hyphens or underscores, the filter also tries adjacent whole words separated by spaces, underscores or hyphens. It keeps folder and dot boundaries intact.
+
+The Hub receives the repository and optional 40-character lowercase commit. The command filters the returned paths locally, preferring an exact path and then an exact filename. Results include the revision, a pinned file page and `meta.bytes`. The Hub supplies any `reported_sha256` and `repository_licenses`. Verify the downloaded bytes and check the terms for that file separately.
+
+Use this source alone. Gated, disabled and private repositories, redirects, malformed listings, responses over 2,000,000 bytes and lists over 10,000 files fail the search. A successful empty response means no matching path appeared in the returned listing.
+
 ## Find a passage for an agent
 
 On macOS or Linux with Python 3.11+, use a local debug build (`cargo build --locked --bin lss`). Supply only public terms. YouTube needs a working local yt-dlp. Search contacts the selected public services and can expose your IP address. The script uses an isolated temporary configuration with no account or saved search history.

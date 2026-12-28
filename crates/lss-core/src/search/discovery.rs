@@ -3,7 +3,7 @@ pub(super) mod audio;
 pub(super) mod books;
 pub(super) mod catalogs;
 pub(super) mod datacite;
-mod hub;
+pub(super) mod hub;
 pub(super) mod inventory;
 pub(super) mod licenses;
 pub(super) mod opportunities;
@@ -305,6 +305,12 @@ pub(super) async fn search_with_index(
 }
 
 fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<Vec<SearchHit>> {
+    if source == hub::FILES {
+        if body.len() > hub::BODY_LIMIT {
+            return None;
+        }
+        return hub::decode_files(source, query, body);
+    }
     if source == rights::SOURCE {
         return rights::decode(query, body);
     }
