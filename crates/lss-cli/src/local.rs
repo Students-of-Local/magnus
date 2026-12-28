@@ -84,7 +84,18 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
         Tool::Capture => include_str!("local/capture.py"),
-        Tool::Dataset | Tool::Coverage | Tool::Table => include_str!("local/dataset.py"),
+        // Embed only the needed definitions to stay within the Windows command line limit.
+        Tool::Dataset => concat!(
+            include_str!("local/collect.py"),
+            "\n",
+            include_str!("local/dataset.py")
+        ),
+        Tool::Coverage => include_str!("local/dataset.py"),
+        Tool::Table => concat!(
+            include_str!("local/table_dates.py"),
+            "\n",
+            include_str!("local/dataset.py")
+        ),
         Tool::Events => include_str!("local/events.py"),
         Tool::Feedback => include_str!("local/feedback.py"),
         Tool::Genealogy => include_str!("local/genealogy.py"),
