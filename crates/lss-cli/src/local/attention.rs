@@ -98,21 +98,20 @@ fn source(value: &str) -> bool {
     let Some(raw) = value.strip_prefix("https://") else {
         return false;
     };
-    if value.len() > 2048
-        || !value.bytes().all(|b| b.is_ascii_graphic())
-        || value.contains(['?', '#', '\\'])
-    {
-        return false;
+    // The URL parser alone tolerates malformed escapes and silently rewrites paths.
+    let (authority, path) = raw.split_once('/').unwrap_or((raw, ""));
+    let mut bytes = path.bytes();
+    while let Some(b) = bytes.next() {
+        if b == b'%' {
+            if !(0..2).all(|_| bytes.next().is_some_and(|c| c.is_ascii_hexdigit())) {
+                return false;
+            }
+        } else if !b.is_ascii_alphanumeric() && !b"-._~!$&'()*+,;=:@/".contains(&b) {
+            return false;
+        }
     }
-    let host = raw
-        .split('/')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let Ok(link) = url::Url::parse(value) else {
-        return false;
-    };
-    link.domain() == Some(host.as_str())
+    let host = authority.to_ascii_lowercase();
+    matches!(url::Host::parse(&host), Ok(url::Host::Domain(name)) if name == host)
         && host.contains('.')
         && host.len() <= 253
         && host.split('.').all(|s| {
@@ -374,6 +373,13 @@ mod tests {
         assert_eq!(both["hits"][1]["declaration"], "reciprocal");
         assert!(both["hits"][2].get("declaration").is_none());
         assert!(run(json!({}), &[row("d", "self_link", "a", "a")]).is_err());
+        let acts = run(
+            json!({}),
+            &[row("p", "reply", "a", "b"), row("q", "reply", "a", "b")],
+        )
+        .unwrap();
+        assert_eq!(acts["hits"][0]["events"], 2);
+        assert_eq!(acts["hits"][0]["latest"]["id"], "q");
     }
     #[test]
     fn attention_counts_are_snapshots() {
@@ -412,12 +418,19 @@ mod tests {
         }
         for bad in [
             a.to_string(),
-            a.to_string().replace("{", "{\"id\":\"secret\","),
+            row("b", "cite", "paper", "book")
+                .to_string()
+                .replace("{", "{\"id\":\"secret\","),
             "{".into(),
         ] {
             assert_eq!(report(format!("{input}{bad}").as_bytes()), Err(3));
         }
         for url in [
+            "https://data.example/a%ZZ",
+            "https://data.example/<bad>",
+            "https://data.example/a%1",
+            "https://data.example/a%",
+            "https://data.example/a b",
             "http://a.example",
             "https://printer.home/status",
             "https://intranet.corp/page",
@@ -433,6 +446,11 @@ mod tests {
         ] {
             assert!(!source(url), "{url}");
         }
+        assert!(source("https://data.example/a%20b/~file:1"));
+        assert!(source(&format!(
+            "https://data.example/{}",
+            "x".repeat(2050)
+        )));
         let mut x = row("x", "views", "a", "b");
         assert!(run(json!({}), std::slice::from_ref(&x)).is_err());
         x["count"] = json!(0);
@@ -446,6 +464,25 @@ mod tests {
             })
             .collect();
         assert!(run(json!({"limit":100}), &rows).is_err());
+    }
+
+    #[test]
+    fn malformed_path_in_filtered_evidence_rejects_the_entire_report() {
+        let focus = json!({"focus":"author","limit":1});
+        let visible = row("a", "cite", "author", "work");
+        let mut hidden = row("b", "mention", "reader", "work");
+        for path in ["a%ZZ", "<bad>", "a%0", "a%", "one two", "path|suffix"] {
+            hidden["source"] = json!(format!("https://data.example/{path}"));
+            assert_eq!(
+                run(focus.clone(), &[visible.clone(), hidden.clone()]),
+                Err(3)
+            );
+        }
+        hidden["source"] = json!("https://data.example/a%20b");
+        let accepted = run(focus, &[visible, hidden]).unwrap();
+        assert_eq!(accepted["matched"], 1);
+        assert_eq!(accepted["observations"], 2);
+        assert_eq!(accepted["hits"][0]["latest"]["id"], "a");
     }
 
     #[test]
@@ -528,13 +565,14 @@ mod tests {
         for i in 0..100_000 {
             let work = i % 20_000;
             let day = 5 - i / 20_000;
-            writeln!(input,r#"{{"id":"{i}","from":"repo","to":"w{work}","kind":"stars","public":true,"count":{work},"source":"https://data.example/a","observed":"2026-01-0{day}T00:00:00Z"}}"#).unwrap();
+            let count = 19_999 - work + (5 - day) * 20_000;
+            writeln!(input,r#"{{"id":"{i}","from":"repo","to":"w{work}","kind":"stars","public":true,"count":{count},"source":"https://data.example/a","observed":"2026-01-0{day}T00:00:00Z"}}"#).unwrap();
         }
         let r: Value = serde_json::from_slice(&report(input.as_bytes()).unwrap()).unwrap();
         assert_eq!(r["matched"], 20_000);
         for i in 0..5 {
             assert_eq!(r["hits"][i]["count"], i);
-            assert_eq!(r["hits"][i]["latest"]["line"], i + 2);
+            assert_eq!(r["hits"][i]["latest"]["line"], 20_001 - i);
         }
         writeln!(input, "{}", row("extra", "reply", "reader", "author")).unwrap();
         assert_eq!(report(input.as_bytes()), Err(100_002));

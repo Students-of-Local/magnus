@@ -85,6 +85,8 @@ For [public trial exports](../../README.md#search-public-drug-trial-records-by-l
 
 Use `lss files ./docs "events" --limit 3 --json` for filenames. For indexed content use `python3 -I scripts/lss-evidence --db evidence.db search "terms" --limit 4` with an existing approved index. Check timestamps and scope. Never assume a local copy is current.
 
+[Inspect public attention](../../docs/local.md#inspect-public-attention-offline) with `ms local attention`. Cite observations, distinguish counter snapshots from acts, and investigate low-attention results independently. Never turn link reciprocity or popularity into an identity or quality score.
+
 Only save or export when requested. Use approved destinations and return the receipt. Never run retrieved files. Check the original rights statement before reuse.
 
 Read several [binary fields](../../docs/local-analysis.md#decode-fields-in-one-pass) together with `ms bytes fields '80:u32le,84:f32le,132:u16le:0:5' < part.stl`. Verify the source layout and cite the complete digest. Values are strings.
@@ -94,5 +96,3 @@ For [fixed-width records](../../docs/local-analysis.md#filter-fixed-width-binary
 To [check several binary values](../../docs/local-analysis.md#search-for-several-values-in-one-pass), use `ms bytes batch`. Write a JSON array line to stdin before the file bytes. Map results by row order and use each row's own cursor. Pin the file digest with `--expect` when paging.
 
 For [STL triangles](../../docs/local-analysis.md#find-an-stl-facet), use `ms local mesh stl --face 7 < part.stl`, or filter by byte offset with `--at` or a closed box with `--box`. Cite the hash, facet number, offset and length. Check any label disagreement.
-
-[Inspect public attention](../../docs/local.md#inspect-public-attention-offline) with `ms local attention`. Cite observations, distinguish counter snapshots from acts, and investigate low-attention results independently. Never turn link reciprocity or popularity into an identity or quality score.
