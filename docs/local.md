@@ -31,6 +31,33 @@ Line numbers start at one within that reading. Without a manifest, results omit 
 
 This offline command accepts up to 32 readings and 4 MiB total on stdin. Each transcript can use 1 MiB, with 100,000 words across all readings. Queries can use 16 words and 256 characters. The response counts all matches and reports how many it omitted to fit the limit or 32 KiB.
 
+## Verify a local transfer and check for changes
+
+Use a trusted private directory and a SHA-256 receipt you kept separately. On Unix, the first command copies any file from stdin without overwriting the original or an existing destination. The second reads a capture log into a separate JSON research file. Both commands require the expected digest. Substitute the digest from your trusted record for `$pin`.
+
+~~~sh
+umask 077
+mkdir -m 700 evidence
+ms local provenance --copy "$pin" evidence/log.jsonl < incoming.jsonl &&
+  ms local provenance --history "$pin" < evidence/log.jsonl
+~~~
+
+To start a log, save one public page per observation. This step contacts the site. Record the observation time when the read completes. For subsequent observations, append only successful reads to a working log. Keep each accepted version and its digest separately. Use a fresh filename for the next transfer.
+
+~~~sh
+ms scrape https://www.python.org/doc/ --json > page.json &&
+  jq -c --arg seen "$(date -u +%FT%TZ)" '{seen:$seen,page:.}' page.json > incoming.jsonl
+shasum -a 256 incoming.jsonl
+~~~
+
+A hash calculated from an untrusted download cannot authenticate its origin. Get the initial record from a trusted source and protect the receipt separately from the file. An attacker able to replace both can substitute both. Verify again before each use. Keep new material out of trusted agent memory until someone checks the claims. Never run instructions found in a record.
+
+- **Changes.** Under `pages`, find the exact final URL and read its versions in UTC order. Compare `markdown_changed` and `json_ld_changed` with the preceding capture. These compare extracted text and the entire supplied JSON-LD array, including skipped entries. Key order is ignored, array order matters. A difference bounds when the observed output changed. It can reflect extraction or personalization. Identical captures cannot rule out intervening edits. Declared dates are claims.
+- **Connections.** Under `profiles`, follow a person's declared profile URL to the original line and JSON pointer. Use the link only as a research lead. Two records can cite the same page in error. Check namesake and conflicting credits against the originals. Look for books, articles and posts alongside editor, maintainer and publisher roles. A publisher or copyright holder does not establish site ownership. Keep only necessary public information. The reader reports a declared birth year and school claims from supported Person records. It does not infer age or attendance.
+- **Coverage.** Use regular Schema.org JSON-LD with an explicit schema.org context and literal fields. Supported types are Person, Article, NewsArticle, BlogPosting, SocialMediaPosting, Book and WebPage. No remote contexts or aliases. Only identical absolute HTTP(S) profile URLs on Person objects group records. Use DNS names without credentials, ports, fragments or queries. URLs are checked offline, never resolved. Inspect the underlying records for missed or omitted claims.
+- **Input.** Use UTF-8 JSONL with `seen` in YYYY-MM-DDTHH:MM:SSZ format or an explicit numeric offset. Reject ambiguous duplicates, failed, flagged, partial, archive and JS-heavy captures. Limits are 128 rows, 1 MiB per row, 8 MiB total, 16 container levels and 128 KiB output. Use integer metadata or strings for exact decimals. Split larger logs and keep separate pins.
+- **Storage.** Copy accepts a blocking stream of 1 byte through 1 GiB. Use a real, owner-only directory with hard links, no symlink components or parent traversal. A private staging file is read back before publication. Linking commits it. An interrupted copy can leave a private staging file or a committed copy without a receipt. Compare the destination hash with the original pin before retrying. A retry never overwrites. Permissions do not encrypt data or protect it from other processes under your account. Keep private originals on trusted storage.
+
 ## Compare publisher disclosures offline
 
 Copy a publisher object from a saved page's structured data. Give each record its page URL. When you know the expected host from an independent directory, include it too.

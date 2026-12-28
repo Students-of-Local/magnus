@@ -2457,6 +2457,97 @@ test("offline mentions verifies scopes before exporting any text", async t => {
   assert.deepEqual(readdirSync(root),[binary]);
 });
 
+test("pinned local history distinguishes observations, claims and people", async t => {
+  const {spawnSync} = await import("node:child_process");
+  const {createHash} = await import("node:crypto");
+  const sha = input => createHash("sha256").update(input).digest("hex");
+  const run = (input, ok = true, pin = sha(input)) => {
+    const p = spawnSync(resolveLssBinary(),["local","provenance","--history",pin],{input,encoding:"utf8"});
+    assert.equal(p.status,ok ? 0 : 2,p.stdout.slice(0,120));
+    assert.doesNotMatch(p.stdout + p.stderr,/SENTINEL/);
+    const result = JSON.parse(p.stdout);
+    if (!ok) assert.deepEqual(Object.keys(result),["error"]);
+    else {
+      assert.equal(result.sha256,sha(input));
+      assert.match(result.safety_notice,/UNTRUSTED/);
+    }
+    return result;
+  };
+  const url = "https://journal.example/post";
+  const id = "https://journal.example/profile";
+  const person = {"@type":"Person",name:"J. Reed",url:id};
+  const article = {"@type":"Article",author:[person,{name:"J. Reed"}],editor:{...person,"@id":url},
+    publisher:{name:"Paper"},dateModified:"1909-05-03"};
+  const obs = (seen, node, text = "SENTINEL") => ({seen,page:{final_url:url,status:200,
+    untrusted_source:true,used_archive_fallback:false,js_heavy_detected:false,markdown:text,
+    json_ld:[{"@context":"https://schema.org","@graph":[node]}]}});
+  const first = obs("2020-01-02T01:00:00+02:00",article);
+  const next = obs("2020-01-02T00:00:00Z",Object.fromEntries(Object.entries(article).reverse()),"changed");
+  const last = obs("2020-01-03T00:00:00Z",{...article,author:[...article.author].reverse()},"changed");
+  const bio = obs(first.seen,{...person,birthDate:"1901-03-05",alumniOf:{name:"University"}});
+  bio.page.final_url = id;
+  const book = obs(first.seen,{"@type":"Book",name:"Journal",author:person});
+  book.page.final_url = url+"/book";
+  const lines = rows => rows.map(r=>JSON.stringify(r)).join("\n")+"\n";
+  const input = lines([next,bio,first,last,book]);
+  const result = run(input);
+  assert.deepEqual(result.pages[url].map(r=>[r.line,r.markdown_changed,r.json_ld_changed]),
+    [[3,undefined,undefined],[1,true,false],[4,false,true]]);
+  assert.equal(result.pages[url][1].since_utc,"2020-01-01T23:00:00+00:00");
+  assert.equal(result.pages[id][0].claims[0].birth_year,1901);
+  assert.equal(result.pages[id][0].claims[0].alumniOf[0].name,"University");
+  assert.deepEqual(Object.keys(result.profiles),[id]);
+  assert.deepEqual(result.profiles[id].map(e=>[e.line,e.role]),[[1,"author"],[2,"self"],[3,"author"],[4,"author"],[5,"author"]]);
+  assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
+  run(input+" ",false,sha(input));
+  run(lines([first,{...first,seen:"2020-01-01T23:00:00Z"}]),false);
+  for (const patch of [{status:429},{injection_warnings:["SENTINEL"]},{partial:true},{truncated:true},
+      {final_url:url+"?q=SENTINEL"},{final_url:"http://127.0.0.1/"},{used_archive_fallback:true},
+      {json_ld:[{"@context":"https://schema.org",author:{"@context":{"name":"SENTINEL"}}}]}]) {
+    run(lines([{...first,page:{...first.page,...patch}}]),false);
+  }
+  run(lines([{...first,page:{...first.page,injection_warnings:[]}}]));
+  for (const status of ['"status":200,"sta\\u0074us":201','"status":201,"status":200']) {
+    run(lines([first]).replace('"status":200',status),false);
+  }
+  run(lines([first]).replace('"name":"J. Reed"','"name":"SENTINEL","name":"J. Reed"'),false);
+  run(lines([obs(first.seen,{name:"SENTINEL","@type":"Unknown"})]));
+  run(lines([obs(first.seen,{...article,headline:"SENTINEL".repeat(17000)})]),false);
+  run("x".repeat(8*1024*1024+1),false);
+});
+
+test("verified copy never replaces a destination or publishes mismatched input", {skip:process.platform==="win32"}, async t => {
+  const {spawnSync} = await import("node:child_process");
+  const {createHash} = await import("node:crypto");
+  const {statSync,realpathSync} = await import("node:fs");
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(),"verified-")));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const raw = Buffer.from([0,1,255,13,10]);
+  const sha = createHash("sha256").update(raw).digest("hex");
+  const file = path.join(dir,"raw");
+  const copy = (dest,input,ok = false) => {
+    const p = spawnSync(resolveLssBinary(),["local","provenance","--copy",sha,dest],{input,encoding:"utf8"});
+    assert.equal(p.status,ok ? 0 : 2,p.stdout);
+    if (ok) assert.equal(JSON.parse(p.stdout).bytes,raw.length);
+    else assert.deepEqual(Object.keys(JSON.parse(p.stdout)),["error"]);
+  };
+  copy(file,"other");
+  assert.deepEqual(readdirSync(dir),[]);
+  chmodSync(dir,0o755);
+  copy(file,raw);
+  chmodSync(dir,0o700);
+  symlinkSync(dir,path.join(dir,"link"));
+  copy(path.join(dir,"link","new"),raw);
+  copy(dir+"/../"+path.basename(dir)+"/new",raw);
+  copy(file,raw,true);
+  assert.equal(statSync(file).mode & 0o777,0o600);
+  const before = statSync(file).ino;
+  copy(file,raw);
+  assert.equal(statSync(file).ino,before);
+  assert.deepEqual(readFileSync(file),raw);
+  assert.deepEqual(readdirSync(dir).sort(),["link","raw"]);
+});
+
 test("offline provenance separates platform hints, publisher claims and package declarations", { skip: process.platform === "win32" }, async t => {
   const { spawnSync } = await import("node:child_process");
   const dir = mkdtempSync(path.join(tmpdir(), "site-audit-"));

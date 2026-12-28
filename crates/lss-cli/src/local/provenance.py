@@ -1,4 +1,9 @@
 """Compare public publisher declarations from saved records. No links are visited."""
+from datetime import date, datetime, timezone
+from decimal import Decimal
+import hashlib
+import os
+import secrets
 import itertools
 import math
 import json
@@ -141,8 +146,206 @@ def invalid(_):
     raise ValueError
 
 
+def private_parent(path):
+    parent, name = os.path.split(path)
+    require(name not in ("", ".", ".."))
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    directory = os.open("/" if os.path.isabs(path) else ".", flags)
+    try:
+        for part in parent.split("/"):
+            require(part != "..")
+            if part not in ("", "."):
+                child = os.open(part, flags, dir_fd=directory)
+                os.close(directory)
+                directory = child
+        info = os.fstat(directory)
+        require(info.st_uid == os.geteuid() and info.st_mode & 0o077 == 0)
+        return directory, name
+    except BaseException:
+        os.close(directory)
+        raise
+
+
+def copy_verified(pin, path):
+    require(os.name == "posix" and os.get_blocking(sys.stdin.fileno()) and not sys.stdin.isatty())
+    directory, name = private_parent(path)
+    try:
+        temp = ".stage-" + secrets.token_hex(16)
+        fd = os.open(temp, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600, dir_fd=directory)
+        try:
+            with os.fdopen(fd, "w+b") as out:
+                os.fchmod(fd, 0o600)
+                require(os.fstat(fd).st_mode & 0o777 == 0o600)
+                digest, size = hashlib.sha256(), 0
+                while chunk := sys.stdin.buffer.read(1 << 20):
+                    size += len(chunk)
+                    require(size <= 1 << 30 and out.write(chunk) == len(chunk))
+                    digest.update(chunk)
+                require(size and digest.hexdigest() == pin)
+                out.flush()
+                os.fsync(fd)
+                out.seek(0)
+                stored = hashlib.sha256()
+                while chunk := out.read(1 << 20):
+                    stored.update(chunk)
+                require(stored.hexdigest() == pin and out.tell() == size)
+                os.link(temp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+        finally:
+            os.unlink(temp, dir_fd=directory)
+    finally:
+        os.close(directory)
+    return dict(bytes=size, sha256=pin, safety_notice=NOTICE)
+
+
+def public_url(value):
+    require(isinstance(value, str) and value.isascii() and len(value) <= 2048
+            and "?" not in value and "#" not in value)
+    _, domain, *_ = target(value)
+    require(not domain.endswith((".local", ".localhost", ".internal", ".onion", ".home.arpa",
+                                 ".lan", ".invalid", ".test")))
+    return value
+
+
+def schema_context(value):
+    if isinstance(value, dict):
+        if "@context" in value:
+            require(value["@context"] in ("https://schema.org", "https://schema.org/",
+                                          "http://schema.org", "http://schema.org/"))
+        for child in value.values():
+            schema_context(child)
+    elif isinstance(value, list):
+        for child in value:
+            schema_context(child)
+
+
+def items(value, pointer):
+    if isinstance(value, list):
+        for i, child in enumerate(value):
+            yield child, pointer + "/" + str(i)
+    else:
+        yield value, pointer
+
+
+def profile(node):
+    if node.get("@type") != "Person":
+        return None
+    ids = [node[k] for k in ("url", "@id") if k in node]
+    if ids and all(x == ids[0] for x in ids):
+        try:
+            return public_url(ids[0])
+        except ValueError:
+            pass
+    return None
+
+
+def claims(value, path, inherited, record, profiles):
+    types = ("Article", "NewsArticle", "BlogPosting", "SocialMediaPosting", "Book", "WebPage", "Person")
+    for node, pointer in items(value, path):
+        require(len(record["claims"]) + record["skipped"] < 512)
+        if not isinstance(node, dict):
+            record["skipped"] += 1
+            continue
+        known = inherited or "@context" in node
+        if "@graph" in node:
+            claims(node["@graph"], pointer + "/@graph", known, record, profiles)
+        kind = node.get("@type")
+        if not known or kind not in types:
+            record["skipped"] += 1
+            continue
+        claim = dict(pointer=pointer, type=kind)
+        for field in ("name", "headline", "datePublished", "dateModified"):
+            if isinstance(node.get(field), str):
+                claim[field] = node[field]
+        if kind == "Person" and isinstance(node.get("birthDate"), str):
+            try:
+                claim["birth_year"] = date.fromisoformat(node["birthDate"]).year
+            except ValueError:
+                pass
+        record["claims"].append(claim)
+        for role in ("self", "author", "editor", "maintainer", "publisher", "copyrightHolder",
+                     "affiliation", "alumniOf"):
+            if role != "self" and role not in node:
+                continue
+            if role == "self":
+                members = [(node, pointer)]
+            else:
+                require(not isinstance(node[role], list) or len(node[role]) <= 128)
+                members = items(node[role], pointer + "/" + role)
+            for person, location in members:
+                entry = person if isinstance(person, dict) else {"name": person}
+                link = profile(entry)
+                if link:
+                    profiles.setdefault(link, []).append(dict(line=record["line"], pointer=location, role=role))
+                if role != "self" and isinstance(entry.get("name"), str):
+                    claim.setdefault(role, []).append(dict(name=entry["name"], pointer=location))
+
+
+def observation(line, index, profiles):
+    require(len(line) <= 1 << 20)
+    row = json.loads(line.decode(), object_pairs_hook=unique, parse_constant=invalid, parse_float=Decimal)
+    bounded(row)
+    page, seen = row["page"], row["seen"]
+    require(re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", seen)
+            and not seen.endswith("-00:00"))
+    instant = datetime.fromisoformat(seen.replace("Z", "+00:00")).astimezone(timezone.utc)
+    require(type(page["status"]) is int and page["status"] == 200 and page["untrusted_source"] is True
+            and page["js_heavy_detected"] is False and page["used_archive_fallback"] is False
+            and page.get("injection_warnings", []) == [] and isinstance(page["markdown"], str)
+            and page["markdown"].strip())
+    for obj in (row, page):
+        require(all(obj.get(k, False) is False for k in ("partial", "truncated", "challenge", "blocked")))
+    data = page.get("json_ld", [])
+    require(isinstance(data, list))
+    require(len(data) <= 512)
+    schema_context(data)
+    canonical = json.dumps(data, sort_keys=True, separators=(",", ":")).encode()
+    record = dict(line=index, seen_utc=instant.isoformat(), skipped=0, claims=[],
+                  markdown_sha256=hashlib.sha256(page["markdown"].encode()).hexdigest(),
+                  json_ld_sha256=hashlib.sha256(canonical).hexdigest())
+    claims(data, "/page/json_ld", False, record, profiles)
+    return public_url(page["final_url"]), record
+
+
+def history(pin):
+    limit = 8 << 20
+    raw = sys.stdin.buffer.read(limit + 1)
+    require(0 < len(raw) <= limit and hashlib.sha256(raw).hexdigest() == pin)
+    pages, profiles = {}, {}
+    lines = raw.removesuffix(b"\n").split(b"\n", 128)
+    require(1 <= len(lines) <= 128)
+    budget = 128 * 1024
+    for i, line in enumerate(lines, 1):
+        key, record = observation(line, i, profiles)
+        budget -= len(json.dumps(record))
+        require(budget >= 0 and len(json.dumps(profiles)) <= 128 * 1024)
+        pages.setdefault(key, []).append(record)
+    for versions in pages.values():
+        versions.sort(key=lambda item: item["seen_utc"])
+        for old, new in zip(versions, versions[1:]):
+            require(new["seen_utc"] > old["seen_utc"])
+            new.update(previous_line=old["line"], since_utc=old["seen_utc"],
+                       markdown_changed=new["markdown_sha256"] != old["markdown_sha256"],
+                       json_ld_changed=new["json_ld_sha256"] != old["json_ld_sha256"])
+    return dict(sha256=pin, pages=pages, profiles=profiles, safety_notice=NOTICE,
+                limits="Declared claims and profile links are unverified. Changes are between captures only.")
+
+
+def evidence():
+    mode, digest, *args = sys.argv[1:]
+    require(re.fullmatch(r"[0-9a-fA-F]{64}", digest))
+    if mode == "--copy" and len(args) == 1:
+        result = copy_verified(digest.lower(), args[0])
+    else:
+        require(mode == "--history" and not args)
+        result = history(digest.lower())
+    encoded = json.dumps(result, separators=(",", ":"), sort_keys=True).encode() + b"\n"
+    require(len(encoded) <= 128 * 1024)
+    sys.stdout.buffer.write(encoded)
+
+
 def main():
-    require(len(sys.argv) == 1)
+    if len(sys.argv) > 1:
+        return evidence()
     raw = sys.stdin.buffer.read(262145)
     require(len(raw) <= 262144)
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid)
