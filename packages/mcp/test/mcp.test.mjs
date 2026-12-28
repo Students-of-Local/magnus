@@ -1855,14 +1855,16 @@ test("local table returns only requested cells and checks the whole export", asy
   run({schema:true},"SENTINEL".repeat(2500)+"\n",true);
 });
 
-// Keep each process below its deadline even on slower Intel runners.
 for (const part of ["1/4", "2/4", "3/4", "4/4"]) {
   test(`copied CLI runs offline tools without a checkout (${part})`, { skip: process.platform === "win32" }, async t => {
     const { spawnSync } = await import("node:child_process");
     const python = spawnSync("python3", ["-I", "-c", "import sys; print(int(sys.version_info >= (3,11)))"]);
     if (python.stdout?.toString().trim() !== "1") return t.skip("Requires Python 3.11+");
+    // Each part launches many individually timed commands. On hosted Intel Macs
+    // their combined startup time can exceed 30 seconds even when all succeed.
+    const timeout = process.platform === "darwin" && process.arch === "x64" ? 120_000 : 30_000;
     const run = spawnSync("python3", ["-I", path.resolve(here, "../../../scripts/test_local.py"), resolveLssBinary(), part],
-      { timeout: 30000, encoding: "utf8" });
+      { timeout, encoding: "utf8" });
     assert.equal(run.status, 0, run.error?.message ?? run.stderr);
     assert.equal(run.stdout.trim(), "Portable local CLI passed");
   });
@@ -2024,6 +2026,54 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   for(const extra of [{expect:true},{bad:1},{identity:"~bad"},{required:["/x","/x"]},{split:"/s",splits:["x","x"]},
       {splits:["x"]},{identity:"/"+"x".repeat(8192)}]) check({...key,...extra},[{id:1}],2);
   check({...key,format:"csv"},"id,id\nA,B\n",2);
+  // A distinct count alone cannot catch a substitution.
+  const ids = {...key, expect:2, manifest:{rows:2}};
+  assert.equal(check({...key,expect:2},[{id:1},{id:3}],0).manifest,undefined);
+  const swapped = check(ids,[1,2,{id:1},{id:3}],1);
+  assert.equal(swapped.count_mismatch,false);
+  assert.deepEqual(swapped.manifest,{expected:2,matched:1,missing:1,underfilled:0,minimum:1,
+    missing_examples:[2],underfilled_examples:[],unexpected_rows:1,unexpected_examples:[2],
+    invalid_rows:0,invalid_examples:[]});
+  check(ids,[1,"1",{id:"1"},{id:1}],0);
+  check({...ids,format:"csv"},'"01"\n"02"\nid\n02\n01\n',0);
+  check({...ids,format:"tsv"},'"01"\n"02"\nid\tx\n01\tA\n02\tB\n',0);
+  const quotas = {...key,manifest:{rows:3,field:"/data/a~1b/0",minimum:2}};
+  const tagged = (id,label) => ({id,data:{"a/b":[label]}});
+  const wanted = ["SENTINEL",1,"1"];
+  const complete = wanted.flatMap((v,i)=>[tagged(i,v),tagged(i+3,v)]);
+  assert.equal(check(quotas,[...wanted,...complete],0).manifest.matched,3);
+  for (const [label,reason] of [["other","unexpected"],[undefined,"invalid"]]) {
+    const extra = check(quotas,[...wanted,...complete,label === undefined ? {id:6} : tagged(6,label)],1).manifest;
+    assert.equal(extra.matched,3);
+    assert.equal(extra[reason+"_rows"],1);
+    assert.deepEqual(extra[reason+"_examples"],[7]);
+  }
+  const report = check(quotas,[...wanted,tagged(1,1),tagged(2,1),tagged(3,"1"),tagged(3,"1"),
+    tagged(1,"SENTINEL"),tagged(4,null),tagged(4,"SENTINEL"),tagged(false,"1"),tagged(2,"other")],1);
+  assert.equal(report.duplicate_rows,4);
+  assert.deepEqual(report.manifest,{expected:3,matched:1,missing:1,underfilled:1,minimum:2,
+    missing_examples:[1],underfilled_examples:[[3,1]],unexpected_rows:1,unexpected_examples:[9],
+    invalid_rows:1,invalid_examples:[6]});
+  const many = check({...key,manifest:{rows:9}},[...Array.from({length:9},(_,i)=>i),
+    ...Array.from({length:9},(_,i)=>({id:i+10}))],1).manifest;
+  assert.deepEqual(many.missing_examples,[1,2,3,4,5]);
+  assert.deepEqual(many.unexpected_examples,[1,2,3,4,5]);
+  for(const manifest of [null,{}, {rows:true},{rows:0},{rows:250001},{rows:2,field:1},
+    {rows:2,field:"bad"},{rows:2,extra:true},...[true,0,-1,1.5,250001].map(minimum=>({rows:2,minimum}))])
+    check({...key,manifest},[1,2,{id:1}],2);
+  for(const v of [true,false,null,1.5,{}," ",[],1]) check(ids,[1,v,{id:1}],2);
+  assert.match(check(ids,'1\n2',2).error,/Supply all manifest lines/);
+  for(const raw of ['1\n','1\n"\\uD800"\n{"id":1}\n','1\n2\n{"id":1}\n{']) check(ids,raw,2);
+  const wide = "é".repeat(2046)+"a";
+  check(ids,[wide,1,{id:wide},{id:1}],0);
+  check(ids,[wide+"b",1,{id:1}],2);
+  // 4,096 distinct lines at 4,096 bytes each. Shift one byte between lines
+  // to ensure the total cap is checked independently of the per-line cap.
+  const full = Array.from({length:4096},(_,i)=>JSON.stringify(String(i).padStart(4093,"x"))+"\n").join("");
+  assert.equal(Buffer.byteLength(full),16*1024*1024);
+  const bulk = {...key,manifest:{rows:4096}};
+  assert.equal(check(bulk,full+'{"id":1}\n',1).manifest.missing,4096);
+  check({...key,manifest:{rows:4097}},full.slice(0,-1-2)+'"\n0\n{"id":1}\n',2);
   assert.deepEqual(readdirSync(root),["ms"]);
 });
 
@@ -2272,6 +2322,139 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
     daemon.close();
     rmSync(dir, {recursive:true, force:true});
   }
+});
+
+test("offline mentions verifies scopes before exporting any text", async t => {
+  const {spawnSync} = await import("node:child_process");
+  const {copyFileSync} = await import("node:fs");
+  const root = mkdtempSync(path.join(tmpdir(),"mentions-"));
+  t.after(() => rmSync(root,{recursive:true,force:true}));
+  const windows = process.platform === "win32";
+  const binary = windows ? "ms.exe" : "ms";
+  const exe = path.join(root,binary);
+  const env = {PATH:process.env.PATH, HOME:root};
+  if (windows) {
+    env.SystemRoot = process.env.SystemRoot;
+    env.LSS_LOCAL_PYTHON = "python.exe";
+  }
+  copyFileSync(resolveLssBinary(),exe);
+  if (!windows) chmodSync(exe,0o700);
+  const query = {phrases:["C++","Café","A & B","Atlas Studio"]};
+  const run = (pages, code=0, flags=["--export"], config=query) => {
+    const input = [config,...pages].map(page=>typeof page==="string"?page:JSON.stringify(page)).join("\n");
+    const r = spawnSync(exe,["local","mentions",...flags],{cwd:root,input,encoding:"utf8",timeout:8000,
+      env,maxBuffer:3*1024*1024});
+    assert.equal(r.status,code,r.error?.message ?? r.stdout.slice(0,200));
+    assert.equal(r.stderr,"");
+    assert.doesNotMatch(r.stdout,/sentinel|https?:|traceback/i);
+    const result = JSON.parse(r.stdout);
+    if (code===2) assert.deepEqual(Object.keys(result),["error"]);
+    else assert.equal(result.sample,true);
+    return result;
+  };
+  const v="abcdefghijk", other="ABCDEFGHIJK", scope={videoId:v,textFormat:"plainText"};
+  const comment = (id,textDisplay,parentId,videoId=v) => ({kind:"youtube#comment",id,
+    snippet:{videoId,textDisplay,parentId,authorDisplayName:"SENTINEL"}});
+  const reply = comment("c2","(C++)","c1");
+  const thread = {scope,response:{kind:"youtube#commentThreadListResponse",nextPageToken:"SENTINEL",items:[
+    {kind:"youtube#commentThread",id:"topic",snippet:{videoId:v,topLevelComment:comment("c1","CAFE\u0301"),totalReplyCount:2},
+      replies:{comments:[reply,reply]}}]}};
+  const replies = (parentId="c1",videoId=v,id="c2",body="(C++)") => ({
+    scope:{...scope,parentId,videoId},response:{kind:"youtube#commentListResponse",items:[comment(id,body,parentId,videoId)]}});
+  const overlap=replies();
+  overlap.response.items[0].snippet.textOriginal="SENTINEL";
+  const video=(title,description) => ({scope:{videoId:v},response:{kind:"youtube#videoListResponse",
+    items:[{kind:"youtube#video",id:v,snippet:{title,description}}]}});
+  const reddit={post:{id:"p1",title:"Atlas Studio review",num_comments:2},
+    comments:[{id:"c2",body:"A & B",parent_id:"t3_p1",author:"SENTINEL"}]};
+  const search={diagnostics:[{ok:false,error:"SENTINEL"}],hits:[{source:"https://sentinel.invalid",
+    url:"https://example.org/comments/p1",title:"Atlas Studio",snippet:"preview",author:"SENTINEL"}]};
+  const sample=[thread,overlap,replies("c1",v,"c3"),reddit,search,video("C++","Café")];
+  const summary=run(sample,0,[]);
+  assert.deepEqual(summary,{sample:true,pages:6,records:9,distinct_records:7,matched:7,
+    example_positions:[[1,1],[1,2],[3,1],[4,1],[4,2]],warnings:["failed_provider","missing_comments","missing_replies","pagination"]});
+  const out=run(sample);
+  assert.deepEqual(out.warnings,summary.warnings);
+  const jsonl=out.matches.map(m=>JSON.stringify(m)).join("\n");
+  assert.deepEqual(jsonl.split("\n").map(row=>JSON.parse(row)),[
+    {text:"CAFE\u0301",source:"youtube-comment"}, {text:"(C++)",source:"youtube-comment"},
+    {text:"(C++)",source:"youtube-comment"}, {text:"Atlas Studio review",source:"reddit-post"},
+    {text:"A & B",source:"reddit-comment"}, {text:"Atlas Studio",source:"search"}, {text:"C++",source:"youtube-video"}
+  ]);
+  const empty=run(sample,0,[],{phrases:["absent"]});
+  assert.equal(empty.matched,0);
+  assert.deepEqual(empty.warnings,summary.warnings);
+  assert.deepEqual(run([video("Atlas","Studio")]).matches,[]);
+  assert.deepEqual(run([video("Other","Atlas\n  Studio")]).matches,[{text:"Atlas\n  Studio",source:"youtube-video"}]);
+  assert.equal(run([video("C++17 XC++ _C++ C++_ C++\u0301","A &amp; B")]).matched,0);
+  assert.equal(run([video("A &amp; B","")],0,[],{phrases:["A &amp; B"]}).matched,1);
+  for(const bad of [{videoId:other,textFormat:"plainText"},{videoId:v},{...scope,textFormat:"html"},
+       {...scope,parentId:"c1"},{...scope,extra:true}]) run([thread,{...thread,scope:bad}],2);
+  for(const bad of [replies("c1",v,"c2","edited"),replies("c1",v,"c1"),replies("c1",v,"c3",null),
+      {...overlap,scope},{...overlap,scope:{...scope,parentId:"c9"}},replies("c1",other,"c3"),
+      {...thread,response:{...thread.response,nextPageToken:false}},thread.response,
+      {...thread,response:{...thread.response,kind:"other"}}, {...video("C++",""),scope:{videoId:other}},
+      '{"hits":[],"hits":[],"diagnostics":[]}', '{"SENTINEL":', " ".repeat(1048577)]) run([thread,bad],2);
+  for(const otherPage of [replies("c1",other,"c9"),replies("c2",v,"c9")]) {
+    run([overlap,otherPage],2);
+    run([otherPage,overlap],2);
+  }
+  for(const status of ["heldForReview","rejected"]) {
+    const moderated=replies("c1",v,"c4");
+    moderated.response.items[0].snippet.moderationStatus=status;
+    run([thread,moderated],2);
+  }
+  run([thread,{...search,private_mode:true}],2);
+  const mismatch=structuredClone(thread);
+  mismatch.response.items[0].replies.comments[0].snippet.parentId="c9";
+  run([thread,mismatch],2);
+  delete overlap.response.items[0].snippet.textDisplay;
+  run([thread,overlap],2);
+  run([search],2,["--include-author"]);
+  for(const bad of [{...query,fields:["author"]},{phrases:[""]},{phrases:Array(13).fill("C++")}, " ".repeat(8193)])
+    run([search],2,["--export"],bad);
+  // Many overlapping near misses must not hide a later whole-word match.
+  const repeated = "a".repeat(65000);
+  const phrases = Array.from({length:12},(_,i)=>"a".repeat(i+1));
+  assert.equal(run([video(repeated,"")],0,[],{phrases}).matched,0);
+  assert.equal(run([video(repeated+" aa","")],0,[],{phrases}).matched,1);
+  const child = (post,id,parent) => ({post:{id:post,title:"other",num_comments:2},
+    comments:[{id,body:"C++",parent_id:"t1_"+parent}]});
+  const absent = child("p1","r1","parent");
+  const elsewhere = child("p2","parent","other");
+  const also = child("p2","r2","parent");
+  const cycle = child("p1","parent","r1");
+  const otherThread = structuredClone(thread);
+  otherThread.response.items[0].id="other";
+  for (const [a,b] of [[absent,elsewhere],[absent,also],[absent,cycle],[thread,otherThread]]) {
+    run([search,a,b],2);
+    run([search,b,a],2);
+  }
+  assert.equal(run([absent]).matched,1);
+  assert.equal(run([absent,child("p1","parent","other")]).matched,2);
+  const info = (totalResults, resultsPerPage) => {
+    const page=video("C++","");
+    page.response.pageInfo={totalResults,resultsPerPage};
+    return page;
+  };
+  run([search,info(0,1)],2);
+  run([search,info(1,0)],2);
+  assert.deepEqual(run([info(2,1)]).warnings,["pagination"]);
+  const small= n => ({post:{id:"p",title:"C++",num_comments:0},comments:Array(n).fill({id:"c",body:"x"})});
+  assert.equal(run([small(19999)],0,[]).records,20000);
+  run([small(20000)],2,[]);
+  const many=n=>({...small(0),comments:Array.from({length:n},(_,i)=>({id:"r"+i,body:"C++"}))});
+  assert.equal(run([many(9999)],0,[]).matched,10000);
+  run([many(10000)],2,[]);
+  const pad=n=>JSON.stringify(search).padEnd(n," ");
+  const pages=Array(7).fill(pad(1048575));
+  const bytes=1048576-Buffer.byteLength(JSON.stringify(query))-1;
+  assert.equal(run([...pages,pad(bytes)],0,[]).pages,8);
+  run([...pages,pad(bytes+1)],2);
+  assert.equal(run(Array(512).fill(search),0,[]).pages,512);
+  run(Array(513).fill(search),2);
+  run(Array.from({length:34},(_,i)=>replies("c1",v,"r"+i,"C++ "+"x".repeat(65000))),2);
+  assert.deepEqual(readdirSync(root),[binary]);
 });
 
 test("offline provenance separates platform hints, publisher claims and package declarations", { skip: process.platform === "win32" }, async t => {
