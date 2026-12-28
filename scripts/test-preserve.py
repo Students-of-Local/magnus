@@ -5,6 +5,7 @@ from importlib.util import module_from_spec, spec_from_file_location
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -48,7 +49,9 @@ class Preserve(unittest.TestCase):
         plan = self.cli("plan", self.src, "--reserve-mib", "1")
         self.assertEqual(plan["additional_bytes"], len(self.data))
         self.assertEqual(self.cli("status")["objects"], 0)
-        self.cli("verify", "../SENTINEL", fail=True)
+        for args in [("verify", "../SENTINEL"), ("plan", self.src, "--sha256", "BAD"),
+                     ("save", self.src, "--sha256", "a"*63)]:
+            self.assertIn("lowercase SHA256", self.cli(*args, fail=True)["error"])
         self.cli("save", self.src, "--sha256", "0"*64, fail=True)
         receipt = self.cli("save", self.src, "--sha256", self.pin, "--reserve-mib", "1")
         self.assertEqual(receipt["object"], self.obj.name)
@@ -68,7 +71,8 @@ class Preserve(unittest.TestCase):
         alias = self.root / "alias"
         alias.symlink_to(self.db)
         for source in (self.obj, alias / self.obj.name):
-            self.cli("save", source, fail=True)
+            for op in ("plan", "save"):
+                self.assertIn("independent", self.cli(op, source, fail=True)["error"])
         self.db, original = alias, self.db
         self.cli("status", fail=True)
         self.db = original
@@ -102,7 +106,8 @@ class Preserve(unittest.TestCase):
             with self.assertRaises(store.Refused):
                 self.save()
         self.src.write_bytes(b"X" * store.MIB)
-        self.assertFalse(self.cli("plan", self.src, "--budget-mib", "1")["fits"])
+        with patch.object(store, "available", return_value=10**12):
+            self.assertFalse(store.run([str(self.db), "plan", str(self.src), "--budget-mib", "1"])["fits"])
         self.cli("save", self.src, "--budget-mib", "1", fail=True)
         self.cli("save", self.src, "--reserve-mib", "999999999", fail=True)
         self.assertEqual(list(self.db.iterdir()), [self.obj])
@@ -126,6 +131,17 @@ class Preserve(unittest.TestCase):
                     self.save()
             self.assertEqual(list(self.db.iterdir()), [self.obj])
 
+        self.src.write_bytes(b"")
+        self.cli("plan", self.src, fail=True)
+        with patch.object(store, "MAX_BYTES", len(self.data)):
+            self.src.write_bytes(self.data + b"X")
+            with self.assertRaisesRegex(store.Refused, "regular file"):
+                self.save()
+        # Simulate a pathname switch while leaving the open inode untouched.
+        info = self.src.stat()
+        with patch.object(os, "stat", return_value=self.obj.stat()), self.assertRaises(store.Refused):
+            store.scan(self.src, info)
+
     def test_changed_between_passes(self):
         original = store.scan
         def changed(*args, **kwargs):
@@ -137,8 +153,15 @@ class Preserve(unittest.TestCase):
         self.assertFalse(list(self.db.iterdir()))
 
     def test_interruption(self):
-        with patch.object(os, "fsync", side_effect=[None, OSError()]), self.assertRaises(OSError):
+        def fail_directory_sync(fd):
+            if stat.S_ISDIR(os.fstat(fd).st_mode):
+                raise OSError()
+            self.assertTrue(stat.S_ISREG(os.fstat(fd).st_mode))
+            self.assertFalse(self.obj.exists())
+            self.assertEqual(os.fstat(fd).st_size, len(self.data))
+        with patch.object(os, "fsync", side_effect=fail_directory_sync) as sync, self.assertRaises(OSError):
             self.save()
+        self.assertEqual(sync.call_count, 2)
         self.assertEqual(self.obj.read_bytes(), self.data)
         with patch.object(os, "fsync", wraps=os.fsync) as sync:
             self.assertTrue(self.save()["duplicate"])

@@ -18,8 +18,8 @@ ms local preserve copies plan page.json --budget-mib 2048 --reserve-mib 1024
 Read `fits`, `additional_bytes`, `stored_bytes` and `available_bytes`. If it fits, set `pin` to the lowercase SHA-256 from a trusted record, or the plan to pin the bytes you just checked. Keep the receipt outside the store.
 
 ~~~sh
-ms local preserve copies save page.json --sha256 "$pin" --budget-mib 2048 --reserve-mib 1024
-ms local preserve copies verify "$pin"
+ms local preserve copies save page.json --sha256 "$pin" --budget-mib 2048 --reserve-mib 1024 &&
+  ms local preserve copies verify "$pin"
 ~~~
 
 Keep the successful JSON receipt separately with the URL, passage or page number and capture time. The UTC check time records a local operation. A matching digest detects changed bytes but cannot authenticate a publisher, date or claim. Keep a second verified copy on independent storage. The store is unencrypted. Treat every saved object as untrusted.
