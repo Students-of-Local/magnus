@@ -123,8 +123,52 @@ def link(raw):
     return "web", u.geturl()
 
 
-def rows(doc):
-    require(type(doc) is dict and sum(k in doc for k in ("hits", "cues", "comments", "markdown")) == 1)
+def research_rows(doc, digest, result):
+    # Only generated pointers, known origins and counts go into the locator.
+    # The digest distinguishes versions, even for the same URL and array index.
+    def record(item, pointer, url, origin, body):
+        warnings = item.get("injection_warnings", [])
+        require(type(warnings) is list and all(type(w) is str for w in warnings))
+        locator = f"{pointer} {origin} {len(warnings)} {digest}"
+        source, cleaned_url = link(url)
+        return source, cleaned_url, clean(item["title"]), body, locator
+
+    result["input_sha256"] = digest
+    if "citations" in doc:
+        require(type(doc["citations"]) is list)
+        for i, item in enumerate(doc["citations"]):
+            origin = item.get("origin", "unknown")
+            require(origin in ORIGINS)
+            body = clean(item["passage"])
+            require(body)
+            yield record(item, f"/citations/{i}", item["url"], origin, body)
+        return
+
+    hits, pages = doc["hits"], doc["crawled_pages"]
+    require(type(hits) is list and type(pages) is list)
+    require(len(hits) + len(pages) <= 20000)
+    for i, hit in enumerate(hits):
+        yield record(hit, f"/hits/{i}", hit["url"], "search_snippet", clean(hit["snippet"]))
+    result["skipped_pages"] = 0
+    for i, page in enumerate(pages):
+        status, archived = page["status"], page["used_archive_fallback"]
+        require(type(status) is int and 100 <= status <= 599 and type(archived) is bool)
+        body = clean(page["markdown"])
+        origin = "archive" if archived else "page"
+        row = record(page, f"/crawled_pages/{i}", page["final_url"], origin, body)
+        if 200 <= status < 300 and body:
+            yield row
+        else:
+            result["skipped_pages"] += 1
+
+
+def rows(doc, digest, result):
+    kinds = ("hits", "citations", "cues", "comments", "markdown")
+    require(type(doc) is dict and sum(k in doc for k in kinds) == 1)
+    if "crawled_pages" in doc or "citations" in doc:
+        require(("crawled_pages" in doc) == ("hits" in doc))
+        yield from research_rows(doc, digest, result)
+        return
     if "hits" in doc:
         require(type(doc["hits"]) is list)
         for h in doc["hits"]:
@@ -197,6 +241,7 @@ def invalid_constant(_):
 XREF = r"@[A-Za-z0-9_.-]{1,64}@"
 LOCAL = ("notes", "csv", "gedcom", "pages", "trials")
 PUBLIC = ("youtube", "reddit", "web")
+ORIGINS = ("page", "archive", "search_snippet", "unknown")
 
 
 def safe_id(key):
@@ -537,7 +582,8 @@ def replace(path, label, fmt=None):
             records.append((fmt, meta[0] if meta else None, title, body, locator, label))
         require(records)
     else:
-        for row in rows(json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)):
+        doc = json.loads(raw, object_pairs_hook=unique, parse_constant=invalid_constant)
+        for row in rows(doc, hashlib.sha256(raw).hexdigest(), result):
             require(len(records) < 20000 and (row[2] or row[3]))
             records.append((*row, label))
     with open_db(path, True, bool(fmt)) as db:
@@ -579,6 +625,10 @@ def page_start(local, order, after):
 def matches(db, args, query):
     where = "FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?) AND (? IS NULL OR batch=?)"
     params = (query, args.source, args.source, args.batch, args.batch)
+    if getattr(args, "origin", None):
+        require(not args.local)
+        where += " AND locator GLOB ?"
+        params += (f"/* {args.origin} *",)
     if getattr(args, "lead_sponsor", False):
         require(args.local and args.source == "trials")
         where += " AND locator GLOB ?"
@@ -635,6 +685,10 @@ def lookup(db, args, query):
         hits.append(
             dict(source=source, url=url, title=title, excerpt=excerpt, locator=locator, batch=batch)
         )
+        if not args.local and locator.startswith("/"):
+            pointer, origin, warnings, digest = locator.split()
+            hits[-1].update(locator=pointer, origin=origin, injection_warning_count=int(warnings),
+                            input_sha256=digest)
         if args.local and source == "trials":
             pointer, posted, stamp, digest = locator.split()
             hits[-1].update(title=url.rsplit("/", 1)[-1], locator=pointer, last_update_posted=posted,
@@ -806,6 +860,7 @@ def main():
         find.add_argument("--batch")
         find.add_argument("--lead-sponsor", action="store_true", help="only lead sponsor names with --local --source trials")
         find.add_argument("--source", choices=PUBLIC + LOCAL)
+        find.add_argument("--origin", choices=ORIGINS, help="only research or answer records of this origin")
         mode = find.add_mutually_exclusive_group()
         mode.add_argument("--phrase", action="store_true")
         mode.add_argument("--near", type=int, help="FTS5 proximity in either order, 0 to 50 tokens")

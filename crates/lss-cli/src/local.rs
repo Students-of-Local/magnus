@@ -17,6 +17,8 @@ pub enum Tool {
     Dataset,
     /// Check piped dataset rows for gaps, duplicates and train/test overlap.
     Coverage,
+    /// Save and search public responses or local files offline. Requires Python 3.11+ and SQLite FTS5.
+    Evidence,
     /// Index, find and extract audio or video. See events models for pinned weights.
     Events,
     /// Count recurring phrases in approved public feedback. Pipe a group definition then JSONL.
@@ -61,7 +63,7 @@ sys.argv[0] = 'lss local ' + sys.argv.pop(1)
 try:
     exec(compile(program, '<local>', 'exec'))
 except SystemExit as e:
-    if not e.code or (isinstance(e.code, int) and sys.argv[0] != 'lss local book'):
+    if sys.argv[0] == 'lss local evidence' or not e.code or (isinstance(e.code, int) and sys.argv[0] != 'lss local book'):
         raise
 except Exception:
     pass
@@ -85,6 +87,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Book => include_str!("../../../scripts/lss-figures"),
         Tool::Capture => include_str!("local/capture.py"),
         Tool::Dataset | Tool::Coverage | Tool::Table => include_str!("local/dataset.py"),
+        Tool::Evidence => include_str!("../../../scripts/lss-evidence"),
         Tool::Events => include_str!("local/events.py"),
         Tool::Feedback => include_str!("local/feedback.py"),
         Tool::Genealogy => include_str!("local/genealogy.py"),
@@ -124,7 +127,17 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         args => args,
     };
     let mut cmd = Command::new(runtime);
-    if matches!(tool, Tool::Coverage | Tool::Feedback) {
+    // The embedded indexer exceeds Windows' command-line limit. Keep stdin for
+    // the response and supply the fixed source in two child-only variables.
+    #[cfg(windows)]
+    let program = if matches!(tool, Tool::Evidence) {
+        let (first, last) = program.split_at(program.floor_char_boundary(program.len() / 2));
+        cmd.env("LSS_INDEX_A", first).env("LSS_INDEX_B", last);
+        "import os; exec(os.environ.pop('LSS_INDEX_A') + os.environ.pop('LSS_INDEX_B'))"
+    } else {
+        program
+    };
+    if matches!(tool, Tool::Coverage | Tool::Feedback | Tool::Evidence) {
         cmd.arg("-B");
     }
     cmd.args([
@@ -160,8 +173,8 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         },
     )
     .stderr(Stdio::null());
-    // Board stdout can be a dataset. Keep its sanitized diagnostics separate.
-    if matches!(tool, Tool::Board) {
+    // Board and evidence stdout can be datasets. Keep its sanitized diagnostics separate.
+    if matches!(tool, Tool::Board | Tool::Evidence) {
         cmd.stdin(Stdio::inherit()).stderr(Stdio::inherit());
     }
     // Keep one PID so the client deadline also stops the interpreter.
@@ -174,7 +187,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     if let Ok(status) = cmd.status() {
         return status.code().unwrap_or(2);
     }
-    if matches!(tool, Tool::Board) {
+    if matches!(tool, Tool::Board | Tool::Evidence) {
         eprintln!("Check LSS_LOCAL_PYTHON and Python 3.11+.");
         return 2;
     }

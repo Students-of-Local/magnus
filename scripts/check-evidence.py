@@ -1,6 +1,7 @@
 """Offline CLI regression tests. All content and IDs are synthetic."""
 
 from contextlib import closing
+import hashlib
 import json
 import os
 import sqlite3
@@ -71,6 +72,94 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             ]},
             "contactsLocationsModule": {"centralContacts": [{"name": "secretvalue"}]},
         }}
+
+    def test_dossier_searches_saved_pages_and_preserves_versions(self):
+        url = "https://example.org/manual"
+        hit = {"title": "Service manual", "url": url, "snippet": "Chapter overview"}
+        page = {"title": "Service manual", "status": 200, "final_url": url,
+                "used_archive_fallback": True, "markdown": "Chapter 14 covers the flanged collar."}
+        doc = {"hits": [hit], "query": "privatequery", "crawled_pages": [
+            dict(page, status=404, markdown="errorpage"), dict(page, markdown="  "), page,
+        ]}
+        raw = json.dumps(doc).encode()
+        first = hashlib.sha256(raw).hexdigest()
+        self.assertEqual(self.cli("add", "one", doc=raw),
+                         {"indexed": 2, "skipped_pages": 2, "input_sha256": first})
+        results = self.cli("search-many", "--phrase",
+                           doc=["flanged collar", "chapter", "errorpage", "privatequery"])
+        match, = results[0]["hits"]
+        self.assertEqual((match["url"], match["locator"], match["origin"], match["input_sha256"]),
+                         (url, "/crawled_pages/2", "archive", first))
+        self.assertEqual({(h["locator"], h["origin"]) for h in results[1]["hits"]},
+                         {("/hits/0", "search_snippet"), ("/crawled_pages/2", "archive")})
+        self.assertFalse(results[2]["hits"] or results[3]["hits"])
+        second = hashlib.sha256(raw + b"\n").hexdigest()
+        self.cli("add", "two", doc=raw + b"\n")
+        self.assertEqual({(h["batch"], h["input_sha256"])
+                          for h in self.cli("search", "collar")["hits"]},
+                         {("one", first), ("two", second)})
+        self.cli("add", "one", doc={"hits": [], "crawled_pages": [dict(page, status=500)]})
+        remaining, = self.cli("search", "collar")["hits"]
+        self.assertEqual(remaining["batch"], "two")
+
+    def test_answer_sources_do_not_turn_summary_or_warnings_into_evidence(self):
+        citation = {"url": "https://example.org/bulletin", "title": "Bulletin",
+                    "passage": "Bearing tolerance 0.25 mm. token=secretvalue",
+                    "injection_warnings": ["secretvalue"]}
+        doc = {"summary_markdown": "fabrication", "citations": [
+            citation, dict(citation, origin="page"), dict(citation, origin="search_snippet"),
+        ]}
+        self.cli("add", "answer", doc=doc)
+        hits = self.cli("search", "tolerance")["hits"]
+        self.assertEqual({(h["locator"], h["origin"], h["injection_warning_count"]) for h in hits},
+                         {("/citations/0", "unknown", 1), ("/citations/1", "page", 1),
+                          ("/citations/2", "search_snippet", 1)})
+        page, = self.cli("search", "tolerance", "--origin", "page", "--limit", "1")["hits"]
+        self.assertEqual(page["locator"], "/citations/1")
+        self.assertFalse(self.cli("search", "tolerance", "--origin", "archive")["hits"])
+        self.cli("search", "tolerance", "--local", "--origin", "page", ok=False)
+        for term in ("fabrication", "secretvalue"):
+            self.assertFalse(self.cli("search", term)["hits"])
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertNotIn("secretvalue", str(db.execute("SELECT * FROM evidence").fetchall()))
+
+    def test_saved_pages_rank_within_origin_and_keep_output_bounded(self):
+        pages, hits, queries = [], [], []
+        for i in range(128):
+            url = f"https://example.org/reference/{i}"
+            topic = f"retaining clip unit {i}"
+            hits.append({"url": url, "title": topic, "snippet": topic})
+            pages.append({"final_url": url, "status": 200, "used_archive_fallback": False,
+                          "title": "部" * 220, "markdown": "Maintenance note. " + topic})
+            if i % 4 == 0:
+                queries.append(topic)
+        self.cli("add", "manual", doc={"hits": hits, "crawled_pages": pages})
+        rows = self.cli("search-many", "--origin", "page", "--limit", "1", doc=queries)
+        self.assertEqual([row["hits"][0]["locator"] for row in rows],
+                         [f"/crawled_pages/{i}" for i in range(0, 128, 4)])
+        wide = self.cli("search", "retaining", "--limit", "20", "--origin", "page")
+        self.assertTrue(wide["more"])
+        self.assertTrue(0 < len(wide["hits"]) < 20)
+
+    def test_invalid_evidence_cannot_replace_a_batch(self):
+        good = {"title": "Manual", "url": "https://example.org/a", "passage": "keepme"}
+        page = {"title": "Manual", "final_url": good["url"], "status": 200,
+                "used_archive_fallback": False, "markdown": "replacement"}
+        self.cli("add", "study", doc={"citations": [good]})
+        for bad in [
+            {"hits": [], "citations": []}, {"citations": [], "crawled_pages": []},
+            {"crawled_pages": []}, {"hits": [], "crawled_pages": {}},
+            {"citations": [good, dict(good, origin="verified")]},
+            {"citations": [dict(good, injection_warnings=[False])]},
+            {"citations": [dict(good, url=good["url"] + "?token=secretvalue")]},
+            {"citations": [dict(good, passage=" ")]},
+            {"hits": [], "crawled_pages": [page, dict(page, used_archive_fallback=1)]},
+            {"hits": [], "crawled_pages": [dict(page, status=True)]},
+            {"hits": [], "crawled_pages": [dict(page, final_url="file:///secretvalue")]},
+            b'{"citations":[],"citations":[]}',
+        ]:
+            self.cli("add", "study", doc=bad, ok=False)
+        self.assertEqual(len(self.cli("search", "keepme")["hits"]), 1)
 
     def test_trials_capture(self):
         import hashlib

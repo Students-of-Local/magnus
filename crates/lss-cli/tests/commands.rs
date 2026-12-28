@@ -1027,3 +1027,41 @@ fn data_probe_scan_keeps_real_openers_after_short_lookalikes() {
         assert!(error.get("hits").is_none());
     }
 }
+
+#[test]
+fn saved_evidence_is_searchable_outside_the_checkout() {
+    let dir = std::env::temp_dir().join(format!("magnus-index-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let run = |bin: &str, args: &[&str], input: &[u8]| {
+        let mut cmd = Command::new(bin);
+        #[cfg(windows)]
+        cmd.env("LSS_LOCAL_PYTHON", "python");
+        let mut child = cmd
+            .current_dir(&dir)
+            .args(["local", "evidence", "--db", "snapshot.db"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let doc = br#"{"citations":[{"origin":"page","title":"Manual","url":"https://example.org/page","passage":"flanged collar"}]}"#;
+    let saved = run(MS, &["add", "manual"], doc);
+    let failed = run(LSS, &["add", "manual"], b"private-marker");
+    let found = run(LSS, &["search-many", "--phrase"], br#"["flanged collar"]"#);
+    assert!(saved.status.success(), "{saved:?}");
+    std::fs::remove_file(dir.join("snapshot.db")).unwrap();
+    std::fs::remove_dir(dir).unwrap();
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("private-marker"));
+    assert!(found.status.success(), "{found:?}");
+    let receipt: Value = serde_json::from_slice(&saved.stdout).unwrap();
+    let response: Value = serde_json::from_slice(&found.stdout).unwrap();
+    let hit = &response["hits"][0];
+    assert_eq!(hit["locator"], "/citations/0");
+    assert_eq!(hit["origin"], "page");
+    assert_eq!(hit["input_sha256"], receipt["input_sha256"]);
+}
