@@ -560,7 +560,7 @@ def page_start(local, order, after):
 def matches(db, args, query):
     where = "FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?) AND (? IS NULL OR batch=?)"
     params = (query, args.source, args.source, args.batch, args.batch)
-    if args.lead_sponsor:
+    if getattr(args, "lead_sponsor", False):
         require(args.local and args.source == "trials")
         where += " AND locator GLOB ?"
         params = ("body : (" + query + ")", *params[1:], SPONSOR + " *")
