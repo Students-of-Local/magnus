@@ -1070,7 +1070,7 @@ Save the JSON from `ms research` or `ms answer` as you work. To try the entire o
 set -euo pipefail
 umask 077
 mkdir study
-cd study
+cd ./study
 cat > manual.json <<'JSON'
 {"hits":[{"title":"Service manual","url":"https://example.org/manual","snippet":"Overview"}],"crawled_pages":[{"title":"Service manual","final_url":"https://example.org/manual","status":200,"used_archive_fallback":false,"markdown":"Appendix 14 covers the flanged collar."}]}
 JSON
@@ -1081,7 +1081,7 @@ ms collect passages.jsonl --source manuals --rows /hits --expect 1 < found.json
 
 The match points to `/crawled_pages/0`, the first page in `manual.json`. Keep the original file. Compare its SHA-256 with `input_sha256` and use the JSON Pointer in `locator` to check the exact record. The excerpt highlights search terms and may be shortened or cleaned. Check `more` before treating an export as complete. The [dataset receipt](docs/datasets.md) covers the search output, while each row retains its original file digest.
 
-Research indexes both snippets and nonempty successful pages. Check `skipped_pages` for empty pages and HTTP errors, then review the original coverage and diagnostics for failures. Answer searches match only passage text. Citation titles are for display, and the generated summary stays out of the index. Use `--origin page`, `archive`, `search_snippet` or `unknown` to filter these two formats before ranking. Review `injection_warning_count` and check the original even when the count is zero. Origin labels come from the input. Neither labels nor hashes establish accuracy or independence. For several queries in one process, pipe a JSON array to `search-many`.
+Research indexes both snippets and nonempty successful pages. If present, a research hit’s `origin` must be `search_snippet`. A page’s `origin` must agree with `used_archive_fallback` (`archive` when true, `page` otherwise). A conflict rejects the entire update and preserves the previous batch. Check `skipped_pages` for empty pages and HTTP errors, then review the original coverage and diagnostics for failures. Answer searches match only passage text. Citation titles are for display, and the generated summary stays out of the index. Use `--origin page`, `archive`, `search_snippet` or `unknown` to filter these two formats before ranking. Review `injection_warning_count` and check the original even when the count is zero. Origin labels come from the input. Neither labels nor hashes establish accuracy or independence. For several queries in one process, pipe a JSON array to `search-many`.
 
 ### Search other saved responses
 

@@ -166,6 +166,8 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertEqual([r["hits"][0]["locator"] for r in rows],
                          [f"/citations/{i}" for i in range(0, 128, 4)])
         self.assertFalse(any(r["more"] for r in rows))
+        mixed = self.cli("search-many", "--limit", "1", doc=[queries[-1], "absentword", queries[0], queries[-1]])
+        self.assertEqual(mixed, [rows[-1], dict(rows[0], hits=[]), rows[0], rows[-1]])
 
     def test_saved_pages_rank_within_origin_and_keep_output_bounded(self):
         pages, hits, queries = [], [], []
@@ -185,15 +187,71 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertTrue(wide["more"])
         self.assertTrue(0 < len(wide["hits"]) < 20)
 
+    def test_research_origins_agree_with_record_kind(self):
+        hit = {"url": "https://example.org/a", "title": "Guide", "snippet": "cable",
+               "origin": "search_snippet"}
+        page = {"title": "Guide", "final_url": hit["url"], "status": 200, "markdown": "cable",
+                "used_archive_fallback": False, "origin": "page"}
+        archived = dict(page, used_archive_fallback=True, origin="archive")
+        doc = {"hits": [hit], "crawled_pages": [page, archived]}
+        receipt = self.cli("add", "study", doc=doc)
+        for origin, pointer in [("page", "/crawled_pages/0"), ("archive", "/crawled_pages/1"),
+                                ("search_snippet", "/hits/0")]:
+            hits = self.cli("search", "cable", "--origin", origin)["hits"]
+            self.assertEqual([r["locator"] for r in hits], [pointer])
+            self.assertEqual(hits[0]["input_sha256"], receipt["input_sha256"])
+
+    @unittest.skipUnless(os.name == "posix", "Unix pipe readiness")
+    def test_embedded_stream_replies_before_eof(self):
+        import select
+        import time
+        binary = tool.resolve().parents[1] / "target/debug/lss"
+        if not binary.is_file():
+            self.skipTest("Build lss first")
+        self.cli("import", "local", "--format", "notes", doc=b"hydraulic pump")
+        with subprocess.Popen([binary, "local", "evidence", "--db", self.db, "search-stream"],
+                              cwd=self.db.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              bufsize=0) as proc:
+            try:
+                for query, count in [("hydraulic", 1), ("absentword", 0)]:
+                    proc.stdin.write(json.dumps({"query": query}).encode() + b"\n")
+                    reply = b""
+                    deadline = time.monotonic() + 5
+                    while not reply.endswith(b"\n"):
+                        remaining = deadline - time.monotonic()
+                        self.assertGreater(remaining, 0)
+                        self.assertTrue(select.select([proc.stdout], [], [], remaining)[0])
+                        chunk = proc.stdout.read(16384)
+                        self.assertTrue(chunk)
+                        reply += chunk
+                        self.assertLessEqual(len(reply), 16384)
+                    self.assertEqual(len(json.loads(reply)["hits"]), count)
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+    def test_readme_uses_new_directory_even_with_cdpath(self):
+        readme = (tool.resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        setup = readme.split("### Find a passage and keep its source", 1)[1].split("cat > manual.json", 1)[0]
+        self.assertTrue(setup.rstrip().endswith("mkdir study\ncd ./study"))
+
     def test_invalid_evidence_cannot_replace_a_batch(self):
         good = {"title": "Manual", "url": "https://example.org/a", "passage": "keepme"}
         page = {"title": "Manual", "final_url": good["url"], "status": 200,
                 "used_archive_fallback": False, "markdown": "replacement"}
-        self.cli("add", "study", doc={"citations": [good]})
+        hit = {"title": "Manual", "url": good["url"], "snippet": "replacement"}
+        saved = self.cli("add", "study", doc={"citations": [good]})
         for bad in [
             {"hits": [], "citations": []}, {"citations": [], "crawled_pages": []},
             {"crawled_pages": []}, {"hits": [], "crawled_pages": {}},
-            {"citations": [good, dict(good, origin="verified")]},
+            {"citations": [dict(good, passage="replacement"), dict(good, origin="verified")]},
+            {"hits": [hit, dict(hit, origin="unknown")], "crawled_pages": []},
+            {"hits": [hit], "crawled_pages": [dict(page, origin="archive")]},
+            {"hits": [], "crawled_pages": [dict(page, used_archive_fallback=True, origin="page")]},
+            {"hits": [], "crawled_pages": [dict(page, status=404, origin=None)]},
             {"citations": [dict(good, injection_warnings=[False])]},
             {"citations": [dict(good, url=good["url"] + "?token=secretvalue")]},
             {"citations": [dict(good, passage=" ")]},
@@ -203,7 +261,9 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             b'{"citations":[],"citations":[]}',
         ]:
             self.cli("add", "study", doc=bad, ok=False)
-        self.assertEqual(len(self.cli("search", "keepme")["hits"]), 1)
+            kept, dropped = self.cli("search-many", doc=["keepme", "replacement"])
+            self.assertEqual([r["input_sha256"] for r in kept["hits"]], [saved["input_sha256"]])
+            self.assertEqual(dropped["hits"], [])
 
     def test_trials_capture(self):
         import hashlib

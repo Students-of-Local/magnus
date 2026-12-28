@@ -132,6 +132,8 @@ def research_rows(doc, digest, result):
     # Use the unindexed locator for provenance and display-only citation titles.
     # The digest distinguishes versions, even for the same URL and array index.
     def record(item, pointer, url, origin, body):
+        # A declared source must agree with the research record, even on skipped pages.
+        require(item.get("origin", origin) == origin)
         warnings = item.get("injection_warnings", [])
         require(type(warnings) is list and all(type(w) is str for w in warnings))
         for warning in warnings:
