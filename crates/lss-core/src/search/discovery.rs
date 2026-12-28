@@ -2,7 +2,8 @@
 pub(super) mod audio;
 pub(super) mod books;
 pub(super) mod catalogs;
-mod hub;
+pub(super) mod datacite;
+pub(super) mod hub;
 pub(super) mod inventory;
 pub(super) mod licenses;
 pub(super) mod opportunities;
@@ -38,6 +39,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
             || catalogs::selected(&source)
             || opportunities::selected(&source)
             || source.starts_with(phase::SOURCE)
+            || source.starts_with(datacite::SOURCE)
             || source.starts_with(scans::SOURCE)
             || source.starts_with(rights::SOURCE)
             || source.starts_with(records::SOURCE)
@@ -96,6 +98,14 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         && (source != phase::SOURCE || phase::request(query).is_none())
     {
         return Err(LssError::InvalidArgument { field:"query".into(), message:"Use a public name alone or CAS number, triple/boil/fusion/critical and optional comment words, e.g. 7782-39-0 triple equilibrium.".into() });
+    }
+    if source.starts_with(datacite::SOURCE)
+        && (source != datacite::SOURCE || datacite::request(query).is_none())
+    {
+        return Err(LssError::InvalidArgument {
+            field: "query".into(),
+            message: "Use a public dataset DOI or up to 12 title words.".into(),
+        });
     }
     if source.starts_with(scans::SOURCE)
         && (source != scans::SOURCE || scans::request(query).is_none())
@@ -251,6 +261,8 @@ pub(super) async fn search_with_index(
         audio::request(source, query).ok_or_else(invalid)?
     } else if source == rights::SOURCE {
         rights::request(query).ok_or_else(invalid)?
+    } else if source == datacite::SOURCE {
+        datacite::request(query).ok_or_else(invalid)?
     } else if source == scans::SOURCE {
         scans::request(query).ok_or_else(invalid)?
     } else {
@@ -293,11 +305,20 @@ pub(super) async fn search_with_index(
 }
 
 fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<Vec<SearchHit>> {
+    if source == hub::FILES {
+        if body.len() > hub::BODY_LIMIT {
+            return None;
+        }
+        return hub::decode_files(source, query, body);
+    }
     if source == rights::SOURCE {
         return rights::decode(query, body);
     }
     if source == NEWS {
         return news(std::str::from_utf8(body).ok()?, query, now);
+    }
+    if source == datacite::SOURCE {
+        return datacite::parse(query, body);
     }
     if source == suppliers::SOURCE {
         return suppliers::parse(query, body);
