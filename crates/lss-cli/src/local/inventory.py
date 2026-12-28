@@ -68,12 +68,20 @@ def component(s):
     return s
 
 
+def torrent_component(raw):
+    name = component(raw.decode())
+    # Windows recognizes device names even with extensions or spaces before a dot.
+    stem = name.partition(".")[0].rstrip(" ").upper()
+    require(not re.fullmatch(r"CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³]", stem))
+    return name
+
+
 def torrent(stream):
     raw = stream.read(4194305)
     require(len(raw) <= 4194304)
     info = metainfo(raw)
     require(not info.keys() & {b"meta version", b"file tree", b"name.utf-8", b"attr", b"symlink path"})
-    root = component(info[b"name"].decode())
+    root = torrent_component(info[b"name"])
     multiple = b"files" in info
     require(multiple != (b"length" in info))
     files = info[b"files"] if multiple else [info]
@@ -86,7 +94,7 @@ def torrent(stream):
         total += size
         path = entry.get(b"path", [])
         require(type(path) is list and 0 <= len(path) <= 24 and bool(path) == multiple)
-        parts = [root] + [component(p.decode()) for p in path]
+        parts = [root] + [torrent_component(p) for p in path]
         name = "/".join(parts)
         require(len(name.encode()) <= 1024)
         key = fold(name)

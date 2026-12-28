@@ -362,7 +362,7 @@ Pipe the request from your agent for private names. Literal shell examples can e
 
 For a [v1 torrent](https://www.bittorrent.org/beps/bep_0003.html), append the original binary metadata after the newline. No tracker requests, swarm connection or payload download occur. File sizes are declarations. The reader checks structure and piece count. It cannot confirm authenticity, safety or reuse rights. Verify against a trusted publisher separately.
 
-The reader rejects unsupported or malformed entries instead of presenting partial results. Limits include 100,000 snapshot entries, 4 MiB of torrent metadata, 150,000 bencoded items and 20,000 torrent files. V2, hybrid and link-bearing torrents are unsupported. Treat every returned name as untrusted data.
+The reader rejects unsupported or malformed entries instead of presenting partial results. Limits include 100,000 snapshot entries, 4 MiB of torrent metadata, 150,000 bencoded items and 20,000 torrent files. V2, hybrid and link-bearing torrents are unsupported. Torrent names must also avoid Windows device names such as `NUL.txt`, even on Unix. Treat every returned name as untrusted data.
 
 ## Private search for people and agents
 

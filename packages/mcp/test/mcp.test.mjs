@@ -2092,7 +2092,8 @@ test("offline inventories never follow snapshot links or trust partial torrent l
     env.LSS_LOCAL_PYTHON = "python.exe";
   }
   const search = (req, raw="", bad=false) => {
-    const input = Buffer.concat([Buffer.from(JSON.stringify(req)+"\n"),Buffer.from(raw)]);
+    const line = Buffer.isBuffer(req) ? req : Buffer.from(JSON.stringify(req)+"\n");
+    const input = Buffer.concat([line,Buffer.from(raw)]);
     const r = spawnSync(exe, ["local","inventory"], {
       cwd:dir, input, env, encoding:"utf8", timeout:10000,
     });
@@ -2119,10 +2120,30 @@ test("offline inventories never follow snapshot links or trust partial torrent l
   assert.equal(hit.omitted,1);
   assert.deepEqual(hit.hits,[{path:"data/train-0001.parquet",entry:"declared",declared_bytes:5}]);
   assert.equal(search(query,meta({length:3,name:"train_0001.parquet"})).count,1);
+  const request = JSON.stringify(query);
+  const header = n => Buffer.from(request.padEnd(n-1)+"\n");
+  const valid = meta({files});
+  assert.deepEqual(search(header(4096),valid),hit);
+  for (const line of [header(4097),Buffer.from(request),
+      Buffer.from('{"query":"SENTINEL",'+request.slice(1)+"\n"),
+      Buffer.concat([Buffer.from('{"query":"SENTINEL'),Buffer.from([255]),Buffer.from('","kind":"torrent"}\n')])]) {
+    search(line,valid,true);
+  }
+  // Root, info key and dictionary, four key/value pairs, padding key and list.
+  const items = n => enc({info:{length:1,name:"train_0001.parquet","piece length":1,pieces:"x".repeat(20)},
+    padding:Array(n-13).fill("")});
+  assert.equal(search(query,items(150000)).count,1);
+  search(query,items(150001),true);
   const greek = "α\u0345\u0301.parquet", reordered = "α\u0301\u0345.parquet";
   const named = (...names) => meta({files:names.map(name => file(name))});
   assert.equal(search({...query,query:greek},named(reordered)).hits[0]?.path,"data/"+reordered);
   search(query,named(greek,reordered),true);
+  for (const device of ["NUL.parquet","con.txt","COM1","lpt².log","Aux .csv","PRN.old.txt","conin$","CONOUT$"]) {
+    search(query,named("train_0001.parquet",device),true);
+    search(query,meta({name:device,files}),true);
+    search(query,meta({files:[match,file(device,"part")]}),true);
+  }
+  assert.equal(search(query,meta({files:[file("COM10","train_0001.parquet"),file("console")]})).count,1);
   const hindi = {...query,query:"दिन",limit:5};
   assert.deepEqual(search(hindi,named("दिन.parquet","दान.parquet")).hits.map(h=>h.path),["data/दिन.parquet"]);
   assert.equal(search({...query,query:"train ".repeat(12)},meta({files})).count,1);
@@ -2169,6 +2190,21 @@ test("offline inventories never follow snapshot links or trust partial torrent l
   assert.equal(last.hits[0].path,"data/part-19999.parquet");
   const first = {...query,query:"part"};
   const page = search(first,listing(shards));
+  if (process.platform === "linux") {
+    // Linux reports the largest child's high-water mark in KiB, including descendants.
+    // Allow several times the normal interpreter + listing footprint for CI variation.
+    const measure = `import resource, subprocess, sys
+subprocess.run([sys.argv[1], "local", "inventory"], check=True)
+print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, file=sys.stderr)`;
+    const run = spawnSync("python3",["-I","-c",measure,exe],{
+      cwd:dir, input:JSON.stringify(first)+"\n"+listing(shards), env, encoding:"utf8", timeout:10000,
+    });
+    assert.equal(run.status,0,run.error?.message ?? run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout),page);
+    const peak = Number(run.stderr);
+    t.diagnostic(`20,000 torrent entries, peak RSS ${peak} KiB`);
+    assert.ok(peak > 0 && peak < 128*1024);
+  }
   assert.equal(page.count,1);
   assert.equal(page.omitted,19999);
   search(first,listing([...shards,file("part-20000.parquet")]),true);
