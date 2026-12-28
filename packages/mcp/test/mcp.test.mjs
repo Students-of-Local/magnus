@@ -1795,6 +1795,24 @@ test("local table returns only requested cells and checks the whole export", asy
     }
     return b;
   };
+  const csv = "\ufeffid,date,name,amount,note\r\n" +
+    '0012,2024-02-29,"Cafe\u0301,\r\nSouth",9007199254740993.01,SENTINEL\r\n' +
+    '12,2024-02-28,Café,9007199254740993.00,SENTINEL\r\n' +
+    '0012,2023-02-29,Other,1_000,SENTINEL\r\n' +
+    '0012,2024-03-01,Other,,SENTINEL\r\n';
+  const where = [["name","contains","CAFÉ"], ["date","since","2024-02-28"],
+    ["amount","gt","9007199254740993"], ["id","is","0012"]];
+  const q = {select:["id","name","amount"],where};
+  const a = run(q,csv);
+  assert.deepEqual(a.hits,[{start:2,end:3,values:{id:"0012",name:"Cafe\u0301,\r\nSouth",amount:"9007199254740993.01"}}]);
+  assert.deepEqual([a.rows,a.matched,a.invalid_rows,a.omitted],[4,1,2,0]);
+  assert.deepEqual(a,run({...q,where:[...where].reverse()}, csv));
+  assert.equal(run({select:["id"],where:[["amount","gt","9007199254740993"]]},csv).matched,1);
+  assert.equal(run({select:["id"],where:[["id","is","12"]]},csv).matched,1);
+  assert.deepEqual(run({schema:true},csv).columns,["id","date","name","amount","note"]);
+  const tsv = "case\tforce\nabc\t-8e-4\nxy\t 0.003\n";
+  assert.equal(run({format:"tsv",select:["case"],where:[["force","lt","0"]]},tsv).hits[0].values.case,"abc");
+  assert.equal(run({select:["id"],where:[["name","is","missing"]]},csv).matched,0);
   const day = {calendar_column:"style",since:"1917-11-07",before:"1917-11-08"};
   const onDay = (range, more = []) => ({
     select:["date","style","place"],where:[["date","civil",range],...more]
@@ -1835,24 +1853,6 @@ test("local table returns only requested cells and checks the whole export", asy
     run(onDay(bad),register,true);
   }
 
-  const csv = "\ufeffid,date,name,amount,note\r\n" +
-    '0012,2024-02-29,"Cafe\u0301,\r\nSouth",9007199254740993.01,SENTINEL\r\n' +
-    '12,2024-02-28,Café,9007199254740993.00,SENTINEL\r\n' +
-    '0012,2023-02-29,Other,1_000,SENTINEL\r\n' +
-    '0012,2024-03-01,Other,,SENTINEL\r\n';
-  const where = [["name","contains","CAFÉ"], ["date","since","2024-02-28"],
-    ["amount","gt","9007199254740993"], ["id","is","0012"]];
-  const q = {select:["id","name","amount"],where};
-  const a = run(q,csv);
-  assert.deepEqual(a.hits,[{start:2,end:3,values:{id:"0012",name:"Cafe\u0301,\r\nSouth",amount:"9007199254740993.01"}}]);
-  assert.deepEqual([a.rows,a.matched,a.invalid_rows,a.omitted],[4,1,2,0]);
-  assert.deepEqual(a,run({...q,where:[...where].reverse()}, csv));
-  assert.equal(run({select:["id"],where:[["amount","gt","9007199254740993"]]},csv).matched,1);
-  assert.equal(run({select:["id"],where:[["id","is","12"]]},csv).matched,1);
-  assert.deepEqual(run({schema:true},csv).columns,["id","date","name","amount","note"]);
-  const tsv = "case\tforce\nabc\t-8e-4\nxy\t 0.003\n";
-  assert.equal(run({format:"tsv",select:["case"],where:[["force","lt","0"]]},tsv).hits[0].values.case,"abc");
-  assert.equal(run({select:["id"],where:[["name","is","missing"]]},csv).matched,0);
   const one = {select:["id"],limit:1};
   for (const [a,b] of [["OK","second"],["a".repeat(16250),"OK"]]) {
     const actual = run(one,"id\n"+a+"\n"+b+"\n");

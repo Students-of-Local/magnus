@@ -77,9 +77,9 @@ For a file inside a public Hugging Face repo, use full `search` with `{"sources"
 
 ## Work offline
 
-For [recurring issues in approved public feedback](../../docs/feedback.md), pipe a group definition such as `{"groups":{"access":["weekend hours"]}}` then JSONL rows with `text` and optional `source` into `ms local feedback`. Report sample size, distinct texts and source coverage. Check matching and unmatched rows in context. Phrase counts cannot show causes or public opinion. Review repetition without labeling accounts.
-
 Use [civil date filtering](../../docs/datasets.md#compare-dates-recorded-on-different-calendars) for Julian and Gregorian registers. Preserve the recorded place, date and calendar. Never infer a calendar or time zone from a place alone.
+
+For [recurring issues in approved public feedback](../../docs/feedback.md), pipe a group definition such as `{"groups":{"access":["weekend hours"]}}` then JSONL rows with `text` and optional `source` into `ms local feedback`. Report sample size, distinct texts and source coverage. Check matching and unmatched rows in context. Phrase counts cannot show causes or public opinion. Review repetition without labeling accounts.
 
 For a [CSV or TSV export](../../docs/datasets.md#search-an-export-without-an-index), pipe one JSON line and the table into `ms local table`. Start with `{"schema":true}`, then select just the fields you need. Check `invalid_rows`, `omitted`, physical lines and the input digest before reporting coverage.
 
