@@ -58,6 +58,75 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertLessEqual(len(result.stdout), 16384)
         return json.loads(result.stdout)
 
+    @staticmethod
+    def study(num=1, sponsor="Étoile"):
+        return {"protocolSection": {
+            "identificationModule": {"nctId": f"NCT{num:08d}", "briefTitle": "Étoile"},
+            "sponsorCollaboratorsModule": {"leadSponsor": {"name": sponsor}},
+            "statusModule": {"lastUpdatePostDateStruct": {"date": "2024-02-29"}, "overallStatus": "COMPLETED"},
+            "conditionsModule": {"conditions": ["Example"]},
+            "armsInterventionsModule": {"interventions": [{"name": "Sample"}]},
+            "outcomesModule": {"primaryOutcomes": [
+                {"measure": "Follow-up", "description": "Questionnaire https://example.org/secretvalue"}
+            ]},
+            "contactsLocationsModule": {"centralContacts": [{"name": "secretvalue"}]},
+        }}
+
+    def test_trials_capture(self):
+        import hashlib
+        raw = json.dumps({"studies": [self.study(), self.study(2, "Other")],
+                          "nextPageToken": "sentineltoken"}).encode()
+        stats = self.cli("import", "public", "--format", "trials", doc=raw)
+        self.assertTrue(stats["more"])
+        self.assertEqual(stats["studies"], 2)
+        self.assertEqual(stats["input_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertRegex(stats["imported_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        args = ["--local", "--source", "trials"]
+        out = self.cli("search", "étoile", *args, "--lead-sponsor")
+        self.assertEqual(len(out["hits"]), 1)
+        row = out["hits"][0]
+        self.assertEqual(row["locator"], "/protocolSection/sponsorCollaboratorsModule/leadSponsor/name")
+        self.assertEqual(row["url"], "https://clinicaltrials.gov/study/NCT00000001")
+        self.assertEqual(row["last_update_posted"], "2024-02-29")
+        for key in ("input_sha256", "imported_at"):
+            self.assertEqual(row[key], stats[key])
+        hits = self.cli("search", "Questionnaire", *args)["hits"]
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(hits[0]["locator"], "/protocolSection/outcomesModule/primaryOutcomes/0/description")
+        for marker in (b"secretvalue", b"sentineltoken"):
+            self.assertNotIn(marker, self.db.read_bytes())
+            self.assertNotIn(marker, json.dumps([stats, out, hits]).encode())
+        self.assertFalse(self.cli("import", "public", "--format", "trials", doc=self.study())["more"])
+        self.assertEqual(len(self.cli("search", "Sample", *args)["hits"]), 1)
+
+    def test_trial_filters_in_stream(self):
+        self.cli("import", "studies", "--format", "trials", doc=self.study())
+        req = dict(query="Étoile", source="trials", lead_sponsor=True)
+        messages = [dict(req, lead_sponsor="true"), dict(req, source="notes"), req, dict(req, lead_sponsor=False)]
+        result = subprocess.run([sys.executable, "-I", tool, "--db", self.db, "search-stream"],
+                                input=b"".join(json.dumps(q).encode() + b"\n" for q in messages),
+                                capture_output=True, check=True, timeout=5)
+        one, two, scoped, all_fields = map(json.loads, result.stdout.splitlines())
+        self.assertEqual(one["error"], "invalid_request")
+        self.assertEqual(two, one)
+        self.assertEqual(len(scoped["hits"]), 1)
+        self.assertEqual(len(all_fields["hits"]), 2)
+
+    def test_trials_reject_batch(self):
+        args = ["import", "public", "--format", "trials"]
+        prior = self.study()
+        self.cli(*args, doc=prior)
+        invalid = self.study(2)
+        invalid["protocolSection"]["statusModule"]["lastUpdatePostDateStruct"]["date"] = "2025-02-29"
+        bad_id = self.study(2)
+        bad_id["protocolSection"]["identificationModule"]["nctId"] = "NCT00000002?secretvalue"
+        for bad in ({"studies": [prior, prior]}, {"studies": [prior, invalid]}, bad_id,
+                    dict(prior, studies=[prior]), {"studies": []}, self.study(3, ""), self.study(0),
+                    dict(prior, error="secretvalue"), {"studies": [prior], "totalCount": 1, "nextPageToken": "a"},
+                    {"studies": [prior], "nextPageToken": []}, b'{"studies":[],"studies":[]}'):
+            self.cli(*args, doc=bad, ok=False)
+        self.assertEqual(len(self.cli("search", "Example", "--local")["hits"]), 1)
+
     def test_citations_and_literal_query(self):
         self.cli("add", "lecture", doc=clip)
         self.cli("add", "discussion", doc=thread)
