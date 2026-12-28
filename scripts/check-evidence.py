@@ -99,6 +99,27 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertFalse(self.cli("import", "public", "--format", "trials", doc=self.study())["more"])
         self.assertEqual(len(self.cli("search", "Sample", *args)["hits"]), 1)
 
+    def test_trials_private_text(self):
+        doc = self.study()
+        protocol = doc["protocolSection"]
+        protocol["conditionsModule"]["conditions"] = [
+            "Sample <contactmarker+study@example.org> mailto:mailmarker@example.org score",
+            "Sample MAILTO:recipientmarker%40example.org?subject=hidden score",
+        ]
+        outcomes = protocol["outcomesModule"]["primaryOutcomes"]
+        outcomes[0]["description"] = "Questionnaire client_secret=secretvalue"
+        outcomes[0]["measure"] = 'Questionnaire "oauth-clientSecret": "othermarker"'
+        stats = self.cli("import", "snapshot", "--format", "trials", doc=doc)
+        def hits(query):
+            return self.cli("search", query, "--local", "--source", "trials")["hits"]
+        contacts = hits("Sample score")
+        outcomes = hits("Questionnaire")
+        self.assertEqual((len(contacts), len(outcomes)), (2, 2))
+        for marker in (b"contactmarker", b"mailmarker", b"recipientmarker", b"secretvalue", b"othermarker"):
+            with self.subTest(marker=marker):
+                self.assertFalse(marker in json.dumps([stats, contacts, outcomes]).encode())
+                self.assertFalse(marker in self.db.read_bytes())
+
     def test_trial_filters_in_stream(self):
         self.cli("import", "studies", "--format", "trials", doc=self.study())
         req = dict(query="Étoile", source="trials", lead_sponsor=True)
@@ -146,7 +167,7 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
                     dict(prior, studies=[prior]), {"studies": []}, self.study(3, ""), self.study(0),
                     dict(prior, error="secretvalue"), {"studies": [prior], "totalCount": 1, "nextPageToken": "a"},
                     dict(prior, hasResults=1), dict(prior, resultsSection=[]), self.study(4, "Ac\ud800me"),
-                    {"studies": [prior], "nextPageToken": []},
+                    {"studies": [prior], "nextPageToken": []}, {"studies": [prior], "nextPageToken": "\ud800"},
                     b'{"studies":[],"studies":[' + json.dumps(prior).encode() + b']}'):
             self.cli(*args, doc=bad, ok=False)
             hit, = self.cli("search", "Example", "--local")["hits"]

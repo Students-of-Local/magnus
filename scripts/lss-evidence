@@ -312,6 +312,20 @@ def trial_fields(protocol, status):
                         yield f"{path}/{key}", item[key]
 
 
+def trial_text(value):
+    require(isinstance(value, str))
+    value.encode("utf-8")  # Reject unpaired surrogates before printable() removes them.
+    text = " ".join(printable(value).split())
+    # A registered measure can contain pasted credentials or contact details.
+    # Redact compound labels before dropping destinations, even across line breaks.
+    text = re.sub(r"""(?i)(?<![\w-])[\w-]*(?:secret(?:[_-]?key)?|password|token|api[_-]?key)["']?\s*[:=].*""",
+                  "[redacted]", text)
+    return clean(" ".join(
+        "[redacted]" if "@" in word or "mailto:" in word.lower() else word
+        for word in text.split()
+    ))
+
+
 def trial_rows(raw, result):
     doc = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=unique, parse_constant=invalid_constant)
     require(type(doc) is dict and ("protocolSection" in doc) != ("studies" in doc))
@@ -323,6 +337,7 @@ def trial_rows(raw, result):
             require(type(doc["totalCount"]) is int and doc["totalCount"] >= len(studies) + ("nextPageToken" in doc))
         if "nextPageToken" in doc:
             require(isinstance(doc["nextPageToken"], str) and doc["nextPageToken"].strip())
+            doc["nextPageToken"].encode("utf-8")
     else:
         studies = [doc]
     stamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -344,9 +359,7 @@ def trial_rows(raw, result):
         require(date.fromisoformat(posted).isoformat() == posted)
         # Each field has its own FTS row. Never copy sponsor names across unrelated fields.
         for path, value in trial_fields(protocol, status):
-            require(isinstance(value, str))
-            value.encode("utf-8")  # Reject unpaired surrogates before printable() removes them.
-            text = clean(" ".join(printable(value).split()))
+            text = trial_text(value)
             require(text)
             locator = f"/protocolSection{path} {posted} {stamp} {digest}"
             yield "", text, locator, "https://clinicaltrials.gov/study/" + nct
@@ -771,6 +784,7 @@ def main():
         "search-stream", help="query private records over a pipe, one JSON object per line",
         description="Pipe one local query object per UTF-8 line (4096 bytes including newline). "
                     "Fields: query (required), batch, source, limit, phrase or near, order, after. "
+                    "Use lead_sponsor=true only with source=trials. "
                     "Or send only page_ref to reopen a page. Each reply uses a fresh snapshot of the private index.",
         epilog='Example input: {"query":"Oak Street","source":"csv","near":1}',
     )
