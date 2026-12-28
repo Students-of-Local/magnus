@@ -61,6 +61,23 @@ Search each catalog separately for a public topic. Keep the full hit, including 
 
 This stops on a failed search, failed collection or partial receipt. The [coverage report](#which-items-still-need-evidence) checks for five distinct URLs from each catalog and flags repeated URLs across both files. Inspect the titles, versions and licenses before deciding which datasets to use. Two different links can still describe the same data.
 
+## Compare dates recorded on different calendars
+
+To search both dates for the same day in [the Petrograd account](https://tile.loc.gov/storage-services/master/gmd/gmd7/g7001/g7001s/2017588308.pdf#page=6), label each source and keep its original date and place. Both example rows match.
+
+```bash
+ms local table <<'END'
+{"select":["date","style","place"],"where":[["date","civil",{"calendar_column":"style","since":"1917-11-07","before":"1917-11-08"}]]}
+date,style,place
+1917-10-25,Julian,Petrograd
+1917-11-07,Gregorian,Petrograd
+END
+```
+
+Use a separate calendar column containing `julian` or `gregorian` (ASCII, any case). Use exact `YYYY-MM-DD` dates. The required Gregorian lower bound includes that day. The optional upper bound excludes it. Invalid dates, unknown styles and conversions outside Gregorian years 0001 through 9999 count once per row in `invalid_rows`, even when another condition fails.
+
+This compares civil days. It uses each calendar's rules across all years with January 1 as New Year. Check the source for local calendar changes, double dates and years starting in another month. Keep uncertain dates and their original wording in separate fields. A place alone cannot establish the calendar or an exact instant.
+
 ## Search an export without an index
 
 For a simulation log, a historical register or a statement you exported yourself, run `ms local table` with Python 3.11 or newer. Pipe a JSON request line followed by a UTF-8 table. The tool reads a blocking stream once, offline. No account connection or database is required.
