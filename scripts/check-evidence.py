@@ -157,6 +157,16 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             self.assertTrue((result if query else result[0])["hits"])
             self.cli(cmd, *query, "--local", "--origin", "page", doc=data, ok=False)
 
+    def test_answer_passages_rank_above_competing_titles(self):
+        items = [{"url": f"https://example.org/paper/{i}", "title": f"Actuator model {127-i}",
+                  "passage": f"Calibration for actuator model {i}."} for i in range(128)]
+        self.cli("add", "papers", doc={"citations": items})
+        queries = [f"actuator model {i}" for i in range(0, 128, 4)]
+        rows = self.cli("search-many", "--limit", "1", doc=queries)
+        self.assertEqual([r["hits"][0]["locator"] for r in rows],
+                         [f"/citations/{i}" for i in range(0, 128, 4)])
+        self.assertFalse(any(r["more"] for r in rows))
+
     def test_saved_pages_rank_within_origin_and_keep_output_bounded(self):
         pages, hits, queries = [], [], []
         for i in range(128):

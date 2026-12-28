@@ -69,6 +69,8 @@ except Exception:
     pass
 else:
     sys.exit(0)
+if sys.argv[0] == 'lss local evidence':
+    sys.exit('Check local inputs and Python 3.11+ with SQLite FTS5.')
 print('{"error":"Check local inputs, optional packages and docs/local.md"}')
 sys.exit(2)
 "#;
@@ -192,4 +194,22 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         return 2;
     }
     error()
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn evidence_startup_error_stays_off_stdout() {
+    let result = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            START,
+            "import sys; sys.modules['sqlite3'] = None; import sqlite3",
+            "evidence",
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("SQLite FTS5"));
 }

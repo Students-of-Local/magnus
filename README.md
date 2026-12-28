@@ -1069,7 +1069,8 @@ Save the JSON from `ms research` or `ms answer` as you work. To try the entire o
 ```bash
 set -euo pipefail
 umask 077
-mkdir study && cd study
+mkdir study
+cd study
 cat > manual.json <<'JSON'
 {"hits":[{"title":"Service manual","url":"https://example.org/manual","snippet":"Overview"}],"crawled_pages":[{"title":"Service manual","final_url":"https://example.org/manual","status":200,"used_archive_fallback":false,"markdown":"Appendix 14 covers the flanged collar."}]}
 JSON
