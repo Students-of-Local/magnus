@@ -112,20 +112,46 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertEqual(len(scoped["hits"]), 1)
         self.assertEqual(len(all_fields["hits"]), 2)
 
+    def test_trials_locate_identity_and_posting(self):
+        self.cli("import", "snapshot", "--format", "trials", doc=self.study())
+        for query, path in (
+            ("NCT00000001", "identificationModule/nctId"),
+            ("2024-02-29", "statusModule/lastUpdatePostDateStruct/date"),
+        ):
+            hits = self.cli("search", query, "--local", "--source", "trials")["hits"]
+            self.assertEqual([h["locator"] for h in hits], ["/protocolSection/" + path])
+            self.assertEqual(hits[0]["title"], "NCT00000001")
+
+    def test_trials_input_limits(self):
+        args = ["import", "sample", "--format", "trials"]
+        rows = [self.study(i) for i in range(1, 1001)]
+        self.assertEqual(self.cli(*args, doc={"studies": rows})["studies"], 1000)
+        self.cli(*args, doc={"studies": rows + [self.study(1001)]}, ok=False)
+        study = self.study()
+        field = study["protocolSection"]["conditionsModule"]["conditions"]
+        field[:] = ["example"] * 19992  # Eight other fields in the fixture.
+        self.assertEqual(self.cli(*args, doc=study)["indexed"], 20000)
+        field.append("overflow")
+        self.cli(*args, doc=study, ok=False)
+
     def test_trials_reject_batch(self):
         args = ["import", "public", "--format", "trials"]
         prior = self.study()
-        self.cli(*args, doc=prior)
+        digest = self.cli(*args, doc=prior)["input_sha256"]
         invalid = self.study(2)
         invalid["protocolSection"]["statusModule"]["lastUpdatePostDateStruct"]["date"] = "2025-02-29"
         bad_id = self.study(2)
         bad_id["protocolSection"]["identificationModule"]["nctId"] = "NCT00000002?secretvalue"
-        for bad in ({"studies": [prior, prior]}, {"studies": [prior, invalid]}, bad_id,
+        for bad in ({"studies": [prior, prior]}, {"studies": [self.study(3), invalid]}, bad_id,
                     dict(prior, studies=[prior]), {"studies": []}, self.study(3, ""), self.study(0),
                     dict(prior, error="secretvalue"), {"studies": [prior], "totalCount": 1, "nextPageToken": "a"},
-                    {"studies": [prior], "nextPageToken": []}, b'{"studies":[],"studies":[]}'):
+                    dict(prior, hasResults=1), dict(prior, resultsSection=[]), self.study(4, "Ac\ud800me"),
+                    {"studies": [prior], "nextPageToken": []},
+                    b'{"studies":[],"studies":[' + json.dumps(prior).encode() + b']}'):
             self.cli(*args, doc=bad, ok=False)
-        self.assertEqual(len(self.cli("search", "Example", "--local")["hits"]), 1)
+            hit, = self.cli("search", "Example", "--local")["hits"]
+            self.assertEqual(hit["input_sha256"], digest)
+            self.assertEqual(hit["url"], "https://clinicaltrials.gov/study/NCT00000001")
 
     def test_citations_and_literal_query(self):
         self.cli("add", "lecture", doc=clip)

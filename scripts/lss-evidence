@@ -288,6 +288,8 @@ SPONSOR = "/protocolSection/sponsorCollaboratorsModule/leadSponsor/name"
 
 
 def trial_fields(protocol, status):
+    yield "/identificationModule/nctId", protocol["identificationModule"]["nctId"]
+    yield "/statusModule/lastUpdatePostDateStruct/date", status["lastUpdatePostDateStruct"]["date"]
     yield "/identificationModule/briefTitle", protocol["identificationModule"]["briefTitle"]
     yield "/sponsorCollaboratorsModule/leadSponsor/name", protocol["sponsorCollaboratorsModule"]["leadSponsor"]["name"]
     if "overallStatus" in status:
@@ -331,6 +333,8 @@ def trial_rows(raw, result):
         require(type(study) is dict and study.keys() <= {
             "protocolSection", "resultsSection", "annotationSection", "documentSection", "derivedSection", "hasResults"
         })
+        for key, section in study.items():
+            require(type(section) is (bool if key == "hasResults" else dict))
         protocol = study["protocolSection"]
         nct = protocol["identificationModule"]["nctId"]
         require(re.fullmatch(r"NCT[0-9]{8}", nct) and nct != "NCT00000000" and nct not in seen)
@@ -340,10 +344,12 @@ def trial_rows(raw, result):
         require(date.fromisoformat(posted).isoformat() == posted)
         # Each field has its own FTS row. Never copy sponsor names across unrelated fields.
         for path, value in trial_fields(protocol, status):
+            require(isinstance(value, str))
+            value.encode("utf-8")  # Reject unpaired surrogates before printable() removes them.
             text = clean(" ".join(printable(value).split()))
             require(text)
             locator = f"/protocolSection{path} {posted} {stamp} {digest}"
-            yield nct, text, locator, "https://clinicaltrials.gov/study/" + nct
+            yield "", text, locator, "https://clinicaltrials.gov/study/" + nct
 
 
 def local_rows(raw, fmt):
@@ -618,7 +624,8 @@ def lookup(db, args, query):
         )
         if args.local and source == "trials":
             pointer, posted, stamp, digest = locator.split()
-            hits[-1].update(locator=pointer, last_update_posted=posted, imported_at=stamp, input_sha256=digest)
+            hits[-1].update(title=url.rsplit("/", 1)[-1], locator=pointer, last_update_posted=posted,
+                            imported_at=stamp, input_sha256=digest)
         if args.local and source == "pages":
             hits[-1]["page_ref"] = page_ref(key, page_row(db, key))
         # Reserve room for continuation before committing the row. The
