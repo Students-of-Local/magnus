@@ -2024,6 +2024,47 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   for(const extra of [{expect:true},{bad:1},{identity:"~bad"},{required:["/x","/x"]},{split:"/s",splits:["x","x"]},
       {splits:["x"]},{identity:"/"+"x".repeat(8192)}]) check({...key,...extra},[{id:1}],2);
   check({...key,format:"csv"},"id,id\nA,B\n",2);
+  // A distinct count alone cannot catch a substitution.
+  const ids = {...key, expect:2, manifest:{rows:2}};
+  assert.equal(check({...key,expect:2},[{id:1},{id:3}],0).manifest,undefined);
+  const swapped = check(ids,[1,2,{id:1},{id:3}],1);
+  assert.equal(swapped.count_mismatch,false);
+  assert.deepEqual(swapped.manifest,{expected:2,matched:1,missing:1,underfilled:0,minimum:1,
+    missing_examples:[2],underfilled_examples:[],unexpected_rows:1,unexpected_examples:[2],
+    invalid_rows:0,invalid_examples:[]});
+  check(ids,[1,"1",{id:"1"},{id:1}],0);
+  check({...ids,format:"csv"},'"01"\n"02"\nid\n02\n01\n',0);
+  check({...ids,format:"tsv"},'"01"\n"02"\nid\tx\n01\tA\n02\tB\n',0);
+  const quotas = {...key,manifest:{rows:3,field:"/data/a~1b/0",minimum:2}};
+  const tagged = (id,label) => ({id,data:{"a/b":[label]}});
+  const wanted = ["SENTINEL",1,"1"];
+  const complete = wanted.flatMap((v,i)=>[tagged(i,v),tagged(i+3,v)]);
+  assert.equal(check(quotas,[...wanted,...complete],0).manifest.matched,3);
+  const report = check(quotas,[...wanted,tagged(1,1),tagged(2,1),tagged(3,"1"),tagged(3,"1"),
+    tagged(1,"SENTINEL"),tagged(4,null),tagged(4,"SENTINEL"),tagged(false,"1"),tagged(2,"other")],1);
+  assert.equal(report.duplicate_rows,4);
+  assert.deepEqual(report.manifest,{expected:3,matched:1,missing:1,underfilled:1,minimum:2,
+    missing_examples:[1],underfilled_examples:[[3,1]],unexpected_rows:1,unexpected_examples:[9],
+    invalid_rows:1,invalid_examples:[6]});
+  const many = check({...key,manifest:{rows:9}},[...Array.from({length:9},(_,i)=>i),
+    ...Array.from({length:9},(_,i)=>({id:i+10}))],1).manifest;
+  assert.deepEqual(many.missing_examples,[1,2,3,4,5]);
+  assert.deepEqual(many.unexpected_examples,[1,2,3,4,5]);
+  for(const manifest of [null,{}, {rows:true},{rows:0},{rows:250001},{rows:2,field:1},
+    {rows:2,field:"bad"},{rows:2,extra:true},...[true,0,-1,1.5,250001].map(minimum=>({rows:2,minimum}))])
+    check({...key,manifest},[1,2,{id:1}],2);
+  for(const v of [true,false,null,1.5,{}," ",[],1]) check(ids,[1,v,{id:1}],2);
+  for(const raw of ['1\n','1\n2','1\n"\\uD800"\n{"id":1}\n','1\n2\n{"id":1}\n{']) check(ids,raw,2);
+  const wide = "é".repeat(2046)+"a";
+  check(ids,[wide,1,{id:wide},{id:1}],0);
+  check(ids,[wide+"b",1,{id:1}],2);
+  // 4,096 distinct lines at 4,096 bytes each. Shift one byte between lines
+  // to ensure the total cap is checked independently of the per-line cap.
+  const full = Array.from({length:4096},(_,i)=>JSON.stringify(String(i).padStart(4093,"x"))+"\n").join("");
+  assert.equal(Buffer.byteLength(full),16*1024*1024);
+  const bulk = {...key,manifest:{rows:4096}};
+  assert.equal(check(bulk,full+'{"id":1}\n',1).manifest.missing,4096);
+  check({...key,manifest:{rows:4097}},full.slice(0,-1-2)+'"\n0\n{"id":1}\n',2);
   assert.deepEqual(readdirSync(root),["ms"]);
 });
 

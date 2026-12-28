@@ -37,6 +37,30 @@ ms collect study/papers.jsonl --source crossref --rows /message/items \
 
 Use --format jsonl for multiple pages with one compact response per line. The same [JSON Pointer](https://www.rfc-editor.org/rfc/rfc6901.html) applies to each page. Fields start at each selected row. Use ~1 for a slash and ~0 for a tilde. A missing path fails the whole batch. A present null stays null. Use at most 64 distinct field names, each up to 64 ASCII letters, digits or underscores, starting with a letter or underscore.
 
+### Collect candidates from two catalogs
+
+Search each catalog separately for a public topic. Keep the full hit, including its link and metadata, and a receipt for each file. Run this in Bash after creating the private `study` directory above.
+
+```bash
+(
+  set -euo pipefail
+  mkdir -m 700 study/traffic
+  cd study/traffic
+  for catalog in hf:datasets datacite; do
+    label=${catalog%%:*}
+    ms search --no-cache --sources "builtin:$catalog" --json -- "traffic" |
+      ms collect "$label.jsonl" --source "$label" --rows /hits > "$label.receipt"
+    python3 -c 'import json, sys; sys.exit(int(json.load(sys.stdin)["partial"]))' < "$label.receipt"
+  done
+  {
+    printf '%s\n' '{"identity":"/data/url","required":["/data/title"],"manifest":{"rows":2,"field":"/source","minimum":5}}' '"hf"' '"datacite"'
+    cat hf.jsonl datacite.jsonl
+  } | ms local coverage
+)
+```
+
+This stops on a failed search, failed collection or partial receipt. The [coverage report](#which-items-still-need-evidence) checks for five distinct URLs from each catalog and flags repeated URLs across both files. Inspect the titles, versions and licenses before deciding which datasets to use. Two different links can still describe the same data.
+
 ## Search an export without an index
 
 For a simulation log, a historical register or a statement you exported yourself, run `ms local table` with Python 3.11 or newer. Pipe a JSON request line followed by a UTF-8 table. The tool reads a blocking stream once, offline. No account connection or database is required.
@@ -71,12 +95,36 @@ printf '%s\n' '{"format":"csv","identity":"/id","group":"/series","split":"/part
 ```
 
 - Exit 0 means the configured checks passed. Exit 1 means inspect the report. Exit 2 rejects the input without returning a partial report.
-- `expect` counts distinct identities. Every repeat after the first adds to `duplicate_rows`. Equal totals can hide substitutions. Check your original manifest separately.
+- `expect` counts distinct identities. Every repeat after the first adds to `duplicate_rows`. Equal totals can hide substitutions. Use a manifest to catch a missing ID even when another ID takes its place.
 - `splits` and `group` require `split`. The report lists row counts in requested split order and flags missing or unexpected splits. Each identity or group appearing in multiple splits counts once. Examples are the first five pairs of one-based record numbers, excluding the request and table header.
 - Use JSON Pointers. String IDs and integers are distinct. Strings match exactly. Table cells are strings. IDs, groups and split names cannot be blank. Split names must be strings. Required fields reject missing, null, blank and empty containers. Zero and false are valid labels.
 - Raw JSONL checks also flag a top-level `partial: true`, failed pages or diagnostics and incomplete crawl coverage. The tool compares declared values. It does not open assets, verify labels or detect near duplicates.
 - Supply at most 8 KiB for the request including newline, 12 required fields, 64 expected splits, 1,024 total splits, 512 bytes per split name and 250,000 records of up to 1 MiB each within 1 GiB. One JSON object per line is the default. Use `format` for CSV or TSV. Check all partitions together to detect overlap across files.
 - No field values or digests appear in the report. Use a private pipe for real requests. The reader keeps counts and fingerprints in memory and writes no dataset or index.
+
+### Which items still need evidence?
+
+A collection can have 300 rows and still miss a model or year. Give `ms local coverage` a manifest of expected values. Each value goes on its own line before the data, encoded as a JSON string or integer. Use the exact type in the records. CSV and TSV cells are strings.
+
+This example asks for two distinct documents per model. The first model has enough. The second needs one more and the third has none.
+
+```bash
+printf '%s\n' '{"format":"csv","identity":"/doc","manifest":{"rows":3,"field":"/model","minimum":2}}' \
+  '"A"' '"B"' '"C"' 'doc,model' '01,A' '02,A' '03,B' | ms local coverage
+```
+
+Expect exit 1. The report shows `matched: 1`, `underfilled_examples: [[2,1]]` and `missing_examples: [3]`. Use those manifest line numbers to plan the next search. The report contains no labels or hashes.
+
+To check IDs in a collected file, omit `field` and `minimum`. They default to the identity pointer and one record. With the two books collected above, this returns exit 0.
+
+```bash
+{ printf '%s\n' '{"identity":"/data/id","manifest":{"rows":2}}' '"001"' '"002"'; cat study/books.jsonl; } | ms local coverage
+```
+
+- Supply 1 to 250,000 distinct, nonblank strings or integers. Each manifest line must end in LF. The 4,096-byte line limit and 16 MiB manifest limit include line endings. Give the exact number of manifest lines in `rows`. Data starts on the next line.
+- `minimum` is an integer from 1 to 250,000. Only the first row for a valid identity can contribute, even if that row has no usable label. Duplicates still fail the check. Every expected value is matched, missing (zero) or underfilled (positive but below minimum).
+- `unexpected_rows` counts rows with a valid value outside the manifest. `invalid_rows` counts rows with a missing or unusable value. Both include repeats. Each example list stops at five. Missing and underfilled examples refer to the manifest. Unexpected and invalid examples refer to data records, excluding any header. Both start at 1.
+- An uncovered value, unexpected value or invalid field gives exit 1. A malformed manifest gives exit 2. The check measures coverage of the supplied list. Verify the list and inspect the underlying evidence before drawing conclusions.
 
 ## Check coverage before using the file
 
