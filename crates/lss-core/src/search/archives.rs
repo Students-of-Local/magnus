@@ -90,6 +90,10 @@ pub fn parse_wikileaks_html(html: &str, limit: usize) -> Vec<SearchHit> {
 // Only expose known renditions. Catalogs also list thumbnails, processing logs
 // and restricted derivatives. Never infer a plain PDF from an encrypted label.
 pub(super) fn add_formats(doc: &Value, meta: &mut BTreeMap<String, Value>) {
+    catalog_formats(doc, meta, false)
+}
+
+fn catalog_formats(doc: &Value, meta: &mut BTreeMap<String, Value>, torrents: bool) {
     let Some(raw) = doc.get("format") else {
         return;
     };
@@ -105,6 +109,7 @@ pub(super) fn add_formats(doc: &Value, meta: &mut BTreeMap<String, Value>) {
         let ext = match label.trim().to_ascii_lowercase().as_str() {
             "pdf" | "text pdf" | "image pdf" | "additional text pdf" => "pdf",
             "epub" => "epub",
+            "archive bittorrent" if torrents => "torrent",
             "mobi" => "mobi",
             "text" | "djvutxt" => "txt",
             "mp3" | "vbr mp3" | "64kbps mp3" | "128kbps mp3" => "mp3",
@@ -190,10 +195,119 @@ pub async fn search_internet_archive(
         source_name: "archive.org".to_string(),
         message: e.to_string(),
     })?;
-    Ok(parse_catalog(&val, limit))
+    Ok(parse_catalog(&val, limit, false))
 }
 
-fn parse_catalog(val: &Value, limit: usize) -> Vec<SearchHit> {
+/// Restrict discovery at the catalog, then confirm each item independently.
+/// An item title, description or extension alone is never torrent evidence.
+pub(super) fn torrent_url(query: &str, limit: usize) -> Result<String> {
+    let clean = super::assets::sanitize_archive_query(query);
+    let terms = clean
+        .split_whitespace()
+        .map(|term| format!(r#""{term}""#))
+        .collect::<Vec<_>>();
+    if terms.is_empty() || terms.len() > 24 || query.len() > 512 {
+        return Err(LssError::InvalidArgument {
+            field: "query".into(),
+            message: "Use 1 to 24 archive search terms within 512 bytes.".into(),
+        });
+    }
+    Ok(catalog_url(
+        &format!(
+            r#"({}) AND format:"Archive BitTorrent""#,
+            terms.join(" AND ")
+        ),
+        limit,
+        false,
+    ))
+}
+
+pub(super) fn torrent_results(
+    response: crate::http::FetchedBody,
+    request_url: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    let invalid = || LssError::Upstream {
+        provider: "archive.org".into(),
+        message: "Torrent catalog unavailable or malformed".into(),
+    };
+    if response.status != 200 || response.final_url != request_url {
+        return Err(invalid());
+    }
+    let value: Value = serde_json::from_slice(&response.bytes).map_err(|_| invalid())?;
+    if value.get("error").is_some() || !value["response"]["docs"].is_array() {
+        return Err(invalid());
+    }
+    Ok(parse_catalog(&value, 30, true)
+        .into_iter()
+        .filter(|hit| {
+            let Some(id) = hit.url.strip_prefix("https://archive.org/details/") else {
+                return false;
+            };
+            (1..=100).contains(&id.len())
+                && id.as_bytes()[0].is_ascii_alphanumeric()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && hit
+                    .meta
+                    .get("file_formats")
+                    .and_then(Value::as_array)
+                    .is_some_and(|formats| formats.iter().any(|s| s == "torrent"))
+        })
+        .take(limit.min(30))
+        .collect())
+}
+
+#[test]
+fn torrent_search_confirms_catalog_labels_and_preserves_item_links() {
+    use super::operators::ParsedQuery;
+    for op in ["filetype:torrent", "ext:TORRENT"] {
+        let q = ParsedQuery::parse(&format!("NASA Apollo {op}"), &[], &[], None);
+        assert_eq!(q.filetype.as_deref(), Some("torrent"));
+        let url = torrent_url(&q.clean_query, 80).unwrap();
+        let request = url::Url::parse(&url).unwrap();
+        let pairs = request.query_pairs().collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            pairs["q"],
+            r#"("NASA" AND "Apollo") AND format:"Archive BitTorrent""#
+        );
+        assert_eq!(pairs["rows"], "30");
+        let docs = serde_json::json!({"response":{"docs":[
+            {"identifier":"a.torrent","title":"[torrent]","format":"Archive BitTorrent Index"},
+            {"identifier":"b","title":"torrent"},
+            {"identifier":"../unsafe","format":"Archive BitTorrent"},
+            {"identifier":"apollo","format":["Metadata","Archive BitTorrent","Archive BitTorrent"]},
+            {"identifier":"other","format":"Archive BitTorrent"}
+        ]}});
+        let fetch = |v: &Value| crate::http::FetchedBody {
+            status: 200,
+            final_url: url.clone(),
+            content_type: "application/json".into(),
+            bytes: v.to_string().into_bytes(),
+        };
+        let mut redirected = fetch(&docs);
+        redirected.final_url = catalog_url("unrelated", 1, false);
+        assert!(torrent_results(redirected, &url, 1).is_err());
+        let hits = torrent_results(fetch(&docs), &url, 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://archive.org/details/apollo");
+        assert_eq!(hits[0].meta["file_formats"], serde_json::json!(["torrent"]));
+        assert!(q.matches_hit(&hits[0]));
+        assert!(torrent_results(fetch(&Value::Null), &url, 5).is_err());
+    }
+    let url = torrent_url(r#"Mars") OR *:* &rows=999"#, 2).unwrap();
+    let request = url::Url::parse(&url).unwrap();
+    let pairs = request.query_pairs().collect::<BTreeMap<_, _>>();
+    assert_eq!(pairs["rows"], "2");
+    assert_eq!(
+        pairs["q"],
+        r#"("Mars" AND "or" AND "rows=999") AND format:"Archive BitTorrent""#
+    );
+    assert!(torrent_url("?!", 4).is_err());
+}
+
+fn parse_catalog(val: &Value, limit: usize, torrents: bool) -> Vec<SearchHit> {
     let mut hits = Vec::new();
     if let Some(docs) = val
         .get("response")
@@ -211,7 +325,7 @@ fn parse_catalog(val: &Value, limit: usize) -> Vec<SearchHit> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("texts");
             let mut meta = BTreeMap::new();
-            add_formats(doc, &mut meta);
+            catalog_formats(doc, &mut meta, torrents);
             meta.insert("mediatype".to_string(), Value::from(mediatype));
             meta.insert(
                 "download_index".to_string(),
@@ -238,16 +352,16 @@ fn parse_catalog(val: &Value, limit: usize) -> Vec<SearchHit> {
 fn file_formats_match_books_by_catalog_evidence() {
     for count in [127, 128] {
         let mut formats = vec!["Metadata"; count];
-        formats.push("EPUB");
+        formats.extend(["EPUB", "Archive BitTorrent"]);
         let mut meta = BTreeMap::new();
         add_formats(&serde_json::json!({"format":formats}), &mut meta);
         assert_eq!(meta["file_formats"], serde_json::json!(["epub"]));
     }
     let page = serde_json::json!({"response":{"docs":[
-        {"identifier":"atlas", "format":["Text PDF", "EPUB", "Image PDF", "OCR Page Index"]},
+        {"identifier":"atlas", "format":["Text PDF", "EPUB", "Image PDF", "OCR Page Index", "Archive BitTorrent"]},
         {"identifier":"manual.pdf", "format":["ACS Encrypted PDF","Item Tile"]},
     ]}});
-    let hits = parse_catalog(&page, 2);
+    let hits = parse_catalog(&page, 2, false);
     let q = super::operators::ParsedQuery::parse("atlas filetype:pdf", &[], &[], None);
     assert_eq!(
         hits[0].meta["file_formats"],
