@@ -24,7 +24,7 @@ ms local preserve copies verify "$pin"
 
 Keep the successful JSON receipt separately with the URL, passage or page number and capture time. The UTC check time records a local operation. A matching digest detects changed bytes but cannot authenticate a publisher, date or claim. Keep a second verified copy on independent storage. The store is unencrypted. Treat every saved object as untrusted.
 
-To search a supported scrape after the source disappears, run these commands in the checkout. Use a new index for this example. The blob remains an ordinary file even without Magnus. To restore, copy the verified blob to a fresh filename and check the copy against the same digest.
+To search a supported scrape after the source disappears, run these commands in the checkout. Use a new index for this example. Each blob is an ordinary file you can read with other tools. To restore, copy the verified blob to a fresh filename and check the copy against the same digest.
 
 ~~~sh
 ms local preserve copies verify "$pin" &&
