@@ -1801,6 +1801,7 @@ test("local table returns only requested cells and checks the whole export", asy
   const header = "id,t,y,x,kind,note\n";
   const observations = header +
     "start,2025-12-31T19:00-05:00,0,-179.9,station,SENTINEL\n" +
+    "early,2026-01-01T05:29:59.999999+05:30,0,-179.9,station,SENTINEL\n" +
     "omit,2026-01-01 06:29:59.999999+05:30,0,179.9,station,SENTINEL\n" +
     "end,2026-01-01T01:00Z,0,179.9,station,SENTINEL\n" +
     "far,2026-01-01T00:00Z,0,179.6,station,SENTINEL\n" +
@@ -1809,7 +1810,7 @@ test("local table returns only requested cells and checks the whole export", asy
     "naive,2026-01-01T00:00,0,179.9,station,SENTINEL\n";
   const hits = run(request,observations);
   assert.deepEqual(hits.hits,[{start:2,end:2,values:{id:"start"}}]);
-  assert.deepEqual([hits.rows,hits.matched,hits.omitted,hits.invalid_rows],[7,2,1,2]);
+  assert.deepEqual([hits.rows,hits.matched,hits.omitted,hits.invalid_rows],[8,2,1,2]);
   const utc = {...time,zone:"UTC"};
   assert.equal(run({...request,time:utc},observations).matched,3);
   const badTimes = ["-00:00","+00:60","+24:00","z",":00.0000001Z",":60Z"].map(
@@ -1827,20 +1828,25 @@ test("local table returns only requested cells and checks the whole export", asy
   assert.deepEqual(around.hits.map(h=>h.values.x),["0.999999","1"]);
   assert.equal(around.invalid_rows,5);
   assert.equal(run({select:["y"],near:{...near,center:[90,-180],km:1e-15}},"y,x\n90,20\n").matched,1);
+  const north = run({select:["y"],near:{...near,center:[60,0],km:60}},"y,x\n60.5,0\n61,0\n60,1\n60,1.1\n");
+  assert.deepEqual(north.hits.map(h=>h.start),[2,4]);
+  const far = run({select:["x"],near:{...near,center:[0,0],km:20015.114437}},"y,x\n0,179.9999999\n0,180\n");
+  assert.deepEqual(far.hits.map(h=>h.values.x),["179.9999999"]);
   const wall = {column:"t",since:"2026-01-01T00:00Z",before:"2027-01-01T00:00Z",zone:"America/New_York"};
   const transitions = "t\n2026-03-08T02:30\n2026-11-01T01:30\n2026-11-01T01:30-04:00\n2026-11-01T01:30-05:00\n2026-01-01T00:00\n";
   if (spawnSync("python3",["-I","-c","from zoneinfo import ZoneInfo; ZoneInfo('America/New_York')"]).status===0) {
     const local = run({select:["t"],time:wall},transitions);
     assert.deepEqual(local.hits.map(h=>h.start),[4,5,6]);
     assert.equal(local.invalid_rows,2);
-    const boundary = run({select:["t"],time:{...time,zone:wall.zone}},"t\n2025-12-31T19:00\n2026-01-01T00:00\n");
-    assert.deepEqual(boundary.hits.map(h=>h.start),[2]);
+    const boundary = run({select:["t"],time:{...time,zone:wall.zone}},"t\n2025-12-31T19:00\n2026-01-01T00:00\n2026-01-01T00:01+00:00\n");
+    assert.deepEqual(boundary.hits.map(h=>h.start),[2,4]);
   }
   // Simulate a Python runtime with no system tzdb or third-party packages.
   const cwd = path.resolve(here, "../../../crates/lss-cli/src");
   const isolated = `
 import pathlib, subprocess, sys, zoneinfo
 zoneinfo.reset_tzpath(())
+zoneinfo.available_timezones = lambda: {"SENTINEL"}
 source = pathlib.Path("local/dataset.py").read_text("utf8")
 start = pathlib.Path("local.rs").read_text("utf8").split('const START: &str = r#"')[1].split('"#;')[0]
 args = ["python3", "-I", "-c", start, source.replace("\\n", "\\r\\n"), "table", "--help"]
@@ -1848,10 +1854,11 @@ assert len(subprocess.list2cmdline(args).encode("utf-16-le")) // 2 + 1 <= 32000
 sys.argv = ["lss local table"]
 exec(source)
 `;
-  for (const [zone,expected] of [[wall.zone,2],["UTC",0]]) {
+  for (const [zone,expected] of [[wall.zone,2],["SENTINEL",2],["UTC",0]]) {
     const input = JSON.stringify({select:["t"],time:{...wall,zone}})+"\n"+transitions;
     const p = spawnSync("python3",["-I","-S","-c",isolated],{cwd,input,encoding:"utf8"});
     assert.equal(p.status,expected,p.stderr);
+    assert.doesNotMatch(p.stdout+p.stderr,/SENTINEL/);
     if (expected) assert.match(JSON.parse(p.stdout).error,/installed IANA/);
     else assert.equal(JSON.parse(p.stdout).matched,5);
   }

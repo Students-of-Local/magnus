@@ -337,10 +337,14 @@ def time_window(spec, columns):
         name = spec["zone"]
         zone = timezone.utc
         if name != "UTC":
-            from zoneinfo import ZoneInfo, available_timezones
+            from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
+            missing = "Use an installed IANA zone or UTC."
             require(isinstance(name, str) and name not in ("localtime", "posixrules")
-                    and name in available_timezones(), "Use an installed IANA zone or UTC.")
-            zone = ZoneInfo(name)
+                    and name in available_timezones(), missing)
+            try:
+                zone = ZoneInfo(name)
+            except (ZoneInfoNotFoundError, OSError, ValueError):
+                raise Invalid(missing) from None
 
     def check(row):
         stamp = instant(row[index], zone)
@@ -365,7 +369,7 @@ def nearby(spec, columns):
     def cosine(deg):
         return 0 if abs(deg) == 90 else math.cos(math.radians(deg))
 
-    scale = cosine(lat)
+    c0, s0 = cosine(lat), math.sin(math.radians(lat))
 
     def check(row):
         a, b = row[y], row[x]
@@ -375,10 +379,13 @@ def nearby(spec, columns):
         if not (-90 <= a <= 90 and -180 <= b <= 180):
             return None
         a, b = float(a), float(b)
-        dy = math.radians(a - lat)
         dx = math.radians(math.remainder(b - lon, 360))
-        h = math.sin(dy / 2)**2 + scale * cosine(a) * math.sin(dx / 2)**2
-        return 2 * 6371.0088 * math.asin(math.sqrt(min(1, h))) <= km
+        # atan2 retains the angular separation even near the opposite point.
+        c, s = cosine(a), math.sin(math.radians(a))
+        east = c * math.sin(dx)
+        north = c0 * s - s0 * c * math.cos(dx)
+        dot = s0 * s + c0 * c * math.cos(dx)
+        return 6371.0088 * math.atan2(math.hypot(east, north), dot) <= km
     return check
 
 
