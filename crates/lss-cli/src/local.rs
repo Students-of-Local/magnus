@@ -37,7 +37,7 @@ pub enum Tool {
     Math,
     /// Offline GPS. Use index, index-geojson, index-gpx or index-kml, then find or stream. Also roads/route and trails/trail.
     Places,
-    /// Compare publisher claims, hosting hints and declared dependencies from JSON stdin.
+    /// Compare site claims, inspect --history SHA256 or verify and --copy SHA256 DEST from stdin.
     Provenance,
     /// Search alternate handwriting readings of the same scan on stdin.
     Readings,
