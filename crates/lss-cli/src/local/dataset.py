@@ -172,80 +172,12 @@ def encode(value):
     return encoder.encode(value).encode()
 
 
-def projection(record, fields):
-    require(isinstance(record, dict), "Each record must be an object.")
-    if fields:
-        # Bound repeated projections of the same large value before joining them.
-        parts = []
-        size = 0
-        for key, path in sorted(fields.items()):
-            part = encode(key) + b":" + encode(select(record, path))
-            size += len(part)
-            require(size <= 4 * MIB, "Projected record too large.")
-            parts.append(part)
-        data = b"{" + b",".join(parts) + b"}"
-    else:
-        data = encode(record)
-    require(len(data) <= 4 * MIB, "Projected record too large.")
-    return data
-
-
-def write(args, out):
-    source = Input()
-    digest = hashlib.sha256()
-    seen = set()
-    count = written = size = 0
-    meta = dict(source=args.source, license_claim=args.license, untrusted_source=True, safety_notice=NOTICE)
-    for count, record in enumerate(source.records(args), 1):
-        require(count <= 1_000_000, "Split the input into smaller batches.")
-        data = projection(record, args.field)
-        key = hashlib.sha256(data).digest()
-        if args.dedupe:
-            if key in seen:
-                continue
-            seen.add(key)
-        meta.update(record=count, sha256=key.hex())
-        line = encode(meta)[:-1] + b',"data":' + data + b"}\n"
-        size += len(line)
-        require(size <= 2048 * MIB, "Output too large. Split the source.")
-        out.write(line)
-        digest.update(line)
-        written += 1
-    require(count and args.expect in (None, count), "Empty input or unexpected record count.")
-    return dict(read=count, written=written, duplicates_removed=count - written, partial=source.partial,
-                input_sha256=source.digest.hexdigest(), output_sha256=digest.hexdigest(), safety_notice=NOTICE)
-
-
-def collect(args):
-    require(os.name == "posix", "Collection requires a private Unix directory.")
-    require(sys.version_info >= (3, 11), "Collection requires Python 3.11 or newer.")
-    require(os.get_blocking(sys.stdin.fileno()), "Supply a blocking input stream.")
-    parent, name = os.path.split(args.output)
-    directory = os.open(parent or ".", os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW)
-    try:
-        mode = os.fstat(directory)
-        require(mode.st_uid == os.getuid() and not mode.st_mode & 0o077, "Use a private directory with mode 0700.")
-        temp = ".collect-" + secrets.token_hex(16)
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
-        try:
-            with os.fdopen(fd, "wb") as out:
-                receipt = write(args, out)
-                out.flush()
-                os.fsync(out.fileno())
-            os.link(temp, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
-            return receipt
-        finally:
-            os.unlink(temp, dir_fd=directory)
-    finally:
-        os.close(directory)
-
-
-
 MAX_REPLY = 16 * 1024
 DECIMAL = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]{1,4})?")
 TABLE_HELP = """Pipe a JSON line, then CSV or TSV with a header.
 {"schema":true}
 {"select":["date","label"],"where":[["amount","gt","2.50"]],"limit":10}
+Use civil for mixed Julian and Gregorian dates.
 Use format "tsv" for tabs. All filters must match. Use is, contains, lt, le, gt, ge,
 eq, since or before with string operands. See docs/datasets.md for limits."""
 
@@ -262,24 +194,14 @@ def normalized(text):
     return unicodedata.normalize("NFC", unicodedata.normalize("NFD", text).casefold())
 
 
-def typed(value, op):
-    if op in ("before", "since"):
-        if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
-            try:
-                return date.fromisoformat(value)
-            except ValueError:
-                return None
-    elif len(value) <= 128 and DECIMAL.fullmatch(value):
-        return Decimal(value)
-    return None
-
-
 def predicate(condition, columns):
     msg = "Use [column, operator, string] for each filter."
     require(isinstance(condition, list) and len(condition) == 3 and
-            all(isinstance(s, str) for s in condition), msg)
+            all(isinstance(s, str) for s in condition[:2]), msg)
     name, op, value = condition
-    require(name in columns and len(value) <= 512, msg)
+    if op == "civil" and name in columns:
+        return civil(columns[name], value, columns)
+    require(name in columns and isinstance(value, str) and len(value) <= 512, msg)
     i = columns[name]
     if op == "is":
         return lambda row: row[i] == value

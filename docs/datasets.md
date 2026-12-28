@@ -79,6 +79,23 @@ The second response finds run `008` on line 3. Lines start at the header and exc
 - The JSON line can be up to 8 KiB including LF. Use up to 12 filters with operands of at most 512 characters. Supply up to 256 printable column names without surrounding whitespace or case-insensitive duplicates. Column names and text checked by `contains` can have up to 256 consecutive Unicode marks. The limit is 1 GiB, one million data rows and 1 MiB per logical record. A malformed row fails the entire search.
 - `limit` defaults to 10 and accepts 1 to 50. Replies fit 16 KiB. A row too large for the remaining space is skipped so a later match can fit. Check `matched` and `omitted` for rows beyond the limit or too large to return. Select fewer fields if necessary. Cells are untrusted strings and can contain formulas or private information. Review selected columns before sharing them or opening them in a spreadsheet.
 
+### Compare dates recorded on different calendars
+
+To search both dates for the same day in [the Petrograd account](https://tile.loc.gov/storage-services/master/gmd/gmd7/g7001/g7001s/2017588308.pdf#page=6), label each source and keep its original date and place. Both example rows match.
+
+```bash
+ms local table <<'END'
+{"select":["date","style","place"],"where":[["date","civil",{"calendar_column":"style","since":"1917-11-07","before":"1917-11-08"}]]}
+date,style,place
+1917-10-25,Julian,Petrograd
+1917-11-07,Gregorian,Petrograd
+END
+```
+
+Use a separate calendar column containing `julian` or `gregorian` (ASCII, any case). Use exact `YYYY-MM-DD` dates. The required Gregorian lower bound includes that day. The optional upper bound excludes it. Invalid dates, unknown styles and conversions outside Gregorian years 0001 through 9999 count once per row in `invalid_rows`, even when another condition fails.
+
+This compares civil days. It uses each calendar's rules across all years with January 1 as New Year. Check the source for local calendar changes, double dates and years starting in another month. Keep uncertain dates and their original wording in separate fields. A place alone cannot establish the calendar or an exact instant.
+
 ## Check dataset gaps offline
 
 Pipe a request line followed by your records. To check a collected file, point into its `data` field. Read the original collection receipt first. Set `source_partial` to its `partial` value because the receipt sits outside the rows.

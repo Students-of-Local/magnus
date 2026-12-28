@@ -1795,6 +1795,46 @@ test("local table returns only requested cells and checks the whole export", asy
     }
     return b;
   };
+  const day = {calendar_column:"style",since:"1917-11-07",before:"1917-11-08"};
+  const onDay = (range, more = []) => ({
+    select:["date","style","place"],where:[["date","civil",range],...more]
+  });
+  const register = "date,style,place,note\n" +
+    "1917-10-25,Julian,Petrograd,SENTINEL\n1917-11-07,Gregorian,Petrograd,SENTINEL\n" +
+    "1917-10-26,julian,Petrograd,SENTINEL\n1917-11-06,gregorian,Petrograd,SENTINEL\n" +
+    "1917-10-25,unknown,Elsewhere,SENTINEL\n1917-11,gregorian,Elsewhere,SENTINEL\n";
+  for (const format of ["csv","tsv"]) {
+    const data = format === "csv" ? register : register.replaceAll(",", "\t");
+    const result = run({format,...onDay(day,[["place","is","Petrograd"]])},data);
+    assert.deepEqual([result.matched,result.invalid_rows],[2,2]);
+    assert.deepEqual(result.hits.map(h => [h.start,h.values]),[
+      [2,{date:"1917-10-25",style:"Julian",place:"Petrograd"}],
+      [3,{date:"1917-11-07",style:"Gregorian",place:"Petrograd"}],
+    ]);
+  }
+  for (const [old,since,before] of [
+    ["0001-01-03","0001-01-01","0001-01-02"],
+    ["1582-10-04","1582-10-14","1582-10-15"],
+    ["1752-09-02","1752-09-13","1752-09-14"],
+    ["1900-02-29","1900-03-13","1900-03-14"],
+    ["2100-03-01","2100-03-15","2100-03-16"],
+  ]) {
+    const r = run(onDay({...day,since,before}),"date,style,place\n"+old+",julian,A\n");
+    assert.equal(r.matched,1,old);
+  }
+  const edge = run(onDay({calendar_column:"style",since:"9999-12-31"}),
+    "date,style,place\n9999-12-31,gregorian,A\n9999-12-31,julian,B\n0001-01-01,julian,C\n" +
+    "0000-02-29,julian,D\n1900-02-29,gregorian,E\n1901-02-29,julian,F\n1917-11-07,Julıan,G\n");
+  assert.deepEqual([edge.matched,edge.invalid_rows],[1,6]);
+  const paired = run(onDay(day,[["end","civil",day]]),
+    "date,style,place,end\n1917-10-25,julian,A,1917-10-26\nbad,julian,B,bad\n1917-10-24,julian,C,bad\n");
+  assert.deepEqual([paired.matched,paired.invalid_rows],[0,2]);
+  for (const bad of [null, [], "julian", {}, {...day,calendar_column:"Style"},
+      {...day,calendar_column:"date"}, {...day,since:"19171107"}, {...day,since:"1917-02-29"},
+      {...day,before:day.since}, {...day,before:null}, {...day,extra:1}]) {
+    run(onDay(bad),register,true);
+  }
+
   const csv = "\ufeffid,date,name,amount,note\r\n" +
     '0012,2024-02-29,"Cafe\u0301,\r\nSouth",9007199254740993.01,SENTINEL\r\n' +
     '12,2024-02-28,Café,9007199254740993.00,SENTINEL\r\n' +
