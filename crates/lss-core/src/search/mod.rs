@@ -371,7 +371,10 @@ fn reference_limits(source: &str, network: &mut crate::config::NetworkConfig) {
     let cap = if source == discovery::catalogs::CAD {
         // The catalog also applies its tighter cap before each request.
         network.max_body_bytes
-    } else if source == discovery::phase::SOURCE || discovery::terms::selected(source) {
+    } else if source == discovery::phase::SOURCE
+        || discovery::terms::selected(source)
+        || source == discovery::datacite::SOURCE
+    {
         1_000_000
     } else if source == discovery::hub::FILES {
         discovery::hub::BODY_LIMIT
@@ -440,7 +443,8 @@ pub async fn meta_search(
     }
     let terminology = discovery && discovery::terms::selected(&sources[0]);
     let hub_files = discovery && sources[0] == discovery::hub::FILES;
-    if (terminology || hub_files)
+    let datacite = discovery && sources[0] == discovery::datacite::SOURCE;
+    if (terminology || hub_files || datacite)
         && ((hub_files && opts.time_range.is_some())
             || opts.with_highlights
             || opts.rerank_with_liquid
