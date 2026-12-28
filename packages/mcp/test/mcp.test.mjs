@@ -2040,6 +2040,12 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   const wanted = ["SENTINEL",1,"1"];
   const complete = wanted.flatMap((v,i)=>[tagged(i,v),tagged(i+3,v)]);
   assert.equal(check(quotas,[...wanted,...complete],0).manifest.matched,3);
+  for (const [label,reason] of [["other","unexpected"],[undefined,"invalid"]]) {
+    const extra = check(quotas,[...wanted,...complete,label === undefined ? {id:6} : tagged(6,label)],1).manifest;
+    assert.equal(extra.matched,3);
+    assert.equal(extra[reason+"_rows"],1);
+    assert.deepEqual(extra[reason+"_examples"],[7]);
+  }
   const report = check(quotas,[...wanted,tagged(1,1),tagged(2,1),tagged(3,"1"),tagged(3,"1"),
     tagged(1,"SENTINEL"),tagged(4,null),tagged(4,"SENTINEL"),tagged(false,"1"),tagged(2,"other")],1);
   assert.equal(report.duplicate_rows,4);
@@ -2054,7 +2060,8 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
     {rows:2,field:"bad"},{rows:2,extra:true},...[true,0,-1,1.5,250001].map(minimum=>({rows:2,minimum}))])
     check({...key,manifest},[1,2,{id:1}],2);
   for(const v of [true,false,null,1.5,{}," ",[],1]) check(ids,[1,v,{id:1}],2);
-  for(const raw of ['1\n','1\n2','1\n"\\uD800"\n{"id":1}\n','1\n2\n{"id":1}\n{']) check(ids,raw,2);
+  assert.match(check(ids,'1\n2',2).error,/Supply all manifest lines/);
+  for(const raw of ['1\n','1\n"\\uD800"\n{"id":1}\n','1\n2\n{"id":1}\n{']) check(ids,raw,2);
   const wide = "é".repeat(2046)+"a";
   check(ids,[wide,1,{id:wide},{id:1}],0);
   check(ids,[wide+"b",1,{id:1}],2);
