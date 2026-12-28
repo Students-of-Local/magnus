@@ -1849,10 +1849,16 @@ zoneinfo.reset_tzpath(())
 zoneinfo.available_timezones = lambda: {"SENTINEL"}
 source = pathlib.Path("local/dataset.py").read_text("utf8")
 start = pathlib.Path("local.rs").read_text("utf8").split('const START: &str = r#"')[1].split('"#;')[0]
-args = ["python3", "-I", "-c", start, source.replace("\\n", "\\r\\n"), "table", "--help"]
-assert len(subprocess.list2cmdline(args).encode("utf-16-le")) // 2 + 1 <= 32000
+# Windows receives the full concatenated program, including the per-tool prelude.
+def with_prelude(name):
+    return pathlib.Path(f"local/{name}.py").read_text("utf8") + "\\n" + source
+programs = {"table": with_prelude("table_dates"), "dataset": with_prelude("collect"), "coverage": source}
+for tool, program in programs.items():
+    args = ["python3", "-I", "-c", start, program, tool, "--help"]
+    windows = [arg.replace("\\n", "\\r\\n") for arg in args]
+    assert len(subprocess.list2cmdline(windows).encode("utf-16-le")) // 2 + 1 <= 32000, tool
 sys.argv = ["lss local table"]
-exec(source)
+exec(programs["table"])
 `;
   for (const [zone,expected] of [[wall.zone,2],["SENTINEL",2],["UTC",0]]) {
     const input = JSON.stringify({select:["t"],time:{...wall,zone}})+"\n"+transitions;
