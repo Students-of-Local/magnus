@@ -688,6 +688,7 @@ def main():
     if op in TREE_IMPORTS or op in ("index", "index-geojson", "index-gpx", "index-kml", "roads", "trails"):
         return emit(build(path, op))
     require(op in ("find", "stream", "route", "trail", "clues"))
+    require(op != "clues" or os.name == "posix")
     source = sys.stdin.buffer
     while raw := (source.readline(4097) if op == "stream" else source.read(4097)):
         try:

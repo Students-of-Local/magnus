@@ -80,6 +80,14 @@ class PlaceClues(unittest.TestCase):
         self.assertEqual((hit["line"], [s["line"] for s in hit["support"]]), (5, [2, 4]))
         self.find(True, names=["™", "Library"])
 
+    def test_accents_and_distinct_clues(self):
+        self.index("Αθήνα,0,0,,\nLibrary,0,0.01,,\nСофия,0,0.005,,\n")
+        hit, = self.find(names=["Αθηνα", "Library"])["hits"]
+        self.assertEqual(hit["line"], 2)
+        hit, = self.find(names=["Library", "ΑΘΗΝΑ", "Со́фия"])["hits"]
+        self.assertEqual([s["line"] for s in hit["support"]], [2, 4])
+        self.find(True, names=["Αθήνα", "Αθηνα"])
+
     def test_full_name_resolves_nested_clues(self):
         self.index("207 St,0,0,,\nInwood-207 St,0,0.01,,\n"
                    "207 St / Inwood-207 St,0,0.001,,\nInwood-207 St / 207 St,0,0.002,,\n")
@@ -139,10 +147,16 @@ class PlaceClues(unittest.TestCase):
         self.find(True)
 
     def test_anchor_cap(self):
+        self.index("Clock Tower,0,0,,\n"*256)
+        self.assertEqual(self.find()["anchors"], 256)
+        self.db.unlink()
         self.index("Clock Tower,0,0,,\n"*257)
         self.find(True)
 
     def test_visit_cap(self):
+        self.index("Clock Tower,0,0,,\n"*100+"Cafe Nord,0,0,,\n"*900)
+        self.assertEqual(self.find()["total"], 100)
+        self.db.unlink()
         self.index("Clock Tower,0,0,,\n"*100+"Cafe Nord,0,0,,\n"*901)
         self.find(True)
 

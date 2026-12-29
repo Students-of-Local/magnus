@@ -3,15 +3,15 @@
 
 def phrase(text):
     # A vowel sign or virama can distinguish two place names. Only strip
-    # combining accents on Latin letters, never generic mark categories.
+    # combining accents on Latin, Greek and Cyrillic letters.
     chars = []
-    latin = False
+    fold_accents = False
     for c in unicodedata.normalize("NFKD", text).casefold():
         if unicodedata.category(c).startswith("M"):
-            if not (latin and unicodedata.combining(c)):
+            if not (fold_accents and unicodedata.combining(c)):
                 chars.append(c)
         else:
-            latin = unicodedata.name(c, "").startswith("LATIN ")
+            fold_accents = unicodedata.name(c, "").startswith(("LATIN ", "GREEK ", "CYRILLIC "))
             chars.append(c if c.isalnum() else " ")
     return " " + " ".join("".join(chars).split()) + " "
 
