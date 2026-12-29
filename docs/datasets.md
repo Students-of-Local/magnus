@@ -13,6 +13,23 @@ printf 'id,title\n001,"Café, Tokyo"\n002,Atlas\n' |
 
 Read the JSON receipt on stdout. Check the exit status, read and written counts, duplicates_removed and partial. Save the receipt separately. To verify your file, compare its SHA-256 with output_sha256. Compare input_sha256 with the exact original bytes. Each row includes the input record number starting at 1, your source label, license_claim (null by default), an untrusted content warning, the projected data and its sha256.
 
+## Find links in an unfamiliar catalog
+
+You can inventory links without knowing the field names or opening any websites. Run this inside a trusted workspace with the private study directory above.
+
+```bash
+printf '%s\n' '{"manuals":["https://example.org/guide"],"sources":{"v1":"https://example.org/guide"}}' |
+  ms collect study/links.jsonl --source manuals --links
+```
+
+This produces one row with data.url, data.host, data.count of 2 and data.occurrences pointing to /manuals/0 and /sources/v1. Save the original alongside the receipt to reopen those locations. A JSON Pointer of "" means the root value. Add --format jsonl for one JSON document per line, or --format text for one pasted URL per line. Both include 1-based line numbers. Text has no pointers.
+
+Magnus compares exact trimmed URLs, keeps the first appearance order and groups repeated locations. The receipt counts accepted occurrences in read and distinct links in written. Inspect skipped_by_reason and partial before using the inventory. JSON keys are never candidates. Each string value containing http: or https: counts once, even if embedded in prose. Each nonblank text line counts once. Only standalone HTTP(S) URLs with ASCII hostnames or IP literals qualify. Only surrounding ASCII spaces are trimmed. Mixed text, malformed hosts, credentials, controls and backslashes are excluded. No eligible links means no output file.
+
+Queries and fragments are skipped by default. Use --include-query only for reviewed sources, since it preserves the entire address including possible secrets. Location keys containing http:, https:, ?, # or control characters are excluded even then. Paths and other keys can still be sensitive. Keep the inventory private. A link proves neither availability nor safety, authorship or permission to use the data.
+
+Use --links separately from --rows, --field, --expect and --dedupe. Split inputs over 64 nesting levels, 10,000 accepted occurrences, 4,096 UTF-8 bytes per escaped pointer or 2 MiB of pointers in total. URLs over 4,096 bytes are skipped. Existing input limits apply.
+
 ## Collect research records
 
 ```bash

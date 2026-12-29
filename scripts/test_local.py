@@ -732,6 +732,101 @@ def check_collection(d, root, binary, private):
     collect("study", raw, fail=True)
     assert not (root / "absent").exists() and (root/"study").read_bytes() == (root/"copy").read_bytes()
 
+    check_link_inventory(collect, root, binary)
+
+
+def check_link_inventory(collect, root, binary):
+    link = "https://Example.org/manual/v1"
+    other = "https://[::1]:8080/a"
+    raw = json.dumps([{"a/~": [link, other]}, link, link.lower(), {"partial": True}]).encode()
+    result, rows = collect("inventory", raw, "--links")
+    assert (result["read"], result["written"], result["duplicates_removed"], result["skipped"]) == (4, 3, 1, 0)
+    assert result["partial"] and [r["data"]["url"] for r in rows] == [link, other, link.lower()]
+    assert rows[0]["data"] == dict(url=link, host="example.org", count=2,
+                                   occurrences=[{"pointer": "/0/a~1~0/0"}, {"pointer": "/1"}])
+    assert rows[1]["data"]["host"] == "::1"
+    for row in rows:
+        blob = json.dumps(row["data"], sort_keys=True, separators=(",", ":")).encode()
+        assert row["untrusted_source"] and row["sha256"] == hashlib.sha256(blob).hexdigest()
+
+    opts = ("--links", "--format", "jsonl")
+    one = json.dumps(link).encode() + b"\n"
+    two = json.dumps({"where": [link], "nested": {"partial": True}}).encode() + b"\n"
+    receipt, rows = collect("json-lines", one + two, *opts, local=True)
+    assert not receipt["partial"]
+    assert rows[0]["data"]["occurrences"] == [{"line": 1, "pointer": ""}, {"line": 2, "pointer": "/where/0"}]
+    part = b'{"partial":true}\n'
+    for i, data in enumerate((part + two, two + part, one + b'{"pages_failed":1}\n')):
+        assert collect(f"partial-{i}", data, *opts)[0]["partial"]
+
+    private = [link+"?PRIVATE", link+"#PRIVATE", "https://PRIVATE@x.test/"]
+    invalid = ["http:/", "http://", "https://:1", "http://[::1]bad", "http://[bad",
+               "http://x:test", "http://x:65536", "https://x:", "http://x\\path", "http://a..b",
+               "see "+link, link+" "+link, link+" here", "\t"+link, link+"\r", link+"\u200b"]
+    excluded = {"nested": {private[0]: link}, "https:": {"": {"PRIVATE": link}}, "x#PRIVATE": link}
+    mixed = json.dumps([link, *private, *invalid, excluded]).encode()
+    for allow in (False, True):
+        name = f"filtered-{allow}"
+        receipt, rows = collect(name, mixed, "--links", *(["--include-query"] if allow else []))
+        assert receipt["partial"] and receipt["skipped"] == len(invalid) + 6 - 2*allow
+        assert receipt["skipped_by_reason"] == dict(query_or_fragment=2-2*allow,
+                                                     invalid_or_mixed=len(invalid)+1, private_location=3)
+        assert [r["data"]["url"] for r in rows] == [link] + private[:2]*allow
+        assert rows[0]["data"]["count"] == 1 and (root/name).read_bytes().count(b"PRIVATE") == 2*allow
+
+    text = ("  "+link+" \r\n\n"+link+"\n"+link+" "+link+"\n"+link+" prose\n\t"+link+"\nother").encode()
+    receipt, rows = collect("pasted", text, "--links", "--format", "text")
+    assert receipt["skipped"] == 4 and receipt["partial"]
+    assert rows[0]["data"]["occurrences"] == [{"line": 1}, {"line": 3}]
+    for flags in (("--dedupe",), ("--field", "url=/a"), ("--rows", "/hits"),
+                  ("--format", "csv"), ("--expect", "1")):
+        collect("bad", one, "--links", *flags, fail=True)
+    collect("bad", b"{}", "--include-query", fail=True)
+    collect("bad", b"{}", "--format", "text", fail=True)
+    for bad in (one+b"{", one+b'{"a":1,"a":2}', json.dumps(excluded).encode(), b"{}", b""):
+        collect("bad", bad, *opts, fail=True)
+        assert not (root/"bad").exists()
+
+    big = link + "x"*(4096-len(link))
+    assert collect("long", json.dumps([big, big+"x"]).encode(), "--links")[0]["skipped"] == 1
+    for n in (64, 65):
+        collect(f"depth{n}", b"["*n + one + b"]"*n, "--links", fail=n > 64)
+    collect("many", one*10000, *opts)
+    collect("bad", one*10001, *opts, fail=True)
+    # Leading slash, escaped slash, one byte and 2046 two-byte characters.
+    key = "/a"+"é"*2046
+    wide = json.dumps({key: link}, ensure_ascii=False).encode()+b"\n"
+    collect("wide", wide*512, *opts)
+    collect("bad", wide*512+two, *opts, fail=True)
+    collect("bad", json.dumps({key+"b": link}).encode(), *opts, fail=True)
+    assert not (root/"bad").exists()
+
+    # Instrument the interpreter running the actual embedded program.
+    wrapper = root / "audit-python"
+    wrapper.write_text("""#!/bin/sh
+exec "$REAL_PYTHON" -I -c '
+import sys, socket
+def guard(event, args):
+    if event.startswith("socket."):
+        with open("socket-events", "a") as output:
+            print(event, file=output)
+        raise RuntimeError()
+sys.addaudithook(guard)
+try:
+    socket.getaddrinfo("example.invalid", 80)
+except RuntimeError:
+    pass
+assert sys.argv[1:3] == ["-I", "-c"]
+del sys.argv[1:3]
+exec(sys.argv.pop(1))
+' "$@"
+""")
+    wrapper.chmod(0o700)
+    subprocess.run([binary, "collect", "offline", "--source", "study", "--links"], input=mixed,
+                   env=dict(os.environ, LSS_LOCAL_PYTHON=str(wrapper), REAL_PYTHON=sys.executable),
+                   cwd=root, capture_output=True, check=True, timeout=10)
+    assert (root/"socket-events").read_text().splitlines() == ["socket.getaddrinfo"]
+
 
 def check_board(d, root, binary, private):
     def board(data, *options, fail=False):

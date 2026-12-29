@@ -89,6 +89,15 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Book => include_str!("../../../scripts/lss-figures"),
         Tool::Capture => include_str!("local/capture.py"),
         // Embed only the needed definitions to stay within the Windows command line limit.
+        #[cfg(unix)]
+        Tool::Dataset => concat!(
+            include_str!("local/links.py"),
+            "\n",
+            include_str!("local/collect.py"),
+            "\n",
+            include_str!("local/dataset.py")
+        ),
+        #[cfg(not(unix))]
         Tool::Dataset => concat!(
             include_str!("local/collect.py"),
             "\n",
