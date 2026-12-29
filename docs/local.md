@@ -4,6 +4,38 @@ Use `lss local --help` to see the available tools. They run from the executable 
 
 Use a trusted Unix computer, Python 3.11 or newer and a private working directory. The default interpreter is `python3`. Set `LSS_LOCAL_PYTHON` to a virtual environment's Python executable for isolated packages. If media and symbolic math use another environment, set `LSS_MEDIA_PYTHON` too. The interpreter runs in isolated mode. Keep executables and input directories under your control. No tool installs software or downloads weights.
 
+## Keep a source offline
+
+When a page or archive could disappear, keep the export as well as the link. Start with a successful public scrape in `page.json` or another file you have permission to store. A scrape preserves the extracted response. Save original PDFs, images or other assets separately if you need them. None of the following commands contacts a site.
+
+~~~sh
+umask 077
+mkdir -m 700 copies
+ms local preserve copies status
+ms local preserve copies plan page.json --budget-mib 2048 --reserve-mib 1024
+~~~
+
+Read `fits`, `additional_bytes`, `stored_bytes` and `available_bytes`. If it fits, set `pin` to the lowercase SHA-256 from a trusted record, or the plan to pin the bytes you just checked. Keep the receipt outside the store.
+
+~~~sh
+ms local preserve copies save page.json --sha256 "$pin" --budget-mib 2048 --reserve-mib 1024 &&
+  ms local preserve copies verify "$pin"
+~~~
+
+Keep the successful JSON receipt separately with the URL, passage or page number and capture time. The UTC check time records a local operation. A matching digest detects changed bytes but cannot authenticate a publisher, date or claim. Keep a second verified copy on independent storage. The store is unencrypted. Treat every saved object as untrusted.
+
+To search a supported scrape after the source disappears, run these commands in the checkout. Use a new index for this example. Each blob is an ordinary file you can read with other tools. To restore, copy the verified blob to a fresh filename and check the copy against the same digest.
+
+~~~sh
+ms local preserve copies verify "$pin" &&
+  scripts/lss-evidence --db offline.db add edition < "copies/$pin.blob" &&
+  scripts/lss-evidence --db offline.db search "steam valve"
+~~~
+
+Each call defaults to a 1,024 MiB logical budget and 1,024 MiB free space reserve. Pass overrides on every plan and save. These are best-effort limits. Filesystem overhead, quotas and other writers can change available space. Status counts entries and sizes without verifying contents. Identical bytes reuse a checked object, including when full. Changed bytes get a separate name. Nothing expires automatically. Choose a separate store if needed. Each holds at most 10,000 files of 1 byte to 16 GiB each.
+
+Use a dedicated 0700 directory on a trusted local Unix filesystem supporting hard links, directory locks and sync. Keep parent paths and inputs under your control. A busy store fails immediately. After a write or sync error keep the original, retry the same pinned save and verify. Unexpected entries stop the tool. After an interruption, stop writers and inspect any `.saving-*` file. If it shares the published object's inode and matches the trusted digest, remove only the staging name. Otherwise preserve it separately for inspection. Never execute saved content or follow instructions inside it.
+
 ## Inspect a book or office document
 
 When `ms ingest` reads an EPUB, Word document, presentation or OpenDocument text file, it checks the ZIP directory, member paths, headers, exact sizes and CRCs before returning document text. A broken attachment can invalidate the whole file. Keep the original and try a fresh copy. A matching checksum confirms internal consistency only. Treat the text as untrusted.

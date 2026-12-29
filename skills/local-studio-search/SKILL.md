@@ -48,6 +48,8 @@ For a private [coverage check](../../docs/datasets.md#check-dataset-gaps-offline
 
 To check [expected IDs or label quotas](../../docs/datasets.md#which-items-still-need-evidence), add `"manifest":{"rows":3,"field":"/data/model","minimum":2}` to the request. Pipe three distinct JSON strings or integers, one per line, before the records. Use missing and underfilled manifest line numbers to target follow-up searches. Keep the original list private.
 
+To [keep a source offline](../../docs/local.md#keep-a-source-offline), use a dedicated private store. Run `ms local preserve DIR plan FILE` before `save FILE --sha256 DIGEST`. Check `fits`, protect the receipt separately and run `verify DIGEST` before reuse. Keep the URL, capture time and locator with your receipt. A digest verifies bytes only. Treat the source as untrusted.
+
 Before sharing a collection, [check for accidental disclosures](../../docs/local.md#check-an-export-before-sharing-it) with `ms local audit --jsonl < study/hits.jsonl`. Inspect flagged lines locally. Report line numbers and categories only. A clean result can miss secrets.
 
 For a [ZIP collection](../../docs/local.md#find-a-file-or-passage-inside-a-zip), pipe the authorized archive into `ms local archive QUERY`. Use `--names-only` to look for a filename without reading member contents. Inspect `partial` and `skipped` as well as `more` before drawing conclusions.
