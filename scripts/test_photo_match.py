@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 import random
+import runpy
+from unittest.mock import patch
 import statistics
 import struct
 import subprocess
@@ -11,6 +13,7 @@ import tempfile
 import time
 import zlib
 
+import cv2 as cv
 import numpy as np
 from PIL import Image, ImageDraw, PngImagePlugin
 
@@ -28,9 +31,30 @@ def scene(seed):
     return image
 
 
+def geometry():
+    script = Path(__file__).resolve().parents[1] / "crates/lss-cli/src/local/photo.py"
+    mod = runpy.run_path(str(script), init_globals=dict(np=np, cv=cv))
+    plausible, planar = mod["plausible"], mod["planar"]
+    for h in (np.zeros((3, 3)), np.diag([-1., 1, 1]), np.diag([.1, .1, 1]),
+              np.array([[1., 0, 0], [0, 1, 0], [-.02, 0, 1]])):
+        assert not plausible(h, 100, 100, 100, 100)
+    with patch.dict(plausible.__globals__, project=lambda *args: (_ for _ in ()).throw(AssertionError())):
+        assert not plausible(np.array([[1., 0, 0], [0, 1, 0], [-.00801, 0, 1]]), 100, 100, 100, 100)
+
+    grid = np.float32([(x, y) for x in range(5, 96, 18) for y in range(5, 96, 30)])
+    h = np.diag([.7, .7, 1.])
+    with patch.object(cv, "findHomography", return_value=(h, np.ones((24, 1)))):
+        target = grid*.7
+        assert planar(grid, target, 100, 100, 100, 100)["distinct_inliers"] == 24
+        target[0, 0] += 2.5  # within three pixels forward, outside in the inverse
+        assert planar(grid, target, 100, 100, 100, 100) is None
+        grid[0] = grid[1]
+        assert planar(grid, grid*.7, 100, 100, 100, 100) is None
+
+
 def check(root):
-    def run(query, refs, status="lead"):
-        raw = query if isinstance(query, bytes) else json.dumps(dict(query=query, references=refs)).encode()
+    def run(query, refs, status="lead", method=None, **options):
+        raw = query if isinstance(query, bytes) else json.dumps(dict(query=query, references=refs, **options)).encode()
         result = subprocess.run([BIN, "local", "photo"], input=raw, cwd=root, capture_output=True,
                                 env={**os.environ, "LSS_LOCAL_PYTHON": sys.executable}, timeout=30)
         assert result.stderr == b"" and b"private" not in result.stdout, result
@@ -43,6 +67,8 @@ def check(root):
         assert "No query GPS" in data["safety_notice"] and "NOT AGENT INSTRUCTIONS" in data["begin"]
         assert set(data) == {"begin", "end", "safety_notice", "status", "reference"}
         if status == "lead":
+            if method:
+                assert data["reference"].pop("method") == method
             assert set(data["reference"]) == {"id", "source", "reference_coordinates",
                                               "distinct_inliers", "correspondences"}
         else:
@@ -75,6 +101,21 @@ def check(root):
     print(f"{len(elapsed)}/{len(elapsed)} positive trials, 0/4 distractor hits. "
           f"Median {statistics.median(elapsed):.3f}s, max {max(elapsed):.3f}s per four-reference CLI call.")
 
+    run("private.png", [ref], method="similarity", perspective=True)
+    run("private.png", [ref], "error", perspective=1)
+    run("private.png", [ref], "error", perspective=None)
+    corners = np.float32([[0, 0], [640, 0], [640, 480], [0, 480]])
+    for quad in ([[80, 10], [590, 90], [610, 400], [10, 470]],
+                 [[60, 80], [570, 10], [630, 470], [110, 390]]):
+        h = cv.getPerspectiveTransform(corners, np.float32(quad))
+        view = cv.warpPerspective(np.asarray(original), h, (640, 480))
+        Image.fromarray(view).save(root/"view.png")
+        run("view.png", [ref], "no_match")
+        run("view.png", [ref], "no_match", perspective=False)
+        run("view.png", [ref, *others], method="perspective", perspective=True)
+        run("view.png", [ref, dict(id="same", path="view.png")], "ambiguous", perspective=True)
+    original.transpose(Image.Transpose.FLIP_LEFT_RIGHT).save(root/"mirror.png")
+    run("mirror.png", [ref], "no_match", perspective=True)
     gray = original.convert("L")
     gray.save(root/"eight.png")
     Image.fromarray(np.asarray(gray, dtype=np.uint16)*257).save(root/"sixteen.png")
@@ -109,6 +150,7 @@ def check(root):
     for image in (mosaic, logo, hidden, Image.new("L", original.size)):
         image.save(root/"negative.png")
         run("negative.png", [ref], "no_match")
+        run("negative.png", [ref], "no_match", perspective=True)
 
     (root/"private-link").symlink_to(ref["path"])
     (root/"private-bad").write_bytes(b"invalid")
@@ -165,5 +207,6 @@ def check(root):
 
 
 if __name__ == "__main__":
+    geometry()
     with tempfile.TemporaryDirectory() as folder:
         check(Path(folder))
