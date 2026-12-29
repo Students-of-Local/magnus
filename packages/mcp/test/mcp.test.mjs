@@ -2128,6 +2128,8 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   const gaps = check(opts,[a,b,c,c],1);
   assert.deepEqual(gaps.duplicate_examples,[[1,3],[1,4]]);
   assert.deepEqual(gaps.required_missing,[2,0]);
+  assert.deepEqual(gaps.required_missing_examples,[[3,4],[]]);
+  assert.deepEqual(check(opts,[a,b],0).required_missing_examples,[[],[]]);
   assert.equal(gaps.duplicate_rows,2);
   for(const field of ["identity","group"]) {
     assert.equal(gaps[field].cross_split,1);
@@ -2145,6 +2147,27 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   assert.equal(bad.identity.missing,1);
   assert.equal(bad.group.missing,1);
   const key = {identity:"/id"};
+  assert.match(check({},[{id:1}],2).error,/ms local coverage -- --help/);
+  const help = spawnSync(exe,["local","coverage","--","--help"],{cwd:root,encoding:"utf8",timeout:6000});
+  assert.equal(help.status,0);
+  assert.match(help.stdout,/required_missing_examples/);
+  assert.equal(check(key,[{id:1}],0).required_missing_examples,undefined);
+  const need = {...key,required:["/SENTINEL","/value"]};
+  const sparse = [0,false,null,[],{},"  ",null,null,"ok",null].map((value,i)=>
+    ({id:i+1,SENTINEL:i===2 ? null : "ok",value}));
+  const fieldGaps = check(need,sparse,1);
+  assert.deepEqual(fieldGaps.required_missing,[1,7]);
+  assert.deepEqual(fieldGaps.required_missing_examples,[[3],[3,4,5,6,7]]);
+  const allMissing = Array.from({length:8},(_,id)=>({id}));
+  assert.deepEqual(check(need,allMissing,1).required_missing,[8,8]);
+  check(need,allMissing.map(r=>JSON.stringify(r)).join("\n")+'\n{"SENTINEL":',2);
+  const manifestGaps = check({...need,manifest:{rows:2}},
+    [1,2,{id:1,value:false},{id:2,SENTINEL:"ok"}],1);
+  assert.deepEqual(manifestGaps.required_missing_examples,[[1],[2]]);
+  for(const [format,sep] of [["csv",","],["tsv","\t"]]) {
+    const data = 'id,SENTINEL,value\nA,"first\nrecord",\nB,,0\nC,,\n'.replaceAll(",",sep);
+    assert.deepEqual(check({...need,format},data,1).required_missing_examples,[[2,3],[1,3]]);
+  }
   check({...key,format:"csv"},'id,label\n"A","a\nb"\nB,c\n',0);
   check({...key,format:"tsv"},"id\tname\nA\tSENTINEL\nB\tok\n",0);
   for(const raw of ["","[]","null",'{"id":1,"id":2}', '{"id":1}\n{"SENTINEL":', '{"id":1}\n[]']) check(key,raw,2);

@@ -140,6 +140,19 @@ Pipe a request line followed by your records. To check a collected file, point i
 { printf '%s\n' '{"identity":"/data/id","required":["/data/title"],"expect":2}'; cat study/books.jsonl; } | ms local coverage
 ```
 
+To find rows missing a required field such as a title, read `required_missing_examples`. The lists follow the order of `required`. Each gives the first five affected record numbers for one field. The corresponding number in `required_missing` counts every gap. Count data records from 1, excluding the request, any manifest and the table header. A quoted cell spanning several lines still belongs to one record.
+
+```bash
+ms local coverage <<'ROWS'
+{"identity":"/id","required":["/title","/year"]}
+{"id":1,"title":"Index"}
+{"id":2,"year":1980}
+{"id":3,"title":" "}
+ROWS
+```
+
+This exits 1 because there are gaps. The counts are `[2,2]`. The examples are `[[2,3],[1,3]]`, so records 2 and 3 need titles and records 1 and 3 need years. Keep the original order when looking up those records. Run `ms local coverage -- --help` for the input format.
+
 For a labeled table, use an asset ID or content digest for identity and a shared series ID for related items. This example puts two related samples on opposite sides of the split. It exits 1 and reports `group.cross_split_examples` as `[[1,2]]`.
 
 ```bash
