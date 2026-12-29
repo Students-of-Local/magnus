@@ -3,7 +3,7 @@ import childProcess from "node:child_process";
 import { isDeepStrictEqual } from "node:util";
 import http from "node:http";
 import { readFileSync, mkdtempSync, rmSync, writeFileSync, readdirSync, mkdirSync, symlinkSync, chmodSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -2465,7 +2465,14 @@ function fixtureJson(label, { stdout, stderr }, forbidden, rejection = false) {
 function fixtureAssertions(label) {
   return {
     ok: assert.ok,
-    rejects: assert.rejects,
+    rejects: async (pending, pattern) => {
+      try {
+        await pending;
+      } catch (error) {
+        if (error instanceof Error && typeof error.message === "string" && pattern.test(error.message)) return;
+      }
+      throw new Error(`${label}: unexpected outcome`);
+    },
     equal: (value, expected, name = label) => assert.ok(Object.is(value, expected), name),
     deepEqual: (value, expected) => assert.ok(isDeepStrictEqual(value, expected), label),
     match: (value, pattern) => assert.ok(typeof value === "string" && pattern.test(value), label),
@@ -2479,8 +2486,15 @@ async function overflowFixture(label, command, args, input, timeout = 10000) {
     let sent = false;
     let failed = false;
     const child = childProcess.execFile(command, args, { timeout, killSignal: "SIGKILL" }, (err, stdout, stderr) => {
-      if (err?.killed || err?.signal) {
-        reject(new Error(`${label}: terminated`));
+      // Only execFile's deadline sends a signal from this parent. A
+      // self-terminated child has a signal but does not set killed.
+      if (err?.killed && err.signal === "SIGKILL" && err.code === null) {
+        reject(new Error(`${label}: ETIMEDOUT`));
+      } else if (err?.signal || err?.killed || typeof err?.code === "string") {
+        const code = Object.hasOwn(constants.signals, err.signal) ? err.signal
+          : Object.hasOwn(constants.errno, err.code) || err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
+            ? err.code : "subprocess failed";
+        reject(new Error(`${label}: ${code}`));
       } else if (err?.code !== 2) {
         reject(new Error(`${label}: expected rejection`));
       } else if (!sent || failed) {
@@ -2489,6 +2503,7 @@ async function overflowFixture(label, command, args, input, timeout = 10000) {
         resolve({ stdout, stderr });
       }
     });
+    if (!child.stdin) return; // A failed launch reports its code through the callback.
     // The reader stops after limit + 1. Require that entire write to finish.
     // Closing the remaining pipe can report different errors on Windows and
     // Unix. Let the exit callback distinguish a timeout from a real rejection.
@@ -2533,6 +2548,31 @@ test("offline fixture comparisons suppress unexpected values in valid JSON", () 
   }
 });
 
+test("private lookup rejection diagnostics withhold the original error", async () => {
+  const check = fixtureAssertions("private config");
+  const expected = /Private search failed/;
+  await check.rejects(Promise.reject(new Error("Private search failed")), expected);
+  for (const probe of [() => Promise.resolve("PRIVATE details"), () => Promise.reject(new Error("unexpected PRIVATE details"))]) {
+    await assert.rejects(check.rejects(probe(), expected), { message: "private config: unexpected outcome" });
+  }
+});
+
+test("offline fixture spawn errors are distinct from deadline expiration", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "lss-no-reader-"));
+  try {
+    await assert.rejects(overflowFixture("missing reader", path.join(root, "absent"), [], ""), {
+      message: "missing reader: ENOENT",
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("offline fixture early signals are distinct from deadline expiration", { skip: process.platform === "win32" }, async () => {
+  await assert.rejects(overflowFixture("early signal", process.execPath,
+    ["-e", 'process.kill(process.pid, "SIGKILL")'], ""), { message: "early signal: SIGKILL" });
+});
+
 test("offline fixture deadlines stop blocked pipes and leave the next command usable", async t => {
   const probe = t.mock.method(childProcess, "spawnSync");
   // This independent child timer also ends the test if the parent deadline regresses.
@@ -2549,7 +2589,7 @@ test("offline fixture deadlines stop blocked pipes and leave the next command us
   const asyncProbe = t.mock.method(childProcess, "execFile");
   await assert.rejects(
     overflowFixture("overflow probe", process.execPath, ["-e", stalled], Buffer.alloc(9 * 1024 * 1024), 250),
-    { message: "overflow probe: terminated" },
+    { message: "overflow probe: ETIMEDOUT" },
   );
   assert.equal(asyncProbe.mock.calls[0].arguments[2].timeout, 250);
   assert.equal(asyncProbe.mock.calls[0].arguments[2].killSignal, "SIGKILL");
