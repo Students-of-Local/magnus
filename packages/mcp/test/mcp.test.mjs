@@ -2473,20 +2473,33 @@ function fixtureAssertions(label) {
 }
 
 async function overflowFixture(label, command, args, input, timeout = 10000) {
+  const bytes = Buffer.isBuffer(input) ? input : Buffer.from(input);
+  const boundary = 8 * 1024 * 1024 + 1;
   const rejected = await new Promise((resolve, reject) => {
+    let sent = false;
+    let failed = false;
     const child = childProcess.execFile(command, args, { timeout, killSignal: "SIGKILL" }, (err, stdout, stderr) => {
       if (err?.killed || err?.signal) {
         reject(new Error(`${label}: terminated`));
       } else if (err?.code !== 2) {
         reject(new Error(`${label}: expected rejection`));
+      } else if (!sent || failed) {
+        reject(new Error(`${label}: write failed`));
       } else {
         resolve({ stdout, stderr });
       }
     });
-    child.stdin.on("error", err => {
-      if (err.code !== "EPIPE") reject(new Error(`${label}: write failed`));
+    // The reader stops after limit + 1. Require that entire write to finish.
+    // Closing the remaining pipe can report different errors on Windows and
+    // Unix. Let the exit callback distinguish a timeout from a real rejection.
+    child.stdin.on("error", () => {
+      if (!sent) failed = true;
     });
-    child.stdin.end(input);
+    child.stdin.write(bytes.subarray(0, boundary), err => {
+      if (err) return;
+      sent = true;
+      child.stdin.end(bytes.subarray(boundary));
+    });
   });
   fixtureJson(label, rejected, /SENTINEL/, true);
 }
@@ -2547,6 +2560,10 @@ test("offline fixture deadlines stop blocked pipes and leave the next command us
   );
   assert.equal(asyncProbe.mock.calls[1].arguments[2].timeout, 10000);
   await overflowFixture("early reader", process.execPath, ["-e", reply + "process.exitCode=2"], "");
+  await assert.rejects(
+    overflowFixture("short reader", process.execPath, ["-e", reply + "process.exitCode=2"], Buffer.alloc(9 * 1024 * 1024)),
+    { message: "short reader: write failed" },
+  );
   const next = offlineFixture("recovery probe", process.execPath, ["-e", "process.stdout.write('ok')"], { encoding: "utf8" });
   assert.equal(next.status, 0);
   assert.equal(next.stdout, "ok");
