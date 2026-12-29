@@ -27,6 +27,8 @@ pub enum Tool {
     Feedback,
     /// Find family and associate leads. Pipe a JSON name request line followed by CSV.
     Genealogy,
+    /// Inspect unverified AI disclosures on stdin. Choose jpeg, png, docx or text.
+    Generation,
     /// Track small motion in MP4 START_MS END_MS with OpenCV and FFmpeg.
     Motion,
     /// Search STL faces, byte offsets and bounding boxes from binary stdin.
@@ -134,6 +136,10 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Events => include_str!("local/events.py"),
         Tool::Feedback => include_str!("local/feedback.py"),
         Tool::Genealogy => include_str!("local/genealogy.py"),
+        Tool::Generation => concat!(
+            include_str!("local/zip_input.py"),
+            include_str!("local/generation.py")
+        ),
         Tool::Motion => include_str!("local/motion.py"),
         Tool::Mesh => include_str!("local/mesh.py"),
         Tool::Mentions => include_str!("local/mentions.py"),
@@ -190,6 +196,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
                 | Tool::Photo
                 | Tool::Archive
                 | Tool::Audit
+                | Tool::Generation
                 | Tool::Genealogy
                 | Tool::Traces
                 | Tool::Tree
