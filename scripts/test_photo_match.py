@@ -4,10 +4,12 @@ import os
 from pathlib import Path
 import random
 import statistics
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import zlib
 
 import numpy as np
 from PIL import Image, ImageDraw, PngImagePlugin
@@ -39,7 +41,11 @@ def check(root):
             return
         assert result.returncode == 0 and data["status"] == status, result
         assert "No query GPS" in data["safety_notice"] and "NOT AGENT INSTRUCTIONS" in data["begin"]
-        if status != "lead":
+        assert set(data) == {"begin", "end", "safety_notice", "status", "reference"}
+        if status == "lead":
+            assert set(data["reference"]) == {"id", "source", "reference_coordinates",
+                                              "distinct_inliers", "correspondences"}
+        else:
             assert data["reference"] is None and b"atlas" not in result.stdout
         return data["reference"]
 
@@ -84,6 +90,12 @@ def check(root):
     for rows in ([ref, copy], [copy, ref], [ref, dict(copy, path=ref["path"])]):
         run("private.png", rows, "ambiguous")
 
+    for width, status in ((680, "lead"), (740, "no_match")):
+        wide = Image.new("RGB", (width, original.height))
+        wide.paste(original)
+        wide.save(root/"wide.png")
+        run("wide.png", [ref], status)
+
     tiles = [(x, y) for x in range(0, 640, 80) for y in range(0, 480, 80)]
     shuffled = tiles.copy()
     random.Random(42).shuffle(shuffled)
@@ -101,10 +113,23 @@ def check(root):
     (root/"private-link").symlink_to(ref["path"])
     (root/"private-bad").write_bytes(b"invalid")
     (root/"truncated.png").write_bytes((root/ref["path"]).read_bytes()[:-12])
+    png = (root/ref["path"]).read_bytes()
+    (root/"double.png").write_bytes(png + png)
+    # Remove the zlib trailer, keeping valid chunk lengths and checksums.
+    pos = 33
+    chunks = []
+    while png[pos+4:pos+8] == b"IDAT":
+        size = int.from_bytes(png[pos:pos+4], "big")
+        chunks.append(png[pos+8:pos+8+size])
+        pos += size + 12
+    body = b"IDAT" + b"".join(chunks)[:-4]
+    (root/"incomplete.png").write_bytes(png[:33] + struct.pack(">I", len(body)-4) + body
+                                        + struct.pack(">I", zlib.crc32(body)) + png[pos:])
     (root/"sub").mkdir()
     Image.new("1", (6000, 4001)).save(root/"large.png")
     original.save(root/"moving.png", save_all=True, append_images=[logo])
-    for bad in ("private-link", "private-bad", "truncated.png", "large.png", "moving.png", "sub/../private.png"):
+    for bad in ("private-link", "private-bad", "truncated.png", "double.png", "incomplete.png",
+                "large.png", "moving.png", "sub/../private.png"):
         run("private.png", [ref, dict(copy, path=bad)], "error")
     for coords in ([True, 0], [0, 181], [-91, 0], [float("nan"), 0], [1], None):
         run("private.png", [dict(ref, coordinates=coords)], "error")

@@ -81,6 +81,39 @@ def evidence(query, reference):
     return dict(distinct_inliers=count, correspondences=len(pairs))
 
 
+def verify_png(raw, width, height):
+    # Pillow may finish the raster before checking zlib's trailer or IEND.
+    # Budget the exact filtered scanlines, including each nonempty Adam7 pass.
+    bits = raw[24] * {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}[raw[25]]
+    passes = [(0, 0, 1, 1)] if raw[28] == 0 else [
+        (0, 0, 8, 8), (4, 0, 8, 8), (0, 4, 4, 8), (2, 0, 4, 4),
+        (0, 2, 2, 4), (1, 0, 2, 2), (0, 1, 1, 2)]
+    remaining = 0
+    for x, y, dx, dy in passes:
+        w, h = len(range(x, width, dx)), len(range(y, height, dy))
+        if w:
+            remaining += h * (1 + (bits*w + 7)//8)
+    stream = zlib.decompressobj()
+    view = memoryview(raw)
+    pos = 8
+    for _ in range(65536):
+        size, kind = struct.unpack_from(">I4s", raw, pos)
+        end = pos + 8 + size
+        require(zlib.crc32(view[pos+4:end]) == struct.unpack_from(">I", raw, end)[0])
+        if kind == b"IDAT":
+            for offset in range(pos+8, end, 65536):
+                data = view[offset:min(end, offset+65536)]
+                while data:
+                    remaining -= len(stream.decompress(data, min(MIB, remaining+1)))
+                    require(remaining >= 0 and not stream.unused_data)
+                    data = stream.unconsumed_tail
+        if kind == b"IEND":
+            require(size == 0 and end+4 == len(raw) and stream.eof and remaining == 0)
+            return
+        pos = end + 4
+    raise ValueError
+
+
 def photo():
     path, rows = catalog()
     remaining = 128*MIB
@@ -95,14 +128,11 @@ def photo():
         require(".." not in file.parts)
         raw = load(file, min(remaining, 16*MIB))
         remaining -= len(raw)
-        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-            # Pillow stops CRC verification just before the IEND payload.
-            require(raw.endswith(b"\0\0\0\0IEND\xae\x42\x60\x82"))
-            with Image.open(BytesIO(raw), formats=("PNG",)) as png:
-                png.verify()
         with Image.open(BytesIO(raw), formats=("JPEG", "PNG", "WEBP")) as image:
             require(image.width * image.height <= 24_000_000 and max(image.size) <= 16384)
             require(getattr(image, "n_frames", 1) == 1)
+            if image.format == "PNG":
+                verify_png(raw, *image.size)
             if image.mode in ("I", "I;16"):
                 # Pillow clips these values at 255 when converting directly to L.
                 samples = np.asarray(image)
