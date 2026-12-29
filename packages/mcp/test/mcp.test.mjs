@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFile, spawnSync } from "node:child_process";
+import childProcess, { execFile } from "node:child_process";
 import http from "node:http";
 import { readFileSync, mkdtempSync, rmSync, writeFileSync, readdirSync, mkdirSync, symlinkSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -2437,14 +2437,42 @@ test("private save sends names only to the trusted loopback SOCKS listener", asy
 // Synchronous children block Node's test timers. Give the child itself a deadline
 // and report only a stable fixture name, never its arguments, output or environment.
 function offlineFixture(label, command, args, options = {}) {
-  const result = spawnSync(command, args, { timeout: 10000, ...options, killSignal: "SIGKILL" });
+  const result = childProcess.spawnSync(command, args, { timeout: 10000, ...options, killSignal: "SIGKILL" });
   if (result.error || result.signal) {
     throw new Error(`${label}: ${result.error?.code ?? result.signal ?? "spawn failed"}`);
   }
   return result;
 }
 
-test("offline fixture deadlines stop blocked pipes and leave the next command usable", () => {
+// Node assertion diffs and JSON parse errors can include raw child output.
+function fixtureJson(label, { stdout, stderr }, forbidden, rejection = false) {
+  if (stderr.length || forbidden.test(stdout)) throw new Error(`${label}: unexpected output`);
+  let data;
+  try {
+    data = JSON.parse(stdout);
+  } catch {
+    throw new Error(`${label}: invalid JSON`);
+  }
+  if (rejection && (!data || Object.keys(data).length !== 1 || !Object.hasOwn(data, "error"))) {
+    throw new Error(`${label}: invalid rejection`);
+  }
+  return data;
+}
+
+test("offline fixture failures never include raw output", () => {
+  for (const [stdout, stderr, message] of [
+    ['{"error":"SENTINEL private"}', "", "unexpected output"],
+    ['{"error":"failed"}', "private", "unexpected output"],
+    ["private", "", "invalid JSON"],
+    ['{"private":"failed"}', "", "invalid rejection"],
+  ]) {
+    assert.throws(() => fixtureJson("history", { stdout, stderr }, /SENTINEL/, true),
+      { message: "history: " + message });
+  }
+});
+
+test("offline fixture deadlines stop blocked pipes and leave the next command usable", t => {
+  const probe = t.mock.method(childProcess, "spawnSync");
   // This independent child timer also ends the test if the parent deadline regresses.
   const stalled = `
     process.on("SIGTERM", () => {});
@@ -2459,6 +2487,10 @@ test("offline fixture deadlines stop blocked pipes and leave the next command us
   const next = offlineFixture("recovery probe", process.execPath, ["-e", "process.stdout.write('ok')"], { encoding: "utf8" });
   assert.equal(next.status, 0);
   assert.equal(next.stdout, "ok");
+  const [blocked, recovered] = probe.mock.calls;
+  assert.equal(recovered.arguments[2].timeout, 10000);
+  assert.equal(blocked.arguments[2].killSignal, "SIGKILL");
+  if (process.platform !== "win32") assert.equal(blocked.result.signal, "SIGKILL");
 });
 
 test("private profile accepts only piped queries and never falls back to the daemon", { skip: process.platform === "win32" }, async () => {
@@ -2474,7 +2506,7 @@ test("private profile accepts only piped queries and never falls back to the dae
       LSS_SERVER_TOKEN: "SENTINEL", LSS_SERVER_URL: "http://127.0.0.1:" + daemon.address().port };
     const printed = offlineFixture("private config", process.execPath, [cliEntry, "--private-search", "--print-config"], { env });
     assert.equal(printed.status, 0);
-    const config = JSON.parse(printed.stdout);
+    const config = fixtureJson("private config", printed, /SENTINEL/);
     const entry = config.mcpServers["local-studio-search"];
     assert.deepEqual(entry.args, [cliEntry, "--private-search"]);
     assert.deepEqual(entry.env, { LSS_BIN: binary, LSS_PRIVATE_TOR_PORT: "9150" });
@@ -2499,7 +2531,7 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
     for (const args of [{query:"SENTINEL"}, {query:"huge"}, {query:"SENTINEL",source:"SENTINEL"}]) {
       const r = await call(args);
       assert.ok(r.isError);
-      assert.doesNotMatch(JSON.stringify(r), /SENTINEL/);
+      assert.ok(!JSON.stringify(r).includes("SENTINEL"), "private reply echoed input");
     }
     await assert.rejects(privateLookup(binary, {query:"hang"}, 250), /Private search failed/);
     const count = () => readFileSync(binary + ".calls", "utf8").length;
@@ -2507,7 +2539,7 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
     for (const extra of [{kind:"onion"},{sources:["news"]}]) {
       const denied = await call({query:"SENTINEL 雪🐾", ...extra});
       assert.ok(denied.isError);
-      assert.doesNotMatch(JSON.stringify(denied), /SENTINEL/);
+      assert.ok(!JSON.stringify(denied).includes("SENTINEL"), "private reply echoed input");
     }
     assert.ok((await call({query:"\ud800"})).isError);
     assert.equal(count(), before);
@@ -2559,11 +2591,8 @@ test("offline mentions verifies scopes before exporting any text", async t => {
     const r = offlineFixture("mentions", exe,["local","mentions",...flags],{cwd:root,input,encoding:"utf8",timeout:8000,
       env,maxBuffer:3*1024*1024});
     assert.equal(r.status, code, "mentions");
-    assert.equal(r.stderr,"");
-    assert.doesNotMatch(r.stdout,/sentinel|https?:|traceback/i);
-    const result = JSON.parse(r.stdout);
-    if (code===2) assert.deepEqual(Object.keys(result),["error"]);
-    else assert.equal(result.sample,true);
+    const result = fixtureJson("mentions", r, /sentinel|https?:|traceback/i, code === 2);
+    if (code !== 2) assert.equal(result.sample,true);
     return result;
   };
   const v="abcdefghijk", other="ABCDEFGHIJK", scope={videoId:v,textFormat:"plainText"};
@@ -2684,10 +2713,8 @@ test("pinned local history distinguishes observations, claims and people", async
     const label = `history (${Buffer.byteLength(input)} bytes)`;
     const p = offlineFixture(label, resolveLssBinary(), ["local","provenance","--history",pin], {input,encoding:"utf8"});
     assert.equal(p.status, ok ? 0 : 2, label);
-    assert.doesNotMatch(p.stdout + p.stderr,/SENTINEL/);
-    const result = JSON.parse(p.stdout);
-    if (!ok) assert.deepEqual(Object.keys(result),["error"]);
-    else {
+    const result = fixtureJson(label, p, /SENTINEL/, !ok);
+    if (ok) {
       assert.equal(result.sha256,sha(input));
       assert.match(result.safety_notice,/UNTRUSTED/);
     }
@@ -2771,8 +2798,7 @@ test("pinned local history distinguishes observations, claims and people", async
     });
     child.stdin.end(overflow);
   });
-  assert.doesNotMatch(rejected.stdout + rejected.stderr, /SENTINEL/);
-  assert.deepEqual(Object.keys(JSON.parse(rejected.stdout)), ["error"]);
+  fixtureJson(label, rejected, /SENTINEL/, true);
   run(" "+large.slice(0,8).join(""),false);
   const rows = Array.from({length:129},(_,i)=>obs(new Date(1000*i).toISOString().replace(".000",""),{}));
   run(lines(rows.slice(0,128)));
@@ -2805,8 +2831,8 @@ test("verified copy never replaces a destination or publishes mismatched input",
   const copy = (dest,input,ok = false) => {
     const p = offlineFixture("verified copy", resolveLssBinary(),["local","provenance","--copy",sha,dest],{input,encoding:"utf8"});
     assert.equal(p.status, ok ? 0 : 2, "verified copy");
-    if (ok) assert.equal(JSON.parse(p.stdout).bytes,raw.length);
-    else assert.deepEqual(Object.keys(JSON.parse(p.stdout)),["error"]);
+    const result = fixtureJson("verified copy", p, /SENTINEL/, !ok);
+    if (ok) assert.equal(result.bytes, raw.length);
   };
   copy(file,"other");
   assert.deepEqual(readdirSync(dir),[]);
@@ -2849,12 +2875,9 @@ exec(start)
     const p = offlineFixture("site provenance", resolveLssBinary(), ["local", "provenance"], { input, env, encoding: "utf8", timeout: 5000 });
     assert.equal(p.signal, null);
     assert.equal(p.status, ok ? 0 : 2);
-    assert.equal(p.stderr, "");
     assert.ok(Buffer.byteLength(p.stdout) <= 32768);
-    assert.doesNotMatch(p.stdout, /PRIVATE|https?:|script>/i);
-    const report = JSON.parse(p.stdout);
+    const report = fixtureJson("site provenance", p, /PRIVATE|https?:|script>/i, !ok);
     if (ok) assert.match(report.safety_notice, /UNTRUSTED/);
-    else assert.deepEqual(Object.keys(report), ["error"]);
     return report;
   };
   const org = (name, sameAs = []) => ({ publisher: { name, sameAs, parentOrganization: { name: "Foundation" } } });
@@ -2923,11 +2946,8 @@ test("offline audit locates possible disclosures without repeating any input", {
       input, encoding:"utf8", cwd:dir, env:{PATH:process.env.PATH, HOME:dir}, timeout:10000,
     });
     assert.equal(p.status,fail ? 2 : 0);
-    assert.equal(p.stderr,"");
-    assert.doesNotMatch(p.stdout,/CANARY|private-value|PRIVATE KEY|secret\.example|raw_field|query_data/);
     assert.ok(Buffer.byteLength(p.stdout) < 16384);
-    const out = JSON.parse(p.stdout);
-    if (fail) assert.deepEqual(Object.keys(out), ["error"]);
+    const out = fixtureJson("audit", p, /CANARY|private-value|PRIVATE KEY|secret\.example|raw_field|query_data/, fail);
     assert.deepEqual(readdirSync(dir),[]);
     return out;
   }
@@ -2977,10 +2997,8 @@ test("offline traces search reviewed exports without exposing raw events", { ski
   function run(op, input, fail = false, file = db) {
     const p = offlineFixture("traces", binaryPath, ["local", "traces", op, file], { input, encoding: "utf8", timeout: 10000 });
     assert.equal(p.status, fail ? 2 : 0, "traces");
-    assert.equal(p.stderr, "");
-    assert.doesNotMatch(p.stdout, /PRIVATE|CANARY/);
     assert.ok(Buffer.byteLength(p.stdout) <= 16384);
-    const data = JSON.parse(p.stdout);
+    const data = fixtureJson("traces", p, /PRIVATE|CANARY/);
     assert.equal(!!data.error, fail);
     return data;
   }
