@@ -3,6 +3,7 @@
 from contextlib import closing
 import json
 import os
+import runpy
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -21,6 +22,36 @@ thread = {
     "post": {"url": post, "title": "Piano repair"},
     "comments": [{"id": "t1_c1", "body": "piano action hammer"}],
 }
+
+
+class InspectionLines(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = Path(__file__).resolve().parents[1] / "crates/lss-cli/src/local/inspect_data.py"
+        cls.lines = staticmethod(runpy.run_path(str(source))["lines"])
+
+    def test_record_limit_precedes_iteration(self):
+        prefix = b"\n" * 1_999_999
+        for last in (b"a\n", b"a"):
+            self.assertEqual(next(self.lines(prefix + last)), (1, ""))
+            with self.assertRaises(ValueError):
+                next(self.lines(b"\n" + prefix + last))
+            # UnicodeDecodeError also subclasses ValueError. The record limit
+            # must stop this file before even its first invalid byte is decoded.
+            with self.assertRaises(ValueError) as caught:
+                next(self.lines(b"\xff\n" + prefix + last))
+            self.assertIs(type(caught.exception), ValueError)
+
+    def test_line_boundaries_and_invalid_tails(self):
+        self.assertEqual(list(self.lines(b"")), [])
+        self.assertEqual(list(self.lines(b" \r\nA\rB\n c ")), [(1, ""), (2, "A\rB"), (3, "c")])
+        end = b"x" * ((1 << 20) - 1)
+        self.assertEqual(next(self.lines(end + b"\n")), (1, end.decode()))
+        for tail in (end + b"x\n", b"\x00", b"\xff"):
+            rows = self.lines(b"ok\n" + tail)
+            self.assertEqual(next(rows), (1, "ok"))
+            with self.assertRaises(ValueError):
+                next(rows)
 
 
 @unittest.skipUnless(os.name == "posix", "private point indexes require Unix")
