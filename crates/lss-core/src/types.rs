@@ -340,6 +340,9 @@ pub struct MediaItem {
     pub thumbnail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upload_date: Option<String>,
+    /// Approximate UTC day (YYYYMMDD) derived from a relative publication label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_upload_date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

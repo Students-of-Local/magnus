@@ -332,6 +332,7 @@ export interface MediaItem {
   view_count?: number;
   thumbnail?: string;
   upload_date?: string;
+  estimated_upload_date?: string;
   description?: string;
   subtitle_langs?: string[];
 }
