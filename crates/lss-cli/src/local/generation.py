@@ -20,7 +20,7 @@ class Budget:
     remaining = 1 << 20
     elements = 20000
 
-    def xml(self, data):
+    def xml(self, data, encoding="UTF-8"):
         self.remaining -= len(data)
         require(self.remaining >= 0)
         tree = TreeBuilder()
@@ -38,7 +38,7 @@ class Budget:
             depth -= 1
             tree.end(name)
 
-        parser = expat.ParserCreate("UTF-8", "\x1f")
+        parser = expat.ParserCreate(encoding, "\x1f")
         parser.StartDoctypeDeclHandler = lambda *_: require(False)
         parser.StartNamespaceDeclHandler = lambda _, uri: require(len(uri or "") <= 256)
         parser.StartElementHandler, parser.EndElementHandler = start, end
@@ -50,7 +50,7 @@ class Budget:
 def jpeg(raw):
     require(raw.startswith(b"\xff\xd8") and raw.endswith(b"\xff\xd9"))
     header = b"http://ns.adobe.com/xap/1.0/\0"
-    at, frame = 2, False
+    at, frame = 2, set()
     for _ in range(4096):
         require(raw[at] == 255)
         while raw[at] == 255:
@@ -63,10 +63,15 @@ def jpeg(raw):
         if marker == 0xc0:
             require(not frame and data[0] == 8 and all(struct.unpack_from(">HHB", data, 1)))
             require(len(data) == 6+3*data[5])
-            frame = True
+            frame = set(data[6::3])
+            require(len(frame) == data[5])
         elif marker == 0xda:
-            require(frame and data[0] and len(data) == 4+2*data[0] and end < len(raw)-2)
+            require(1 <= data[0] <= 4 and len(data) == 4+2*data[0] and end < len(raw)-2)
+            scan = set(data[1:-3:2])
+            require(len(scan) == data[0] and scan <= frame and data[-3:] == b"\0\x3f\0")
             return
+        elif marker < 0xd0:
+            require(marker == 0xc4)  # Huffman tables only, no other frame types.
         elif marker == 0xe1 and data.startswith(header):
             yield data[len(header):]
         at = end
@@ -83,7 +88,10 @@ def png(raw):
         require(crc == zlib.crc32(raw[at+4:end]) and (tag == b"IHDR") == (i == 0))
         data = raw[at+8:end]
         if tag == b"IHDR":
-            require(size == 13 and all(struct.unpack_from(">II", data)))
+            width, height, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", data)
+            depths = {0: (1,2,4,8,16), 2: (8,16), 3: (1,2,4,8), 4: (8,16), 6: (8,16)}
+            require(0 < width < 2**31 and 0 < height < 2**31 and depth in depths[color])
+            require(compression == filtering == 0 and interlace <= 1)
         elif tag == b"IDAT":
             pixels |= size > 0
         elif tag == b"IEND":
@@ -152,7 +160,7 @@ def docx(raw):
     def part(name):
         f = parts[name]
         require(f.file_size <= budget.remaining)
-        return budget.xml(expanded(payload(raw, f, bounds[f.header_offset], strict=True), f))
+        return budget.xml(expanded(payload(raw, f, bounds[f.header_offset], strict=True), f), encoding=None)
 
     ns = "http://schemas.openxmlformats.org/"
     rel = ns+"package/2006/relationships\x1f"
@@ -174,6 +182,9 @@ def docx(raw):
     if not len(body) or body[0].tag != w+"p":
         return None, []
     p = body[0]
+    if (body.text or "").strip() or (p.tail or "").strip():
+        return None, []
+
     def simple(node, tag):
         return not (node.text or "").strip() and all(
             c.tag == w+tag and not (c.tail or "").strip() for c in node)
@@ -198,7 +209,14 @@ mode, = sys.argv[1:]
 require(mode in ("text", "docx", "jpeg", "png"))
 if os.name == "posix":
     require(os.get_blocking(0))
-raw = sys.stdin.buffer.read((16 << 20)+1)
+# Buffered stdin may consume part of the next record beyond the overflow probe.
+stream = io.BytesIO()
+while stream.tell() <= 16 << 20:
+    block = os.read(0, min(65536, (16 << 20)+1-stream.tell()))
+    if not block:
+        break
+    stream.write(block)
+raw = stream.getvalue()
 require(0 < len(raw) <= 16 << 20)
 claim, evidence = inspect(mode, raw)
 print(json.dumps(dict(format=mode, verified=False, claim=claim or "unknown", evidence=evidence,
