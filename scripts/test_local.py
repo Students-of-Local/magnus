@@ -749,6 +749,18 @@ def check_link_inventory(collect, root, binary):
         blob = json.dumps(row["data"], sort_keys=True, separators=(",", ":")).encode()
         assert row["untrusted_source"] and row["sha256"] == hashlib.sha256(blob).hexdigest()
 
+    bom = ("\ufeff"+link+"\n"+other+"\n").encode()
+    status, kept = collect("bom", bom, "--links", "--format", "text")
+    assert status["partial"] and status["skipped"] == 1
+    assert [r["data"]["url"] for r in kept] == [other]
+    host = ("a"*63+".")*3 + "b"*61
+    urls = ["https://"+host+suffix for suffix in ("", ".", "b", "b.")]
+    status, kept = collect("hosts", json.dumps(urls).encode(), "--links")
+    assert status["skipped"] == 2 and [r["data"]["url"] for r in kept] == urls[:2]
+    keys = {k: link for k in ("?", "a\\b\t", "\u200b", "?"+"x"*4096)}
+    status, kept = collect("private-keys", json.dumps([keys, link]).encode(), "--links")
+    assert status["skipped"] == 4 and kept[0]["data"]["occurrences"] == [{"pointer": "/1"}]
+
     opts = ("--links", "--format", "jsonl")
     one = json.dumps(link).encode() + b"\n"
     two = json.dumps({"where": [link], "nested": {"partial": True}}).encode() + b"\n"
@@ -778,16 +790,18 @@ def check_link_inventory(collect, root, binary):
     receipt, rows = collect("pasted", text, "--links", "--format", "text")
     assert receipt["skipped"] == 4 and receipt["partial"]
     assert rows[0]["data"]["occurrences"] == [{"line": 1}, {"line": 3}]
-    for flags in (("--dedupe",), ("--field", "url=/a"), ("--rows", "/hits"),
-                  ("--format", "csv"), ("--expect", "1")):
-        collect("bad", one, "--links", *flags, fail=True)
+    doc = json.dumps({"hits": [{"a": link}], "a": link}).encode()
+    for flags in (("--dedupe",), ("--field", "url=/a"), ("--rows", "/hits"), ("--expect", "1")):
+        collect("bad", doc, "--links", *flags, fail=True)
+    for fmt in ("csv", "tsv"):
+        collect("bad", b"url\n"+link.encode()+b"\n", "--links", "--format", fmt, fail=True)
     collect("bad", b"{}", "--include-query", fail=True)
     collect("bad", b"{}", "--format", "text", fail=True)
     for bad in (one+b"{", one+b'{"a":1,"a":2}', json.dumps(excluded).encode(), b"{}", b""):
         collect("bad", bad, *opts, fail=True)
         assert not (root/"bad").exists()
 
-    big = link + "x"*(4096-len(link))
+    big = link + "é"*100 + "x"*(4096-len(link)-200)
     assert collect("long", json.dumps([big, big+"x"]).encode(), "--links")[0]["skipped"] == 1
     for n in (64, 65):
         collect(f"depth{n}", b"["*n + one + b"]"*n, "--links", fail=n > 64)

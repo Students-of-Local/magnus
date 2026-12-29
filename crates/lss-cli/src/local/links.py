@@ -34,8 +34,9 @@ def link_host(url):
             ipaddress.IPv6Address(host)
         elif re.fullmatch(r"[0-9.]+", host):
             ipaddress.IPv4Address(host.removesuffix("."))
-        elif len(host) > 254 or any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
-                                    for label in host.removesuffix(".").split(".")):
+        elif len(host.removesuffix(".")) > 253 or any(
+                not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in host.removesuffix(".").split(".")):
             return None
         return host
     except ValueError:
@@ -51,14 +52,16 @@ def inventory(source, args):
     scheme = re.compile(r"https?:", re.I | re.ASCII)
     text = args.format == "text"
 
-    def visit(value, path, line):
+    def visit(value, path, line, private=False):
         nonlocal accepted, pointer_bytes
         require(len(path) <= 64, "Catalog nesting exceeds 64 levels.")
         if isinstance(value, (dict, list)):
             entries = value.items() if isinstance(value, dict) else enumerate(value)
             for key, child in entries:
-                path.append(str(key))
-                visit(child, path, line)
+                key = str(key)
+                path.append(key)
+                visit(child, path, line, private or "?" in key or "#" in key
+                      or scheme.search(key) is not None or controls(key))
                 path.pop()
             return
         if not isinstance(value, str) or (not text and not scheme.search(value)):
@@ -73,11 +76,11 @@ def inventory(source, args):
         if not host:
             skipped["invalid_or_mixed"] += 1
             return
-        require(sum(map(len, path)) <= 4096, "Catalog location too long.")
-        pointer = "".join("/" + key.replace("~", "~0").replace("/", "~1") for key in path)
-        if scheme.search(pointer) or controls(pointer) or "?" in pointer or "#" in pointer:
+        if private:
             skipped["private_location"] += 1
             return
+        require(sum(map(len, path)) <= 4096, "Catalog location too long.")
+        pointer = "".join("/" + key.replace("~", "~0").replace("/", "~1") for key in path)
         size = len(pointer.encode())
         pointer_bytes += size
         accepted += 1
@@ -91,7 +94,7 @@ def inventory(source, args):
         group["count"] += 1
 
     if text:
-        for i, raw in enumerate(source.lines(), 1):
+        for i, raw in enumerate(source.lines(bom=False), 1):
             source.size = 0
             visit(raw.removesuffix("\r\n").removesuffix("\n"), [], i)
     else:
