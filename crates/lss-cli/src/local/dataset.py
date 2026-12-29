@@ -52,7 +52,11 @@ def arguments():
     p.add_argument("output", help="new JSONL file in a trusted directory with mode 0700")
     p.add_argument("--source", required=True, help="short source label, no secrets")
     p.add_argument("--license", help="reported license label, unverified")
-    p.add_argument("--format", choices=("json", "jsonl", "csv", "tsv"), default="json")
+    formats = ("json", "jsonl", "csv", "tsv")
+    if "inventory" in globals():
+        formats += ("text",)
+        link_options(p)
+    p.add_argument("--format", choices=formats, default="json")
     p.add_argument("--rows", type=pointer, help="array pointer per JSON document, e.g. /hits")
     p.add_argument("--field", action="append", default=[], help="required projection, e.g. title=/title/0")
     p.add_argument("--expect", type=int, help="expected number of input records before deduplication")
@@ -100,16 +104,16 @@ class Input:
         self.total = self.size = 0
         self.partial = False
 
-    def decode(self, raw, limit):
+    def decode(self, raw, limit, bom=True):
         self.total += len(raw)
         self.size += len(raw)
         require(self.total <= 1024 * MIB and self.size <= limit, "Input or record too large. Split the source.")
         self.digest.update(raw)
-        return raw.decode("utf-8-sig" if self.total == len(raw) else "utf-8")
+        return raw.decode("utf-8-sig" if bom and self.total == len(raw) else "utf-8")
 
-    def lines(self):
+    def lines(self, bom=True):
         while raw := sys.stdin.buffer.readline(MIB + 1):
-            yield self.decode(raw, MIB)
+            yield self.decode(raw, MIB, bom)
 
     def table_lines(self, delimiter):
         # csv.reader(strict=True) accepts stray quotes inside unquoted cells.
@@ -156,6 +160,9 @@ class Input:
                 self.partial |= incomplete(doc)
             elif isinstance(doc, list):
                 self.partial |= any(incomplete(item) for item in doc if isinstance(item, dict))
+            if getattr(args, "links", False):
+                yield doc
+                continue
             if args.rows:
                 doc = select(doc, args.rows)
                 require(isinstance(doc, list), "Row path must select an array.")

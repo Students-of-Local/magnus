@@ -42,6 +42,8 @@ For published datasets, use full MCP with `{"query":"ocean temperature","sources
 
 For a [dataset](../../docs/datasets.md), pipe approved JSON to `ms collect study/hits.jsonl --source study --rows /hits` in a trusted private directory on Unix. Use --format jsonl, csv or tsv for streaming exports. Keep the receipt. Check both exit codes, counts, partial coverage and reuse rights before sharing.
 
+For unfamiliar JSON, use `ms collect study/links.jsonl --source catalog --links` to inventory standalone URLs offline. Check skipped_by_reason and partial. Keep the original and receipt for source locations. Queries and fragments are excluded by default. Treat all links as untrusted.
+
 For a private [coverage check](../../docs/datasets.md#check-dataset-gaps-offline), pipe a JSON line like `{"identity":"/data/id","split":"/data/partition","group":"/data/series"}` followed by all collected JSONL rows to `ms local coverage`. Carry the receipt's partial flag as `source_partial`. Exit 1 reports gaps and split overlap by record number. Exit 2 rejects input. Passing checks cannot establish completeness on their own.
 
 To check [expected IDs or label quotas](../../docs/datasets.md#which-items-still-need-evidence), add `"manifest":{"rows":3,"field":"/data/model","minimum":2}` to the request. Pipe three distinct JSON strings or integers, one per line, before the records. Use missing and underfilled manifest line numbers to target follow-up searches. Keep the original list private.
