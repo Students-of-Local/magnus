@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { isDeepStrictEqual } from "node:util";
+import { inspect, isDeepStrictEqual } from "node:util";
 import http from "node:http";
 import { readFileSync, mkdtempSync, rmSync, writeFileSync, readdirSync, mkdirSync, symlinkSync, chmodSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
@@ -2435,11 +2435,11 @@ test("private save sends names only to the trusted loopback SOCKS listener", asy
   assert.deepEqual(names,["first.invalid","second.invalid","blocked.invalid","deny.invalid"]);
 });
 
-function fixtureFailure(label, error, signal) {
+function fixtureFailure(label, error, signal, completion = false) {
   let code;
   try { code = error?.code; } catch { /* A thrown value need not be a Node error. */ }
   const reason = typeof signal === "string" && Object.hasOwn(constants.signals, signal) ? signal
-    : typeof code === "string" && (Object.hasOwn(constants.errno, code) || code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER")
+    : typeof code === "string" && (Object.hasOwn(constants.errno, code) || (completion && code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"))
       ? code : "subprocess failed";
   return new Error(`${label}: ${reason}`);
 }
@@ -2509,7 +2509,7 @@ async function overflowFixture(label, command, args, input, timeout = 10000) {
       if (err?.killed && err.signal === "SIGKILL" && err.code === null) {
         reject(new Error(`${label}: ETIMEDOUT`));
       } else if (err?.signal || err?.killed || typeof err?.code === "string") {
-        reject(fixtureFailure(label, err, err.signal));
+        reject(fixtureFailure(label, err, err.signal, true));
       } else if (err?.code !== 2) {
         reject(new Error(`${label}: expected rejection`));
       } else if (!sent || failed) {
@@ -2583,6 +2583,7 @@ test("offline fixture launch exceptions fail immediately without reflecting inpu
   for (const [thrown, code] of [
     [Object.assign(new Error(marker), { code: "ENOENT" }), "ENOENT"],
     [Object.assign(new Error(marker), { code: marker }), "subprocess failed"],
+    [Object.assign(new Error(marker), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }), "subprocess failed"],
     [marker, "subprocess failed"],
     [{ get code() { throw marker; } }, "subprocess failed"],
   ]) {
@@ -2598,6 +2599,12 @@ test("offline fixture launch exceptions fail immediately without reflecting inpu
       assert.ok(message === "launch probe: " + code, "unexpected launch diagnostic or delay");
     }
   }
+});
+
+test("offline fixture reports an output limit only after launch", async () => {
+  await assert.rejects(overflowFixture("output probe", process.execPath,
+    ["-e", 'process.stdout.write("x".repeat(2 * 1024 * 1024))'], ""),
+    { message: "output probe: ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
 });
 
 test("offline fixture spawn errors are distinct from deadline expiration", async () => {
@@ -2623,13 +2630,15 @@ function checkRecovery(result) {
 }
 
 test("offline fixture recovery withholds unexpected stdout", () => {
-  let diagnostic;
+  const marker = "unexpected-private-stdout";
+  let clean = false;
   try {
-    checkRecovery({ status: 0, stdout: "ok unexpected-private-stdout" });
+    checkRecovery({ status: 0, stdout: "ok " + marker });
   } catch (error) {
-    diagnostic = error.message;
+    clean = error.message === "recovery probe" && error.actual === false && error.expected === true
+      && !inspect(error, { showHidden: true, depth: null }).includes(marker);
   }
-  assert.ok(diagnostic === "recovery probe", "unexpected recovery diagnostic");
+  assert.ok(clean, "unexpected recovery diagnostic");
 });
 
 test("offline fixture deadlines stop blocked pipes and leave the next command usable", async t => {
