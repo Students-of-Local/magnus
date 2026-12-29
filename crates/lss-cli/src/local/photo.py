@@ -1,5 +1,6 @@
 """Match one local photo against a small, operator-supplied reference list."""
 import sys
+from decimal import Decimal
 
 from PIL import Image, PngImagePlugin
 
@@ -13,7 +14,7 @@ def unique(pairs):
 def catalog():
     raw = sys.stdin.buffer.read(65537)
     require(len(raw) <= 65536 and len(sys.argv) == 1)
-    request = json.loads(raw.decode(), object_pairs_hook=unique)
+    request = json.loads(raw.decode(), object_pairs_hook=unique, parse_float=Decimal)
     require(request.keys() == {"query", "references"})
     rows = request["references"]
     require(type(rows) is list and 1 <= len(rows) <= 32)
@@ -27,8 +28,9 @@ def catalog():
         if "coordinates" in row:
             coords = row["coordinates"]
             require(type(coords) is list and len(coords) == 2)
-            require(all(type(v) in (int, float) and abs(v) <= limit
+            require(all(type(v) in (int, Decimal) and -limit <= v <= limit
                         for v, limit in zip(coords, (90, 180))))
+            row["coordinates"] = list(map(float, coords))
     return request["query"], rows
 
 
@@ -55,8 +57,18 @@ def evidence(query, reference):
     transform, mask = cv.estimateAffinePartial2D(a, b, method=cv.RANSAC, ransacReprojThreshold=3)
     if transform is None or not np.isfinite(transform).all():
         return None
-    keep = mask.ravel() != 0
-    count = min(len(np.unique(points[keep] // 4, axis=0)) for points in (a, b))
+    # Recheck the refined transform. Keep the closest fit first when cells overlap.
+    residual = np.linalg.norm(a @ transform[:, :2].T + transform[:, 2] - b, axis=1)
+    keep, left, right = [], set(), set()
+    for i in np.argsort(residual):
+        if not mask[i, 0] or residual[i] > 3:
+            continue
+        x, y = tuple(a[i] // 4), tuple(b[i] // 4)
+        if x not in left and y not in right:
+            keep.append(i)
+            left.add(x)
+            right.add(y)
+    count = len(keep)
     if count < max(12, .5 * len(pairs)):
         return None
     for points, area, floor in ((a, qw*qh, .15), (b, rw*rh, .025)):
@@ -79,11 +91,25 @@ def photo():
 
     def read(name):
         nonlocal remaining
-        raw = load(Path(name), min(remaining, 16*MIB))
+        file = Path(name)
+        require(".." not in file.parts)
+        raw = load(file, min(remaining, 16*MIB))
         remaining -= len(raw)
+        if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+            # Pillow stops CRC verification just before the IEND payload.
+            require(raw.endswith(b"\0\0\0\0IEND\xae\x42\x60\x82"))
+            with Image.open(BytesIO(raw), formats=("PNG",)) as png:
+                png.verify()
         with Image.open(BytesIO(raw), formats=("JPEG", "PNG", "WEBP")) as image:
             require(image.width * image.height <= 24_000_000 and max(image.size) <= 16384)
             require(getattr(image, "n_frames", 1) == 1)
+            if image.mode in ("I", "I;16"):
+                # Pillow clips these values at 255 when converting directly to L.
+                samples = np.asarray(image)
+                pixels = (samples // 257).astype(np.uint8)
+                if "transparency" in image.info:
+                    pixels[samples == image.info["transparency"]] = 255
+                return features(pixels)
             gray = image.convert("L")
             if "A" in image.getbands() or "transparency" in image.info:
                 # Ignore hidden pixels, including fully transparent copies.

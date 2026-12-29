@@ -9,7 +9,8 @@ import sys
 import tempfile
 import time
 
-from PIL import Image, ImageDraw
+import numpy as np
+from PIL import Image, ImageDraw, PngImagePlugin
 
 BIN = Path(os.environ.get("LSS_BIN", Path(__file__).resolve().parents[1] / "target/debug/lss")).resolve()
 
@@ -68,6 +69,10 @@ def check(root):
     print(f"{len(elapsed)}/{len(elapsed)} positive trials, 0/4 distractor hits. "
           f"Median {statistics.median(elapsed):.3f}s, max {max(elapsed):.3f}s per four-reference CLI call.")
 
+    gray = original.convert("L")
+    gray.save(root/"eight.png")
+    Image.fromarray(np.asarray(gray, dtype=np.uint16)*257).save(root/"sixteen.png")
+    assert run("sixteen.png", [dict(ref, path="eight.png")])["id"] == ref["id"]
     original.save(root/"copy.webp", lossless=True)
     assert run("copy.webp", [ref])["id"] == ref["id"]
     original.save(root/"copy.jpg", quality=45)
@@ -95,10 +100,11 @@ def check(root):
 
     (root/"private-link").symlink_to(ref["path"])
     (root/"private-bad").write_bytes(b"invalid")
-    (root/"private-big").write_bytes(bytes((16 << 20)+1))
+    (root/"truncated.png").write_bytes((root/ref["path"]).read_bytes()[:-12])
+    (root/"sub").mkdir()
     Image.new("1", (6000, 4001)).save(root/"large.png")
     original.save(root/"moving.png", save_all=True, append_images=[logo])
-    for bad in ("private-link", "private-bad", "private-big", "large.png", "moving.png", "../outside"):
+    for bad in ("private-link", "private-bad", "truncated.png", "large.png", "moving.png", "sub/../private.png"):
         run("private.png", [ref, dict(copy, path=bad)], "error")
     for coords in ([True, 0], [0, 181], [-91, 0], [float("nan"), 0], [1], None):
         run("private.png", [dict(ref, coordinates=coords)], "error")
@@ -107,11 +113,27 @@ def check(root):
         run("private.png", rows, "error")
     valid = json.dumps(dict(query="private.png", references=[ref])).encode()
     run(b'{"query":"ignored",' + valid[1:], None, "error")
-    run(valid + b" " * 65536, None, "error")
+    run(valid.replace(b"12.5", b"90.000000000000001"), None, "error")
+    run(valid.replace(b"-70", b"-180.000000000000001"), None, "error")
+    assert run(valid.ljust(65536), None)["id"] == ref["id"]
+    run(valid.ljust(65537), None, "error")
+    small = [dict(id=str(i), path="negative.png") for i in range(31)]
+    assert run("private.png", small + [ref])["id"] == ref["id"]
     # A valid small raster padded beyond the aggregate budget across nine reads.
-    with (root/"padded.png").open("wb") as f:
-        Image.new("L", (16, 16)).save(f, "PNG")
-        f.truncate(15 << 20)
+    tiny = Image.new("L", (16, 16))
+    tiny.save(root/"tiny.png")
+
+    def pad(size):
+        info = PngImagePlugin.PngInfo()
+        info.add(b"teST", bytes(size - (root/"tiny.png").stat().st_size - 12))
+        tiny.save(root/"padded.png", pnginfo=info)
+        assert (root/"padded.png").stat().st_size == size
+
+    pad(16 << 20)
+    run("tiny.png", [dict(copy, path="padded.png")], "no_match")
+    pad((16 << 20)+1)
+    run("tiny.png", [dict(copy, path="padded.png")], "error")
+    pad(15 << 20)
     padded = [dict(id=str(i), path="padded.png") for i in range(9)]
     run("private.png", padded[:8], "no_match")
     run("private.png", padded, "error")
