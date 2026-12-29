@@ -42,6 +42,23 @@ def geometry():
         assert not plausible(np.array([[1., 0, 0], [0, 1, 0], [-.00801, 0, 1]]), 100, 100, 100, 100)
 
     grid = np.float32([(x, y) for x in range(5, 96, 18) for y in range(5, 96, 30)])
+    # Good local matches can hide a horizon or near-horizon in the inverse.
+    for sx in (1.125, 1.5):
+        h = np.float64([[sx, 0, 0], [0, 1.35, 0], [.0125, 0, 1]])
+        assert plausible(h, 100, 100, 100, 100)
+        points = grid * [1., .75]
+        other = mod["project"](points, h).astype(np.float32)
+        with patch.object(cv, "findHomography", return_value=(h, np.ones((24, 1)))):
+            assert planar(points.astype(np.float32), other, 100, 100, 100, 100) is None
+    for shift, valid in [(60, True), (60.01, False)]:
+        h = np.float64([[1, 0, shift], [0, 1, 0], [0, 0, 1]])
+        assert plausible(h, 100, 100, 100, 100) == valid
+    for n in (60, 61):
+        points = np.resize(grid, (n, 2))
+        mask = np.zeros((n, 1))
+        mask[:24] = 1
+        with patch.object(cv, "findHomography", return_value=(np.eye(3), mask)):
+            assert bool(planar(points, points, 100, 100, 100, 100)) == (n == 60)
     h = np.diag([.7, .7, 1.])
     with patch.object(cv, "findHomography", return_value=(h, np.ones((24, 1)))):
         target = grid*.7

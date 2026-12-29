@@ -105,33 +105,46 @@ def project(points, h):
         return numerators / weights[:, None]
 
 
-def plausible(h, qw, qh, rw, rh):
-    corners = np.float64([[0, 0], [qw, 0], [qw, qh], [0, qh]])
+def frame(w, h):
+    return np.float64([[0, 0], [w, 0], [w, h], [0, h]])
+
+
+def stable(h, corners):
+    if not np.isfinite(h).all():
+        return False
     # A horizon crossing the image sends part of it through infinity.
     weights = corners @ h[2, :2] + h[2, 2]
     if not (np.all(weights > 0) or np.all(weights < 0)):
         return False
-    if min(abs(weights)) < .2 * max(abs(weights)):
+    return min(abs(weights)) >= .2 * max(abs(weights))
+
+
+def plausible(h, qw, qh, rw, rh):
+    corners = frame(qw, qh)
+    if not stable(h, corners):
         return False
-    mapped = project(corners, h) / [rw, rh]
-    if not np.isfinite(mapped).all() or np.abs(mapped).max() > 10:
+    mapped = project(corners, h)
+    if not np.isfinite(mapped).all() or np.abs(mapped / [rw, rh]).max() > 10:
         return False
     quad = mapped.astype(np.float32)
     area = cv.contourArea(quad, oriented=True)
-    if not (.25 <= area <= 4 and cv.isContourConvex(quad)):
+    size = rw * rh
+    if not (.25 * size <= area <= 4 * size and cv.isContourConvex(quad)):
         return False
-    frame = np.float32([[0, 0], [1, 0], [1, 1], [0, 1]])
-    intersection, _ = cv.intersectConvexConvex(quad, frame)
-    return intersection >= .4 * max(1, area)
+    # Keep pixel units so exact 40% overlaps survive conversion to float32.
+    intersection, _ = cv.intersectConvexConvex(quad, frame(rw, rh).astype(np.float32))
+    return intersection >= .4 * max(size, area)
 
 
 def planar(a, b, qw, qh, rw, rh):
     h, mask = cv.findHomography(a, b, cv.RANSAC, 3, maxIters=2000)
-    if h is None or not np.isfinite(h).all() or not plausible(h, qw, qh, rw, rh):
+    if h is None or not plausible(h, qw, qh, rw, rh):
         return None
     try:
         inverse = np.linalg.inv(h)
     except np.linalg.LinAlgError:
+        return None
+    if not stable(inverse, frame(rw, rh)):
         return None
     forward = np.linalg.norm(project(a, h) - b, axis=1)
     backward = np.linalg.norm(project(b, inverse) - a, axis=1)
