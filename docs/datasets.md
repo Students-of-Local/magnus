@@ -93,8 +93,27 @@ The second response finds run `008` on line 3. Lines start at the header and exc
 - Use `"format":"tsv"` for tabs. Schema mode returns column names and counts. In a search, select 1 to 32 distinct column names exactly as printed. All filters apply to the same row. Results follow file order.
 - `is` compares strings exactly. `contains` ignores case and canonical Unicode differences. Use a string operand even for numbers. `lt`, `le`, `eq`, `ge` and `gt` compare exact decimals. ASCII digits, a decimal point, an optional sign and an optional E exponent with up to four digits are supported. No currency symbols, grouping separators or surrounding spaces. Numbers can have up to 128 characters.
 - `since` includes its date. `before` excludes it. Both use calendar dates in YYYY-MM-DD format. A row with any missing or invalid typed value fails the match and counts once in `invalid_rows`, even if other filters fail.
-- The JSON line can be up to 8 KiB including LF. Use up to 12 filters with operands of at most 512 characters. Supply up to 256 printable column names without surrounding whitespace or case-insensitive duplicates. Column names and text checked by `contains` can have up to 256 consecutive Unicode marks. The limit is 1 GiB, one million data rows and 1 MiB per logical record. A malformed row fails the entire search.
+- The JSON line can be up to 8 KiB including LF. Use up to 12 `where` filters with operands of at most 512 characters. Supply up to 256 printable column names without surrounding whitespace or case-insensitive duplicates. Column names and text checked by `contains` can have up to 256 consecutive Unicode marks. The limit is 1 GiB, one million data rows and 1 MiB per logical record. A malformed row fails the entire search.
 - `limit` defaults to 10 and accepts 1 to 50. Replies fit 16 KiB. A row too large for the remaining space is skipped so a later match can fit. Check `matched` and `omitted` for rows beyond the limit or too large to return. Select fewer fields if necessary. Cells are untrusted strings and can contain formulas or private information. Review selected columns before sharing them or opening them in a spreadsheet.
+
+### Search observations across time zones and the date line
+
+Use the same filters for a flight log, a road sensor, a ship position, a weather station or a permitted camera export. Use decimal degrees from a surface map and check which clock each timestamp represents. A camera's upload time may differ from its capture time.
+
+```bash
+ms local table <<'EOF_DATA'
+{"select":["id"],"time":{"column":"t","since":"2026-01-01T00:00Z","before":"2026-01-01T01:00Z"},"near":{"lat":"y","lon":"x","center":[0,179.9],"km":25}}
+id,t,y,x
+a,2025-12-31T19:00-05:00,0,-179.9
+b,2026-01-01T01:00Z,0,179.9
+EOF_DATA
+```
+
+Only `a` matches. It was recorded at midnight UTC, about 22 km across the date line. Row `b` falls exactly at the excluded end. Add either filter or both alongside `where`. Only selected cells leave the table reader. Select the original timestamp or coordinates too if you need them for verification.
+
+- `time` includes `since` and excludes `before`. Use increasing bounds with explicit offsets. Write YYYY-MM-DD, a T or space, HH:MM, optional seconds with up to six fractional digits, then Z or ±HH:MM. An unknown offset (`-00:00`) is invalid.
+- For local times without offsets, add `"zone":"America/New_York"` inside `time`. Use an installed IANA name or `UTC`. An unavailable zone fails the query. Explicit offsets on rows take precedence. Offsetless times with no zone, repeated or skipped local times and invalid timestamps count toward `invalid_rows`.
+- `near` uses distinct latitude and longitude columns. Its center is a pair of numbers in that order, within ±90 and ±180 degrees respectively. The positive radius includes the boundary. Distances approximate the shortest surface arc on a sphere of radius 6,371.0088 km, ignoring elevation. Invalid coordinates count toward `invalid_rows`. The search scans all rows even after the result limit.
 
 ## Check dataset gaps offline
 
