@@ -499,6 +499,10 @@ Use a current, trusted yt-dlp binary for online media commands. The helper runs 
 
 An explicit proxy overrides ambient proxy and bypass settings. Input still goes to the helper in process arguments. Keep private links and search terms off shared machines. The helper can contact remote sites and follow redirects. Use an isolated environment with restricted network access for untrusted sources.
 
+For recent videos, try `ms media search "solar telescope" --platform ytsearchdate --limit 5 --json`. The alias `ytdate` does the same thing. YouTube receives the terms through yt-dlp. Both modes request one flat sample of up to 25 relevance matches without opening each video. The CLI ranks those matches by estimated publication time before applying your limit. Equal times keep provider order. Missing times come last. This can miss newer videos outside the sample.
+
+Treat `estimated_upload_date` (UTC, YYYYMMDD) as a lead. Relative labels can be off by a day or more. Check the original video before citing its date. Use `ytsearch` for provider relevance order. The separate YouTube metadata source in `proxy routes` is direct only. A transport proxy changes the network route. A third-party frontend would receive the query itself, so the recent search never falls back to one or imports browser cookies.
+
 ## Inspect public attention offline
 
 Use stable source IDs for public observations you have permission to analyze. Pipe a query followed by JSON Lines into the native Rust command.
