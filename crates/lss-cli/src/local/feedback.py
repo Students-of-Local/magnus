@@ -18,6 +18,10 @@ def unique(pairs):
 
 def folded(value):
     require(isinstance(value, str))
+    if value.isascii():
+        # ASCII is already NFC. Only tab, LF and CR are allowed controls.
+        require(not re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]", value))
+        return value.lower()
     # Bound canonical reordering work before calling normalize on untrusted strings.
     marks = 0
     for char in value:
@@ -29,9 +33,14 @@ def folded(value):
 
 
 def words(value):
+    value = folded(value)
+    if value.isascii():
+        tokens = re.findall("[a-z0-9]+", value)
+        require(tokens)
+        return tokens
     # Python's regular expression word class drops combining marks, including vowels.
     tokens, token = [], []
-    for char in folded(value):
+    for char in value:
         if char.isalnum() or (token and unicodedata.category(char).startswith("M")):
             token.append(char)
         elif token:
