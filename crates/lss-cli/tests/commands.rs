@@ -1087,6 +1087,76 @@ fn key_help_is_explicit_local_and_does_not_echo_inputs() {
 }
 
 #[test]
+fn quotes_find_original_bytes_and_keep_sources_private() {
+    use sha2::{Digest, Sha256};
+    let phrase = "Écho’s brass bell rang twice";
+    let source = "📝 éCHO'S—brass, bell\nrang twice!";
+    let input = format!(
+        "{}\n{}\n{}\n{}",
+        json!({"query":format!("«{phrase}»"),"min_words":3}),
+        json!({"text":"PRIVATE brass bell rang"}),
+        json!({"text":source,"id":"PRIVATE"}),
+        json!({"text":"brass bell nonsense rang twice"})
+    );
+    let out = same_json(&["local", "quotes"], input.as_bytes(), 0);
+    assert_eq!(out["sources"], 3);
+    assert_eq!(out["matches"], 2);
+    assert_eq!(
+        out["hits"][0],
+        json!({"row":2,"words":6,"full_query":true,
+        "query_bytes":[2,2+phrase.len()],"source_bytes":[5,source.len()-1],
+        "source_sha256":hex::encode(Sha256::digest(source))})
+    );
+    assert_eq!(out["hits"][1]["full_query"], false);
+    assert_eq!(out["hits"][1]["words"], 3);
+    for hidden in ["PRIVATE", "brass", "éCHO", "Écho"] {
+        assert!(!out.to_string().contains(hidden));
+    }
+}
+
+#[test]
+fn quotes_check_every_row_even_after_twenty_full_hits() {
+    let args = ["local", "quotes"];
+    let query = "{\"query\":\"one two three four five six\"}\n";
+    let split = "{\"text\":\"one two three\"}\n{\"text\":\"four five six\"}\n";
+    assert_eq!(
+        same_json(&args, format!("{query}{split}").as_bytes(), 0)["matches"],
+        0
+    );
+    let data = format!(
+        "{query}{}",
+        "{\"text\":\"one two three four five six\"}\n".repeat(23)
+    );
+    let out = same_json(&args, data.as_bytes(), 0);
+    assert_eq!(out["omitted"], 3);
+    assert_eq!(out["hits"][19]["row"], 20);
+    for bad in [
+        "PRIVATE",
+        r#"{"text":"x","text":"y"}"#,
+        r#"{"text":"..."}"#,
+        r#"{"text":"x","id":null}"#,
+        r#"["words"]"#,
+        r#"{"text":"x","more":true}"#,
+        &json!({"text":"x".repeat(4<<20)}).to_string(),
+    ] {
+        let err = same_json(&args, format!("{data}{bad}").as_bytes(), 2);
+        assert_eq!(err.as_object().unwrap().len(), 1);
+        assert!(!err["error"].as_str().unwrap().contains("PRIVATE"));
+    }
+    same_json(&args, query.as_bytes(), 2);
+    same_json(&["local", "quotes", "PRIVATE"], data.as_bytes(), 2);
+    for bad in [
+        "",
+        r#"{"query":"too short"}"#,
+        r#"{"query":"a b c","min_words":2}"#,
+        r#"{"query":"a b c","min_words":null}"#,
+        &json!({"query":"x ".repeat(125001)}).to_string(),
+    ] {
+        same_json(&args, format!("{bad}\n{split}").as_bytes(), 2);
+    }
+}
+
+#[test]
 fn similar_matches_exhaustive_intersections_and_ties() {
     use std::{cmp::Reverse, collections::HashSet};
     let mut texts = vec![
@@ -1265,75 +1335,5 @@ os.execv(sys.argv[1],[sys.argv[1],"local","similar"])
         assert!(out.stderr.is_empty());
         let err: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert!(err["error"].is_string() && err.get("hits").is_none());
-    }
-}
-
-#[test]
-fn quotes_find_original_bytes_and_keep_sources_private() {
-    use sha2::{Digest, Sha256};
-    let phrase = "Écho’s brass bell rang twice";
-    let source = "📝 éCHO'S—brass, bell\nrang twice!";
-    let input = format!(
-        "{}\n{}\n{}\n{}",
-        json!({"query":format!("«{phrase}»"),"min_words":3}),
-        json!({"text":"PRIVATE brass bell rang"}),
-        json!({"text":source,"id":"PRIVATE"}),
-        json!({"text":"brass bell nonsense rang twice"})
-    );
-    let out = same_json(&["local", "quotes"], input.as_bytes(), 0);
-    assert_eq!(out["sources"], 3);
-    assert_eq!(out["matches"], 2);
-    assert_eq!(
-        out["hits"][0],
-        json!({"row":2,"words":6,"full_query":true,
-        "query_bytes":[2,2+phrase.len()],"source_bytes":[5,source.len()-1],
-        "source_sha256":hex::encode(Sha256::digest(source))})
-    );
-    assert_eq!(out["hits"][1]["full_query"], false);
-    assert_eq!(out["hits"][1]["words"], 3);
-    for hidden in ["PRIVATE", "brass", "éCHO", "Écho"] {
-        assert!(!out.to_string().contains(hidden));
-    }
-}
-
-#[test]
-fn quotes_check_every_row_even_after_twenty_full_hits() {
-    let args = ["local", "quotes"];
-    let query = "{\"query\":\"one two three four five six\"}\n";
-    let split = "{\"text\":\"one two three\"}\n{\"text\":\"four five six\"}\n";
-    assert_eq!(
-        same_json(&args, format!("{query}{split}").as_bytes(), 0)["matches"],
-        0
-    );
-    let data = format!(
-        "{query}{}",
-        "{\"text\":\"one two three four five six\"}\n".repeat(23)
-    );
-    let out = same_json(&args, data.as_bytes(), 0);
-    assert_eq!(out["omitted"], 3);
-    assert_eq!(out["hits"][19]["row"], 20);
-    for bad in [
-        "PRIVATE",
-        r#"{"text":"x","text":"y"}"#,
-        r#"{"text":"..."}"#,
-        r#"{"text":"x","id":null}"#,
-        r#"["words"]"#,
-        r#"{"text":"x","more":true}"#,
-        &json!({"text":"x".repeat(4<<20)}).to_string(),
-    ] {
-        let err = same_json(&args, format!("{data}{bad}").as_bytes(), 2);
-        assert_eq!(err.as_object().unwrap().len(), 1);
-        assert!(!err["error"].as_str().unwrap().contains("PRIVATE"));
-    }
-    same_json(&args, query.as_bytes(), 2);
-    same_json(&["local", "quotes", "PRIVATE"], data.as_bytes(), 2);
-    for bad in [
-        "",
-        r#"{"query":"too short"}"#,
-        r#"{"query":"a b c","min_words":2}"#,
-        r#"{"query":"a b c","min_words":null}"#,
-        &json!({"query":"x ".repeat(125001)}).to_string(),
-    ] {
-        same_json(&args, format!("{bad}\n{split}").as_bytes(), 2);
     }
 }
