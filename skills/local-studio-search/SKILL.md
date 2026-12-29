@@ -30,6 +30,8 @@ For [binary offsets](../../docs/local-analysis.md#search-raw-bytes-in-any-file),
 
 For [family trees](../../docs/local.md#search-a-family-tree-and-map-its-evidence), run `ms local tree "Name" < family.ged` or use GEDZIP stdin. Follow resolved IDs with `--record`. Separate personal event points (`--map`) from register coverage (`--source-map`). Continue with `--after` and verify the file digest. Keep names and coordinates local. For a [large export](../../docs/local.md#search-a-whole-family-map), pipe the original to `ms local places index-tree DB` for events or `index-registers DB` for source coverage. Verify each hit by physical line and export digest.
 
+For a [photo without EXIF](../../docs/local.md#reverse-search-a-photo-offline), pipe a trusted local query and reference catalog to `ms local photo`. Check the original and source before using a lead. Keep locations private. Never assign reference coordinates to the query or infer identity. Abstain on `ambiguous` or `no_match`.
+
 For private [map exports](../../docs/local.md#index-a-point-layer-from-a-map), use `ms local places index-geojson`, `index-gpx` or `index-kml` with a new private database and stdin. Use `find` for a radius or `stream` for repeated queries. Check the source point by ordinal. Keep exact locations local.
 
 Without GPS, read two or more nearby signs and use [places clues](../../docs/local.md#find-a-place-from-signs-in-a-photo) on the private point index. Check `total` for alternatives. Coordinates identify a candidate map point only.
