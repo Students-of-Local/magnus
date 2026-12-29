@@ -2,14 +2,26 @@
 
 
 def phrase(text):
-    return " " + " ".join(re.findall(r"[^\W_]+", fold(text))) + " "
+    # A vowel sign or virama can distinguish two place names. Only strip
+    # combining accents on Latin letters, never generic mark categories.
+    chars = []
+    latin = False
+    for c in unicodedata.normalize("NFKD", text).casefold():
+        if unicodedata.category(c).startswith("M"):
+            if not (latin and unicodedata.combining(c)):
+                chars.append(c)
+        else:
+            latin = unicodedata.name(c, "").startswith("LATIN ")
+            chars.append(c if c.isalnum() else " ")
+    return " " + " ".join("".join(chars).split()) + " "
 
 
 def place_clues(path, req):
     require(type(req) is dict and req.keys() <= {"names", "radius_km", "limit"})
     names = req["names"]
     require(isinstance(names, list) and 2 <= len(names) <= 6)
-    require(all(isinstance(s, str) and 1 <= len(s) <= 80 and s.isprintable() for s in names))
+    require(all(isinstance(s, str) and 1 <= len(s) <= 80 and s.isprintable()
+                and any(c.isalnum() for c in s) for s in names))
     clues = [phrase(s) for s in names]
     require(all(s.strip() for s in clues) and len(set(clues)) == len(clues))
     radius = number(req["radius_km"], 0, 100)
@@ -26,7 +38,7 @@ def place_clues(path, req):
     select = "SELECT line,name,latitude,longitude FROM places"
     # The folded index column also contains region and category. It serves
     # only as a cheap necessary condition before checking the name itself.
-    token = max(clues[0].split(), key=len)
+    token = fold(max(clues[0].split(), key=len))
     anchors = visits = 0
     leads = []
     with reading(path, {"places": SCHEMA}) as db:

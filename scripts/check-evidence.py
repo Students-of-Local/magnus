@@ -72,6 +72,14 @@ class PlaceClues(unittest.TestCase):
         self.assertEqual([s["line"] for s in hit["support"]], [3, 7])
         self.assertEqual(self.find(radius_km=1)["total"], 0)
 
+    def test_vowel_marks_are_part_of_the_name(self):
+        self.index("का,0,0,,\nLibrary,0,0.01,,\nक,0,0.02,,\nक्,0,0.005,,\n")
+        hit, = self.find(names=["क", "Library"])["hits"]
+        self.assertEqual(hit["line"], 4)
+        hit, = self.find(names=["क्", "का", "क"])["hits"]
+        self.assertEqual((hit["line"], [s["line"] for s in hit["support"]]), (5, [2, 4]))
+        self.find(True, names=["™", "Library"])
+
     def test_full_name_resolves_nested_clues(self):
         self.index("207 St,0,0,,\nInwood-207 St,0,0.01,,\n"
                    "207 St / Inwood-207 St,0,0.001,,\nInwood-207 St / 207 St,0,0.002,,\n")
@@ -91,6 +99,7 @@ class PlaceClues(unittest.TestCase):
                    "Cafe Nordic,0,0,,\n"
                    "Cafe / Nord,0,0,,\n"
                    "Bakery,0,0,Cafe Nord,Cafe Nord\n"
+                   "Old Clock Tower with Cafe Nord,0,0,,\n"
                    "Clock Tower / Cafe Nord,0,0,,\n"
                    "Cafe Nord,0.02,0.02,,\n")
         self.assertEqual(self.find()["hits"], [])
@@ -112,7 +121,8 @@ class PlaceClues(unittest.TestCase):
         self.index("Clock Tower,0,0,,\nCafe Nord,0,0.01,,\nLibrary,0,0.012,,\n"
                    "Clock Tower,0,10,,\nCafe Nord,0,10.001,,\nLibrary,0,10.013,,\n")
         names = self.names+["Library"]
-        self.assertEqual([h["line"] for h in self.find(names=names)["hits"]], [5, 2])
+        for order in (names, [names[0], names[2], names[1]]):
+            self.assertEqual([h["line"] for h in self.find(names=order)["hits"]], [5, 2])
         self.assertEqual([h["line"] for h in self.find(names=names, radius_km=1.4)["hits"]], [2])
 
     def test_private_errors(self):
@@ -121,7 +131,9 @@ class PlaceClues(unittest.TestCase):
                        dict(names=["A", "B"*81]), dict(names=["A", 1]), dict(limit=True),
                        dict(radius_km=0), dict(radius_km=101), dict(extra="PRIVATE")):
             self.find(True, **update)
-        self.command("clues", " "*4097, True)
+        valid = json.dumps(dict(names=self.names, radius_km=1))
+        self.command("clues", valid.ljust(4096))
+        self.command("clues", valid.ljust(4097), True)
         self.command("clues", '{"names":[],"names":["a","b"],"radius_km":1}', True)
         self.db.chmod(0o644)
         self.find(True)
