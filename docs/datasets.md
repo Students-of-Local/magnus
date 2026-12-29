@@ -176,7 +176,7 @@ Both IDs are unique. The command exits 1 because the same question and choices a
 
 ### Find lightly edited passages
 
-Run this offline on the same ordered JSONL you want to inspect. The first line selects one string by JSON Pointer. For nested data, try `/data/title` or `/choices/0/0`.
+Use a blocking pipe or file redirect with the ordered JSONL you want to inspect. The first line selects one string by JSON Pointer. For nested data, try `/data/title` or `/choices/0/0`.
 
 ```bash
 ms local similar <<'ROWS'

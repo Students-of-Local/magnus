@@ -3,7 +3,7 @@ use serde::{Deserialize, de};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::io::{self, BufRead, IsTerminal, Read};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 
 const HELP: &str = r#"Pipe {"text":"/passage","threshold":80} then JSONL objects.
 Use a JSON Pointer and an integer Jaccard threshold from 50 to 100 (default 80).
@@ -89,7 +89,10 @@ struct Corpus {
     repeats: Vec<[usize; 2]>,
 }
 
-fn read(input: &mut impl BufRead) -> Checked<(Corpus, usize)> {
+fn read(
+    input: &mut impl BufRead,
+    [max_bytes, max_grams, max_entries]: [usize; 3],
+) -> Checked<(Corpus, usize)> {
     let mut buf = Vec::new();
     input
         .take(8193)
@@ -143,7 +146,7 @@ fn read(input: &mut impl BufRead) -> Checked<(Corpus, usize)> {
             .join(" ")
             .to_lowercase();
         normalized += text.len();
-        if text.len() > 65536 || normalized > 48 << 20 {
+        if text.len() > 65536 || normalized > max_bytes {
             return Err(LIMIT);
         }
         if let Some(&first) = seen.get(&text) {
@@ -157,7 +160,7 @@ fn read(input: &mut impl BufRead) -> Checked<(Corpus, usize)> {
         for g in chars.windows(4) {
             let id = ids.len() as u32;
             grams.push(*ids.entry([g[0], g[1], g[2], g[3]]).or_insert(id));
-            if ids.len() > 1_500_000 {
+            if ids.len() > max_grams {
                 return Err(LIMIT);
             }
         }
@@ -168,7 +171,7 @@ fn read(input: &mut impl BufRead) -> Checked<(Corpus, usize)> {
             continue;
         }
         total += grams.len();
-        if total > 32_000_000 {
+        if total > max_entries {
             return Err(LIMIT);
         }
         corpus.counts.resize(ids.len(), 0);
@@ -285,24 +288,107 @@ fn compare(mut c: Corpus, t: usize, mut visits: usize, mut work: usize) -> Check
     )
 }
 
+const CAPS: [usize; 3] = [48 << 20, 1_500_000, 32_000_000];
+
+#[cfg(unix)]
+fn blocking(stdin: &io::Stdin) -> bool {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    // F_GETFL takes no third argument. O_NONBLOCK differs by Unix ABI.
+    let nonblock = if cfg!(any(target_os = "linux", target_os = "android")) {
+        if cfg!(any(
+            target_arch = "mips",
+            target_arch = "mips64",
+            target_arch = "mips32r6",
+            target_arch = "mips64r6"
+        )) {
+            128
+        } else if cfg!(any(target_arch = "sparc", target_arch = "sparc64")) {
+            0x4000
+        } else {
+            2048
+        }
+    } else if cfg!(any(target_os = "solaris", target_os = "illumos")) {
+        128
+    } else {
+        4
+    };
+    // SAFETY: stdin owns the descriptor for the entire query.
+    let flags = unsafe { fcntl(stdin.as_raw_fd(), 3) };
+    flags >= 0 && flags & nonblock == 0
+}
+
+#[cfg(windows)]
+fn blocking(stdin: &io::Stdin) -> bool {
+    use std::{
+        os::windows::io::{AsRawHandle, RawHandle},
+        ptr::null_mut,
+    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileType(handle: RawHandle) -> u32;
+        fn GetNamedPipeHandleStateW(
+            handle: RawHandle,
+            state: *mut u32,
+            instances: *mut u32,
+            max: *mut u32,
+            timeout: *mut u32,
+            user: *mut u16,
+            size: u32,
+        ) -> i32;
+    }
+    let h = stdin.as_raw_handle();
+    let mut state = 0;
+    // SAFETY: stdin remains open, state is writable and optional outputs are null.
+    unsafe {
+        match GetFileType(h) {
+            1 => true, // disk
+            3 => {
+                GetNamedPipeHandleStateW(
+                    h,
+                    &mut state,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    0,
+                ) != 0
+                    && state & 1 == 0
+            } // PIPE_NOWAIT
+            _ => false,
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn blocking(_: &io::Stdin) -> bool {
+    false
+}
+
+fn emit(mut out: impl Write, value: impl std::fmt::Display) -> i32 {
+    if writeln!(out, "{value}").and_then(|_| out.flush()).is_ok() {
+        0
+    } else {
+        2
+    }
+}
+
 pub(super) fn run(args: &[std::ffi::OsString]) -> i32 {
     if args.len() == 1 && args[0] == "--help" {
-        println!("{HELP}");
-        return 0;
+        return emit(io::stdout().lock(), HELP);
     }
     let stdin = io::stdin();
-    let result = if !args.is_empty() || stdin.is_terminal() {
-        Err(INVALID)
+    let result = if !args.is_empty() || stdin.is_terminal() || !blocking(&stdin) {
+        Err("Use a blocking input stream and no additional arguments.")
     } else {
-        read(&mut stdin.lock()).and_then(|(c, t)| compare(c, t, 50_000_000, 1_000_000_000))
+        read(&mut stdin.lock(), CAPS).and_then(|(c, t)| compare(c, t, 50_000_000, 1_000_000_000))
     };
     match result {
-        Ok(report) => {
-            println!("{report}");
-            0
-        }
+        Ok(report) => emit(io::stdout().lock(), report),
         Err(error) => {
-            println!("{}", json!({"error":error}));
+            emit(io::stdout().lock(), json!({"error":error}));
             2
         }
     }
@@ -314,10 +400,20 @@ mod tests {
 
     #[test]
     fn similar_work_limits_fail_independently() {
-        let input = b"{\"text\":\"/v\"}\n{\"v\":\"abcdefghijklmnopqrstuvw\"}\n{\"v\":\"abcdefghijklmnopqrs\"}";
-        let scan = |visits, work| compare(read(&mut &input[..]).unwrap().0, 80, visits, work);
-        assert!(scan(0, usize::MAX).unwrap_err().starts_with("Posting"));
-        assert!(scan(usize::MAX, 35).unwrap_err().starts_with("Scoring"));
-        assert_eq!(scan(usize::MAX, 36).unwrap()["matches"], 1);
+        let input = b"{\"text\":\"/v\"}\n{\"v\":\"abcdefghijklmnopqrstu\"}\n{\"v\":\"abcdefghijklmnopqrs\"}";
+        let scan = |visits, work| compare(read(&mut &input[..], CAPS).unwrap().0, 80, visits, work);
+        assert!(scan(1, usize::MAX).unwrap_err().starts_with("Posting"));
+        assert!(scan(usize::MAX, 33).unwrap_err().starts_with("Scoring"));
+        assert_eq!(scan(2, 34).unwrap()["matches"], 1);
+    }
+
+    #[test]
+    fn similar_storage_limits_include_skips_and_repeats() {
+        let input = b"{\"text\":\"/v\"}\n{\"v\":\"abcdefghijklmnopqrs\"}\n{\"v\":\"abcdefghijklmnopqrs\"}\n{\"v\":\"a\"}";
+        assert!(read(&mut &input[..], [39, 16, 16]).is_ok());
+        for caps in [[38, 16, 16], [39, 15, 16], [39, 16, 15]] {
+            assert!(matches!(read(&mut &input[..], caps), Err(LIMIT)));
+        }
+        assert_eq!(emit(&mut [0u8; 1][..], "report"), 2);
     }
 }

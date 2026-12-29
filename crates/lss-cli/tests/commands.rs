@@ -1097,14 +1097,20 @@ fn similar_matches_exhaustive_intersections_and_ties() {
     ];
     for i in 0..80 {
         texts.push(format!(
-            "record {i} includes {} with notes on {}",
+            "記録 {i} includes {} with notes on {}",
             ["drainage", "temperature", "rainfall"][i % 3],
             "field sampling ".repeat(i % 5 + 1).trim_end()
         ));
     }
     let grams: Vec<HashSet<_>> = texts
         .iter()
-        .map(|s| s.as_bytes().windows(4).collect())
+        .map(|s| {
+            s.chars()
+                .collect::<Vec<_>>()
+                .windows(4)
+                .map(|g| g.to_vec())
+                .collect()
+        })
         .collect();
     let mut pairs = Vec::new();
     for (i, a) in grams.iter().enumerate() {
@@ -1166,8 +1172,8 @@ fn similar_resolves_pointers_and_keeps_representatives_private() {
     );
     assert_eq!(out["hits"][0]["rows"], json!([1, 9]));
     assert!(!out.to_string().contains("private"));
-    data.push_str(&line("  abcdefghijklmnopqr  "));
-    data.push_str(&line("  abcdefghijklmnopqrs  "));
+    data.push_str(&line("  漢bcdefghijklmnopqr  "));
+    data.push_str(&line("  漢bcdefghijklmnopqrs  "));
     data.push_str("{}\n{\"a/b\":{\"~\":[{\"\":42}]}}");
     let out = same_json(&args, data.as_bytes(), 0);
     assert_eq!(out["skipped"], 3);
@@ -1179,7 +1185,6 @@ fn similar_resolves_pointers_and_keeps_representatives_private() {
         "[]",
         "",
         &line(&"x".repeat(65537)),
-        &"x".repeat(1 << 20),
     ] {
         let err = same_json(&args, format!("{data}\n{bad}\n").as_bytes(), 2);
         assert!(err["error"].is_string() && err.get("hits").is_none());
@@ -1213,7 +1218,17 @@ fn similar_rejects_malformed_requests_and_empty_corpora() {
     for data in ["", "{}\n", "{\"v\":\"small\"}"] {
         same_json(&args, format!("{{\"text\":\"/v\"}}\n{data}").as_bytes(), 2);
     }
-    same_json(&["local", "similar", "bad"], b"", 2);
+    let good = "{\"text\":\"/v\"}\n{\"v\":\"abcdefghijklmnopqrs\"}\n";
+    same_json(&args, good.as_bytes(), 0);
+    let err = same_json(&["local", "similar", "bad"], good.as_bytes(), 2);
+    assert_eq!(err.as_object().unwrap().len(), 1);
+    for extra in [0, 1] {
+        let line = r#"{"v":"abcdefghijklmnopqrst","pad":""}"#;
+        let pad = "x".repeat((1 << 20) - 1 + extra - line.len());
+        let data = format!("{good}{}\n", line.replace("\"\"", &format!("\"{pad}\"")));
+        let out = same_json(&args, data.as_bytes(), if extra == 0 { 0 } else { 2 });
+        assert_eq!(out.get("hits").is_some(), extra == 0);
+    }
     for bin in [LSS, MS] {
         let help = invoke(bin, &["local", "similar", "--help"], b"");
         assert!(
@@ -1222,5 +1237,33 @@ fn similar_rejects_malformed_requests_and_empty_corpora() {
                     .unwrap()
                     .contains("threshold")
         );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn similar_refuses_prefilled_nonblocking_pipes() {
+    for bin in [LSS, MS] {
+        let out = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                r#"
+import os, sys
+r,w=os.pipe()
+os.set_blocking(r,False)
+os.write(w,b'{"text":"/v"}\n{"v":"abcdefghijklmnopqrst"}\n')
+os.close(w)
+os.dup2(r,0)
+os.execv(sys.argv[1],[sys.argv[1],"local","similar"])
+"#,
+                bin,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stderr.is_empty());
+        let err: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(err["error"].is_string() && err.get("hits").is_none());
     }
 }
