@@ -16,6 +16,10 @@ TYPES = {PREFIX+"trainedAlgorithmicMedia": "generated",
 NOTICE = "Untrusted declarations. No signature or authorship verified. Missing evidence proves nothing."
 
 
+def blank(value):
+    return not (value or "").strip(" \t\r\n")
+
+
 class Budget:
     remaining = 1 << 20
     elements = 20000
@@ -63,10 +67,13 @@ def jpeg(raw):
         if marker == 0xc0:
             require(not frame and data[0] == 8 and all(struct.unpack_from(">HHB", data, 1)))
             require(len(data) == 6+3*data[5])
+            for sampling, table in zip(data[7::3], data[8::3]):
+                require(1 <= sampling >> 4 <= 4 and 1 <= sampling & 15 <= 4 and table < 4)
             frame = set(data[6::3])
             require(len(frame) == data[5])
         elif marker == 0xda:
             require(1 <= data[0] <= 4 and len(data) == 4+2*data[0] and end < len(raw)-2)
+            require(all(t in (0, 1, 16, 17) for t in data[2:-3:2]))
             scan = set(data[1:-3:2])
             require(len(scan) == data[0] and scan <= frame and data[-3:] == b"\0\x3f\0")
             return
@@ -111,7 +118,10 @@ def properties(root):
     if root.tag == "adobe:ns:meta/\x1fxmpmeta":
         if BASE in root.attrib:
             return
-        root, = [child for child in root if child.tag == RDF+"RDF"]
+        graphs = [child for child in root if child.tag == RDF+"RDF"]
+        if len(graphs) != 1:
+            return
+        root = graphs[0]
     if root.tag != RDF+"RDF" or BASE in root.attrib:
         return
     for desc in root:
@@ -125,7 +135,7 @@ def properties(root):
             if not len(field):
                 if not field.attrib:
                     value = field.text
-                elif len(field.attrib) == 1 and not (field.text or "").strip():
+                elif len(field.attrib) == 1 and blank(field.text):
                     value = field.get(RDF+"resource")
             yield field.tag, value
 
@@ -174,7 +184,8 @@ def docx(raw):
     require(link.get("TargetMode", "Internal") == "Internal" and link.get("Target") in (main, "/"+main))
     types = part("[Content_Types].xml")
     require(types.tag == ct+"Types")
-    entry, = [e for e in types if e.tag == ct+"Override" and e.get("PartName", "").lower() == "/"+main]
+    overrides = [e for e in types if e.tag == ct+"Override" and e.get("PartName", "").lower() == "/"+main]
+    entry, = overrides or [e for e in types if e.tag == ct+"Default" and e.get("Extension", "").lower() == "xml"]
     require(entry.get("ContentType") == "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml")
     doc = part(main)
     require(doc.tag == w+"document")
@@ -182,12 +193,12 @@ def docx(raw):
     if not len(body) or body[0].tag != w+"p":
         return None, []
     p = body[0]
-    if (body.text or "").strip() or (p.tail or "").strip():
+    if not blank(body.text) or not blank(p.tail):
         return None, []
 
     def simple(node, tag):
-        return not (node.text or "").strip() and all(
-            c.tag == w+tag and not (c.tail or "").strip() for c in node)
+        return blank(node.text) and all(
+            c.tag == w+tag and blank(c.tail) for c in node)
 
     if not simple(p, "r") or not all(simple(r, "t") and all(not len(t) for t in r) for r in p):
         return None, []

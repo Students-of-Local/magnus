@@ -1350,7 +1350,8 @@ def check_generation(d, root, binary, private):
     ns = "http://schemas.openxmlformats.org/"
     link = f'<Relationship Id="rId1" Type="{ns}officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
     content = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
-    def docx(text, links=link, kind=content, before="", after="", duplicate=False, understate=False, codec=None):
+    def docx(text, links=link, kind=content, before="", after="", duplicate=False, understate=False,
+             codec=None, defaults="", total=None):
         buf = io.BytesIO()
         doc = (f'<w:document xmlns:w="{ns}wordprocessingml/2006/main"><w:body>{before}<w:p>'
                f'<w:r><w:t>{text[:4]}</w:t></w:r><w:r><w:t>{text[4:]}</w:t></w:r></w:p>'
@@ -1359,8 +1360,10 @@ def check_generation(d, root, binary, private):
             doc = ('\ufeff<?xml version="1.0" encoding="UTF-16"?>'+doc.decode()).encode(codec)
         with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr("_rels/.rels", f'<Relationships xmlns="{ns}package/2006/relationships">{links}</Relationships>')
-            z.writestr("[Content_Types].xml", f'<Types xmlns="{ns}package/2006/content-types">'
-                       f'<Override PartName="/word/document.xml" ContentType="{kind}"/></Types>')
+            override = f'<Override PartName="/word/document.xml" ContentType="{kind}"/>' if kind else ""
+            z.writestr("[Content_Types].xml", f'<Types xmlns="{ns}package/2006/content-types">{defaults}{override}</Types>')
+            if total:
+                doc += b" "*(total-len(doc)-sum(f.file_size for f in z.infolist()))
             if duplicate:
                 z.writestr("WORD/document.xml", doc)
             z.writestr("word/document.xml", doc+b" " if understate else doc)
@@ -1393,6 +1396,17 @@ def check_generation(d, root, binary, private):
         check("docx", docx(line, links=links), None)
     for kw in (dict(kind="wrong"), dict(duplicate=True), dict(understate=True)):
         check("docx", docx(line, **kw), None)
+    default = f'<Default Extension="xml" ContentType="{content}"/>'
+    for kind, defaults in (("", default), (content, default.replace(content, "other"))):
+        check("docx", docx(line, kind=kind, defaults=defaults), "edited", "word/document.xml/p1/document/edited")
+    for kind, defaults in (("", default*2), ("other", default)):
+        check("docx", docx(line, kind=kind, defaults=defaults), None)
+    for position in ("before", "after"):
+        check("docx", docx(line, **{position: "&#xA0;"}))
+    for extra, result in ((0,"unknown"), (1,None)):
+        check("docx", docx("x", total=(1 << 20)+extra), result)
+        # The two package parts contain four nodes and the document contains ten.
+        check("docx", docx("x", after="<w:p/>"*(20000-14+extra)), result)
     check("docx", docx("a"*(1 << 20)), None)
 
     # A one-pixel grayscale JPEG with standard XMP inserted after JFIF.
@@ -1434,6 +1448,12 @@ def check_generation(d, root, binary, private):
         for packet, match in ((made,g), (changed,e)):
             check("png", png(bad, packet), "conflicting", match)
             check("png", png(packet, bad), "conflicting", match)
+    nested = made.replace(b"<r:RDF", b"<a><r:RDF").replace(b"</r:RDF>", b"</r:RDF></a>")
+    for pair in ((nested, changed), (changed, nested)):
+        check("png", png(*pair), "edited", e)
+    mixed = xmp(f'<i:DigitalSourceType r:resource="{prefix}{gen}">&#xA0;</i:DigitalSourceType>')
+    check("png", png(mixed))
+    check("png", png(mixed, changed), "conflicting", e)
     for pair in ((made, changed), (changed, made)):
         check("png", png(*pair), "conflicting", g, e)
     excluded = [xmp(attrs=attr, subject=s) for s in ("", 'r:about="other"', 'r:about="" r:ID="x"', 'r:about="" r:nodeID="x"')]
@@ -1447,6 +1467,8 @@ def check_generation(d, root, binary, private):
     sample = jpeg(made)
     frame = sample[sample.index(b"\xff\xc0"):][:13]
     progressive = frame.replace(b"\xff\xc0", b"\xff\xc2")
+    for invalid in (b"\0\0", b"\x51\0", b"\x11\4"):
+        check("jpeg", sample.replace(frame, frame[:-2]+invalid), None)
     for mix in (frame+progressive, progressive+frame, progressive):
         check("jpeg", sample.replace(frame, mix), None)
     for scan in (b"", b"\xff\xda\0\x0a\2\1\0\2\0\0?\0", b"\xff\xda\0\10\1\1\0\1?\0"):
