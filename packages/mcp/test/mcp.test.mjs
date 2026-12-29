@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFile, spawnSync } from "node:child_process";
 import http from "node:http";
 import { readFileSync, mkdtempSync, rmSync, writeFileSync, readdirSync, mkdirSync, symlinkSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -2433,8 +2434,34 @@ test("private save sends names only to the trusted loopback SOCKS listener", asy
   assert.deepEqual(names,["first.invalid","second.invalid","blocked.invalid","deny.invalid"]);
 });
 
+// Synchronous children block Node's test timers. Give the child itself a deadline
+// and report only a stable fixture name, never its arguments, output or environment.
+function offlineFixture(label, command, args, options = {}) {
+  const result = spawnSync(command, args, { timeout: 10000, ...options, killSignal: "SIGKILL" });
+  if (result.error || result.signal) {
+    throw new Error(`${label}: ${result.error?.code ?? result.signal ?? "spawn failed"}`);
+  }
+  return result;
+}
+
+test("offline fixture deadlines stop blocked pipes and leave the next command usable", () => {
+  // This independent child timer also ends the test if the parent deadline regresses.
+  const stalled = `
+    process.on("SIGTERM", () => {});
+    process.stderr.write("PRIVATE fixture output");
+    setTimeout(() => process.exit(2), 4000);
+  `;
+  assert.throws(
+    () => offlineFixture("history timeout probe", process.execPath, ["-e", stalled],
+      { input: Buffer.alloc(9 * 1024 * 1024, 42), timeout: 250 }),
+    { message: "history timeout probe: ETIMEDOUT" },
+  );
+  const next = offlineFixture("recovery probe", process.execPath, ["-e", "process.stdout.write('ok')"], { encoding: "utf8" });
+  assert.equal(next.status, 0);
+  assert.equal(next.stdout, "ok");
+});
+
 test("private profile accepts only piped queries and never falls back to the daemon", { skip: process.platform === "win32" }, async () => {
-  const { execFileSync, spawnSync } = await import("node:child_process");
   const { privateLookup } = await import("../dist/private.js");
   const dir = mkdtempSync(path.join(tmpdir(), "private-profile-"));
   const binary = path.join(dir, "fixture");
@@ -2445,11 +2472,13 @@ test("private profile accepts only piped queries and never falls back to the dae
     await new Promise(resolve => daemon.listen(0, "127.0.0.1", resolve));
     const env = { ...process.env, LSS_BIN: binary, LSS_PRIVATE_TOR_PORT: "9150", LSS_CONFIG: "SENTINEL",
       LSS_SERVER_TOKEN: "SENTINEL", LSS_SERVER_URL: "http://127.0.0.1:" + daemon.address().port };
-    const config = JSON.parse(execFileSync(process.execPath, [cliEntry, "--private-search", "--print-config"], {env}));
+    const printed = offlineFixture("private config", process.execPath, [cliEntry, "--private-search", "--print-config"], { env });
+    assert.equal(printed.status, 0);
+    const config = JSON.parse(printed.stdout);
     const entry = config.mcpServers["local-studio-search"];
     assert.deepEqual(entry.args, [cliEntry, "--private-search"]);
     assert.deepEqual(entry.env, { LSS_BIN: binary, LSS_PRIVATE_TOR_PORT: "9150" });
-    assert.equal(spawnSync(process.execPath, [...entry.args, "--compact", "--print-config"]).status, 1);
+    assert.equal(offlineFixture("private options", process.execPath, [...entry.args, "--compact", "--print-config"]).status, 1);
     writeFileSync(binary, `#!${process.execPath}
 const q = require("node:fs").readFileSync(0, "utf8");
 require("node:fs").appendFileSync(process.argv[1]+".calls", "x");
@@ -2511,7 +2540,6 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
 });
 
 test("offline mentions verifies scopes before exporting any text", async t => {
-  const {spawnSync} = await import("node:child_process");
   const {copyFileSync} = await import("node:fs");
   const root = mkdtempSync(path.join(tmpdir(),"mentions-"));
   t.after(() => rmSync(root,{recursive:true,force:true}));
@@ -2528,9 +2556,9 @@ test("offline mentions verifies scopes before exporting any text", async t => {
   const query = {phrases:["C++","Café","A & B","Atlas Studio"]};
   const run = (pages, code=0, flags=["--export"], config=query) => {
     const input = [config,...pages].map(page=>typeof page==="string"?page:JSON.stringify(page)).join("\n");
-    const r = spawnSync(exe,["local","mentions",...flags],{cwd:root,input,encoding:"utf8",timeout:8000,
+    const r = offlineFixture("mentions", exe,["local","mentions",...flags],{cwd:root,input,encoding:"utf8",timeout:8000,
       env,maxBuffer:3*1024*1024});
-    assert.equal(r.status,code,r.error?.message ?? r.stdout.slice(0,200));
+    assert.equal(r.status, code, "mentions");
     assert.equal(r.stderr,"");
     assert.doesNotMatch(r.stdout,/sentinel|https?:|traceback/i);
     const result = JSON.parse(r.stdout);
@@ -2644,17 +2672,18 @@ test("offline mentions verifies scopes before exporting any text", async t => {
 });
 
 test("private offline preservation survives source loss and storage failures", {skip: process.platform === "win32"}, async () => {
-  const {execFileSync} = await import("node:child_process");
-  execFileSync("python3", ["-IB", path.resolve(here, "../../../scripts/test-preserve.py"), resolveLssBinary()]);
+  const result = offlineFixture("preservation", "python3",
+    ["-IB", path.resolve(here, "../../../scripts/test-preserve.py"), resolveLssBinary()], { timeout: 120000 });
+  assert.equal(result.status, 0, "preservation suite");
 });
 
 test("pinned local history distinguishes observations, claims and people", async t => {
-  const {spawnSync} = await import("node:child_process");
   const {createHash} = await import("node:crypto");
   const sha = input => createHash("sha256").update(input).digest("hex");
   const run = (input, ok = true, pin = sha(input)) => {
-    const p = spawnSync(resolveLssBinary(),["local","provenance","--history",pin],{input,encoding:"utf8"});
-    assert.equal(p.status,ok ? 0 : 2,p.stdout.slice(0,120));
+    const label = `history (${Buffer.byteLength(input)} bytes)`;
+    const p = offlineFixture(label, resolveLssBinary(), ["local","provenance","--history",pin], {input,encoding:"utf8"});
+    assert.equal(p.status, ok ? 0 : 2, label);
     assert.doesNotMatch(p.stdout + p.stderr,/SENTINEL/);
     const result = JSON.parse(p.stdout);
     if (!ok) assert.deepEqual(Object.keys(result),["error"]);
@@ -2724,7 +2753,26 @@ test("pinned local history distinguishes observations, claims and people", async
     return s.replace("SENTINEL","x".repeat(1024*1024 - s.length + 8));
   });
   run(large.slice(0,8).join(""));
-  run(large.join(""),false);
+  // The reader stops at 8 MiB + 1. With a longer pipe, a write can still
+  // be pending when it exits. Observe the CLI exit separately from the writer.
+  const overflow = large.join("");
+  const label = `history (${Buffer.byteLength(overflow)} bytes)`;
+  const rejected = await new Promise((resolve, reject) => {
+    const child = execFile(resolveLssBinary(), ["local", "provenance", "--history", sha(overflow)],
+      { timeout: 10000, killSignal: "SIGKILL" }, (err, stdout, stderr) => {
+        if (err?.code !== 2 || err.signal || err.killed) {
+          reject(new Error(`${label}: ${err?.signal ?? err?.code ?? "expected rejection"}`));
+        } else {
+          resolve({ stdout, stderr });
+        }
+      });
+    child.stdin.on("error", err => {
+      if (err.code !== "EPIPE") reject(new Error(`${label}: ${err.code}`));
+    });
+    child.stdin.end(overflow);
+  });
+  assert.doesNotMatch(rejected.stdout + rejected.stderr, /SENTINEL/);
+  assert.deepEqual(Object.keys(JSON.parse(rejected.stdout)), ["error"]);
   run(" "+large.slice(0,8).join(""),false);
   const rows = Array.from({length:129},(_,i)=>obs(new Date(1000*i).toISOString().replace(".000",""),{}));
   run(lines(rows.slice(0,128)));
@@ -2747,7 +2795,6 @@ test("pinned local history distinguishes observations, claims and people", async
 });
 
 test("verified copy never replaces a destination or publishes mismatched input", {skip:process.platform==="win32"}, async t => {
-  const {spawnSync} = await import("node:child_process");
   const {createHash} = await import("node:crypto");
   const {statSync,realpathSync} = await import("node:fs");
   const dir = realpathSync(mkdtempSync(path.join(tmpdir(),"verified-")));
@@ -2756,8 +2803,8 @@ test("verified copy never replaces a destination or publishes mismatched input",
   const sha = createHash("sha256").update(raw).digest("hex");
   const file = path.join(dir,"raw");
   const copy = (dest,input,ok = false) => {
-    const p = spawnSync(resolveLssBinary(),["local","provenance","--copy",sha,dest],{input,encoding:"utf8"});
-    assert.equal(p.status,ok ? 0 : 2,p.stdout);
+    const p = offlineFixture("verified copy", resolveLssBinary(),["local","provenance","--copy",sha,dest],{input,encoding:"utf8"});
+    assert.equal(p.status, ok ? 0 : 2, "verified copy");
     if (ok) assert.equal(JSON.parse(p.stdout).bytes,raw.length);
     else assert.deepEqual(Object.keys(JSON.parse(p.stdout)),["error"]);
   };
@@ -2779,7 +2826,6 @@ test("verified copy never replaces a destination or publishes mismatched input",
 });
 
 test("offline provenance separates platform hints, publisher claims and package declarations", { skip: process.platform === "win32" }, async t => {
-  const { spawnSync } = await import("node:child_process");
   const dir = mkdtempSync(path.join(tmpdir(), "site-audit-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const audit = path.join(dir, "audit");
@@ -2797,10 +2843,10 @@ exec(start)
 ' "$@"
 `, { mode: 0o700 });
   const env = { ...process.env, AUDIT_PYTHON: process.env.LSS_LOCAL_PYTHON || "python3", LSS_LOCAL_PYTHON: audit };
-  assert.equal(spawnSync(audit, ["-I", "-c", "import socket; socket.socket()"], { env }).status, 67);
+  assert.equal(offlineFixture("socket control", audit, ["-I", "-c", "import socket; socket.socket()"], { env }).status, 67);
   const run = (obj, ok = true) => {
     const input = typeof obj === "string" ? obj : JSON.stringify(obj);
-    const p = spawnSync(resolveLssBinary(), ["local", "provenance"], { input, env, encoding: "utf8", timeout: 5000 });
+    const p = offlineFixture("site provenance", resolveLssBinary(), ["local", "provenance"], { input, env, encoding: "utf8", timeout: 5000 });
     assert.equal(p.signal, null);
     assert.equal(p.status, ok ? 0 : 2);
     assert.equal(p.stderr, "");
@@ -2869,12 +2915,11 @@ exec(start)
 });
 
 test("offline audit locates possible disclosures without repeating any input", { skip: process.platform === "win32" }, async t => {
-  const { spawnSync } = await import("node:child_process");
   const dir = mkdtempSync(path.join(tmpdir(), "audit-"));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   const binary = resolveLssBinary();
   function run(input, args = [], fail = false) {
-    const p = spawnSync(binary, ["local", "audit", ...args], {
+    const p = offlineFixture("audit", binary, ["local", "audit", ...args], {
       input, encoding:"utf8", cwd:dir, env:{PATH:process.env.PATH, HOME:dir}, timeout:10000,
     });
     assert.equal(p.status,fail ? 2 : 0);
@@ -2924,15 +2969,14 @@ test("offline audit locates possible disclosures without repeating any input", {
 });
 
 test("offline traces search reviewed exports without exposing raw events", { skip: process.platform === "win32" }, async t => {
-  const { spawnSync } = await import("node:child_process");
   const { chmodSync, existsSync, linkSync, statSync, symlinkSync, unlinkSync } = await import("node:fs");
   const binaryPath = resolveLssBinary();
   const dir = mkdtempSync(path.join(tmpdir(), "traces-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const db = path.join(dir, "PRIVATE ?#.db");
   function run(op, input, fail = false, file = db) {
-    const p = spawnSync(binaryPath, ["local", "traces", op, file], { input, encoding: "utf8", timeout: 10000 });
-    assert.equal(p.status, fail ? 2 : 0, p.stdout);
+    const p = offlineFixture("traces", binaryPath, ["local", "traces", op, file], { input, encoding: "utf8", timeout: 10000 });
+    assert.equal(p.status, fail ? 2 : 0, "traces");
     assert.equal(p.stderr, "");
     assert.doesNotMatch(p.stdout, /PRIVATE|CANARY/);
     assert.ok(Buffer.byteLength(p.stdout) <= 16384);
