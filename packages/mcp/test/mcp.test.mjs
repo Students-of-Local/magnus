@@ -1854,7 +1854,7 @@ def with_prelude(name):
     return pathlib.Path(f"local/{name}.py").read_text("utf8") + "\\n" + source
 programs = {"table": with_prelude("table_dates"), "dataset": with_prelude("collect"), "coverage": with_prelude("coverage")}
 for tool, program in programs.items():
-    args = ["python3", "-I", "-c", start, program, tool, "--help"]
+    args = ["python3"] + (["-B"] if tool == "coverage" else []) + ["-I", "-c", start, program, tool, "--help"]
     windows = [arg.replace("\\n", "\\r\\n") for arg in args]
     assert len(subprocess.list2cmdline(windows).encode("utf-16-le")) // 2 + 1 <= 32000, tool
 sys.argv = ["lss local table"]
@@ -2166,6 +2166,10 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   const repeated = check(byContent,[...examples,sample(4,1,"third"),sample(5,2,"fourth")],1);
   assert.equal(repeated.content.conflicting_labels,1);
   assert.equal(repeated.content.cross_split,1);
+  const separate = check(byContent,[sample(1,"A",null),sample(2,null,"train"),
+    sample(3,"B","train"),sample(4,"B","test")],1).content;
+  assert.deepEqual(separate.conflicting_label_examples,[[1,3]]);
+  assert.deepEqual(separate.cross_split_examples,[[2,4]]);
   const single = sample(1,false,"train");
   assert.equal(check(byContent,[single],0).content.distinct,1);
   assert.equal(check(byContent,[sample(1," ","train")],1).content.missing_labels,1);
@@ -2196,7 +2200,11 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   assert.equal(manifestContent.content.conflicting_labels,0);
   assert.deepEqual(manifestContent.content.duplicate_examples,[[1,2]]);
   const twelve = Array.from({length:12},(_,i)=>"/"+i);
-  check({...key,content:twelve},[{id:1,...twelve}],0);
+  check({...key,content:twelve},[{id:1,...twelve},{id:2,...twelve,11:"other"}],0);
+  const last = check(fields,[{id:1,x:"same",y:1},{id:2,x:"same",y:2},{id:3,x:"same",y:2}],1).content;
+  assert.equal(last.distinct,2);
+  assert.equal(last.duplicate_rows,1);
+  assert.deepEqual(last.duplicate_examples,[[2,3]]);
   for(const content of [[],null,"/x",[""],["bad"],["/x~2"],[false],["/x","/x"],["/x/y","/x"],[...twelve,"/extra"]])
     check({...key,content},[single],2);
   for(const label of [null,false,"","x","/x","/y/0","/~2"])
