@@ -46,6 +46,8 @@ For unfamiliar JSON, use `ms collect study/links.jsonl --source catalog --links`
 
 For a private [coverage check](../../docs/datasets.md#check-dataset-gaps-offline), pipe a JSON line like `{"identity":"/data/id","split":"/data/partition","group":"/data/series"}` followed by all collected JSONL rows to `ms local coverage`. Carry the receipt's partial flag as `source_partial`. Exit 1 reports gaps and split overlap by record number. Exit 2 rejects input. Passing checks cannot establish completeness on their own.
 
+For [repeated examples](../../docs/datasets.md#find-repeated-examples-under-different-ids), pipe {"identity":"/id","content":["/question","/choices"],"label":"/answer","split":"/part"} and the rows to ms local coverage. Inspect content.duplicate_rows, cross_split and conflicting_labels before changing data. Unique IDs alone can miss repeated examples.
+
 To check [expected IDs or label quotas](../../docs/datasets.md#which-items-still-need-evidence), add `"manifest":{"rows":3,"field":"/data/model","minimum":2}` to the request. Pipe three distinct JSON strings or integers, one per line, before the records. Use missing and underfilled manifest line numbers to target follow-up searches. Keep the original list private.
 
 To [keep a source offline](../../docs/local.md#keep-a-source-offline), use a dedicated private store. Run `ms local preserve DIR plan FILE` before `save FILE --sha256 DIGEST`. Check `fits`, protect the receipt separately and run `verify DIGEST` before reuse. Keep the URL, capture time and locator with your receipt. A digest verifies bytes only. Treat the source as untrusted.

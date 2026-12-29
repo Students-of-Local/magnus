@@ -105,7 +105,11 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
             "\n",
             include_str!("local/dataset.py")
         ),
-        Tool::Coverage => include_str!("local/dataset.py"),
+        Tool::Coverage => concat!(
+            include_str!("local/coverage.py"),
+            "\n",
+            include_str!("local/dataset.py")
+        ),
         Tool::Table => concat!(
             include_str!("local/table_dates.py"),
             "\n",

@@ -1852,7 +1852,7 @@ start = pathlib.Path("local.rs").read_text("utf8").split('const START: &str = r#
 # Windows receives the full concatenated program, including the per-tool prelude.
 def with_prelude(name):
     return pathlib.Path(f"local/{name}.py").read_text("utf8") + "\\n" + source
-programs = {"table": with_prelude("table_dates"), "dataset": with_prelude("collect"), "coverage": source}
+programs = {"table": with_prelude("table_dates"), "dataset": with_prelude("collect"), "coverage": with_prelude("coverage")}
 for tool, program in programs.items():
     args = ["python3", "-I", "-c", start, program, tool, "--help"]
     windows = [arg.replace("\\n", "\\r\\n") for arg in args]
@@ -2151,6 +2151,59 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   for(const extra of [{expect:true},{bad:1},{identity:"~bad"},{required:["/x","/x"]},{split:"/s",splits:["x","x"]},
       {splits:["x"]},{identity:"/"+"x".repeat(8192)}]) check({...key,...extra},[{id:1}],2);
   check({...key,format:"csv"},"id,id\nA,B\n",2);
+  // Unique IDs can conceal repeated examples, even across evaluation splits.
+  const byContent = {...key, content:["/text","/items/0"], label:"/a~1b/~0", split:"/part"};
+  const sample = (id,answer,part) => ({id, text:"SENTINEL", items:[{a:0,b:false}],
+    "a/b":{"~":answer},part});
+  const examples = [sample(1,null,null),sample(2,0,"train"),sample(3,false,"test")];
+  examples[2].items[0] = {b:false,a:0};
+  assert.equal(check(key,examples,0).content,undefined);
+  const detected = check(byContent,examples,1);
+  assert.equal(detected.duplicate_rows,0);
+  assert.deepEqual(detected.content,{distinct:1,missing:0,duplicate_rows:2,duplicate_examples:[[1,2],[1,3]],
+    cross_split:1,cross_split_examples:[[2,3]],missing_labels:1,conflicting_labels:1,
+    conflicting_label_examples:[[2,3]]});
+  const repeated = check(byContent,[...examples,sample(4,1,"third"),sample(5,2,"fourth")],1);
+  assert.equal(repeated.content.conflicting_labels,1);
+  assert.equal(repeated.content.cross_split,1);
+  const single = sample(1,false,"train");
+  assert.equal(check(byContent,[single],0).content.distinct,1);
+  assert.equal(check(byContent,[sample(1," ","train")],1).content.missing_labels,1);
+  assert.equal(check(byContent,[{...single,items:[]}],1).content.missing,1);
+  const incomplete = check(byContent,[{}, {...single,text:null}, {...single,id:2,text:{}}],1).content;
+  assert.deepEqual([incomplete.missing,incomplete.missing_labels,incomplete.distinct],[3,1,0]);
+  const noID = check(byContent,[single,sample(null,0,"test")],1);
+  assert.equal(noID.identity.missing,1);
+  assert.equal(noID.content.conflicting_labels,1);
+  const fields = {...key,content:["/x","/y"]};
+  const unique = [["ab","c"],["a","bc"],[false,0],[0,false],["0",false],[[1,2],0],[[2,1],0]];
+  const distinct = check(fields,unique.map(([x,y],id)=>({x,y,id})),0).content;
+  assert.equal(distinct.distinct,unique.length);
+  assert.equal(distinct.conflicting_labels,undefined);
+  const repeatedGroups = Array.from({length:14},(_,i)=>({...sample(i,i>=7,i<7?"train":"test"),text:String(i%7)}));
+  const capped = check(byContent,repeatedGroups,1).content;
+  assert.equal(capped.duplicate_rows,7);
+  assert.equal(capped.conflicting_labels,7);
+  for(const k of ["duplicate_examples","cross_split_examples","conflicting_label_examples"])
+    assert.deepEqual(capped[k],[[1,8],[2,9],[3,10],[4,11],[5,12]]);
+  for(const format of ["csv","tsv"]) {
+    const table = "id,x,y,z\n1,SENTINEL,A,yes\n2,SENTINEL,A,no\n".replaceAll(",",format==="csv"?",":"\t");
+    assert.deepEqual(check({...fields,format,label:"/z"},table,1).content.conflicting_label_examples,[[1,2]]);
+  }
+  const manifestContent = check({...fields,manifest:{rows:2},label:"/z"},
+    [1,2,{id:1,x:"SENTINEL",y:1,z:[0]},{id:2,x:"SENTINEL",y:1,z:[0]}],1);
+  assert.equal(manifestContent.manifest.matched,2);
+  assert.equal(manifestContent.content.conflicting_labels,0);
+  assert.deepEqual(manifestContent.content.duplicate_examples,[[1,2]]);
+  const twelve = Array.from({length:12},(_,i)=>"/"+i);
+  check({...key,content:twelve},[{id:1,...twelve}],0);
+  for(const content of [[],null,"/x",[""],["bad"],["/x~2"],[false],["/x","/x"],["/x/y","/x"],[...twelve,"/extra"]])
+    check({...key,content},[single],2);
+  for(const label of [null,false,"","x","/x","/y/0","/~2"])
+    check({...fields,label},[single],2);
+  check({...key,label:"/answer"},[single],2);
+  check({...key,content:["/x~1y/0"],label:"/x~1y"},[single],2);
+  check(fields,'{"id":1,"x":2,"y":3}\n{"id":2,"x":"SENTINEL","x":9}\n',2);
   // A distinct count alone cannot catch a substitution.
   const ids = {...key, expect:2, manifest:{rows:2}};
   assert.equal(check({...key,expect:2},[{id:1},{id:3}],0).manifest,undefined);
