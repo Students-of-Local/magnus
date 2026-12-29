@@ -214,7 +214,7 @@ Expect row 2 for question 1 and row 3 for question 2. Keep the original JSONL in
 
 For harder questions, use the default five hits. Include both the question and a second phrasing that a record keeper might use. For example, pair "Where are old ship passenger lists kept?" with "archives of historical vessel manifests". Compare the two ranked lists and check the evidence in the original rows. A near match may say the opposite.
 
-**When repeated passages fill the results**, add `"distinct":true`. Magnus keeps the first searchable row for each identical selected text before it creates windows or ranks answers. This works with `sentences` and `rerank`. If two records have the same description but different URLs, only the first can appear. Keep the original rows for attribution. Omit the option to see every source. Repeated wording alone cannot establish independent corroboration.
+**When repeated passages fill the results**, add `"distinct":true`. The search keeps the first searchable row for each identical selected text before it creates windows or ranks answers. This works with `sentences` and `rerank`. If two records have the same description but different URLs, only the first can appear. Keep the original rows for attribution. Omit the option to see every source. Repeated wording alone cannot establish independent corroboration.
 
 The `duplicates` count covers suppressed copies. `rows`, `partial_rows` and hit positions still count original input rows. Empty or missing fields count as skipped. A duplicate alone does not set `partial`. The comparison uses an in-memory SHA-256 digest of the decoded field. Case, spacing and Unicode normalization differences stay distinct.
 
