@@ -400,6 +400,16 @@ Run `lss proxy routes --json` for an offline summary. It counts configured and c
 
 For private web or official X keyword search, use `--private`. LSS stops if it cannot select a route. Ordinary web `--proxy` can fall back to direct access. Built-in YouTube metadata requires direct access and refuses proxy or private requests. Keep the privacy requirement and skip that source if necessary. The command cannot determine whether a system VPN or tunnel carries the traffic. Use a service you trust and are authorized to use. A free endpoint can observe traffic metadata. Never use a route to bypass a provider block.
 
+Before sending a query, check `possible_recipients` in the route report. It lists possible destinations by operation, including fallbacks. It cannot tell which service will answer. A proxy changes the network path. Each service contacted still sees the input sent to it.
+
+| Operation | Who can see the input |
+| --- | --- |
+| X post lookup | The official API when configured, public X services, configured embed services (FxTwitter and VxTwitter by default), and Wayback can receive a post ID. A supplied handle can travel with it. |
+| Reddit search | Reddit via configured OAuth or public RSS, the configured archive for subreddit searches, and DuckDuckGo for web results can receive search terms. |
+| YouTube media search | The local yt-dlp process and YouTube receive the terms. This is separate from direct-only YouTube metadata. |
+
+If a possible recipient is unacceptable, skip that operation. For private material, search an authorized local export offline.
+
 ## Find the page that mentions a name
 
 Use compact search with `{"kind":"scans","query":"en William of Malmesbury"}` or the CLI.
