@@ -174,6 +174,27 @@ Both IDs are unique. The command exits 1 because the same question and choices a
 - `content.duplicate_rows` counts complete occurrences beyond the first. The top-level duplicate count still checks IDs. Each distinct example counts at most once in `cross_split` and once in `conflicting_labels`. Pairs point to the first valid observation and the first disagreement. Each example list shows up to five pairs, numbered from data record 1 after the request, manifest and table header.
 - A missing, null, blank or empty field makes the selected content incomplete. Such rows increment `content.missing` once and do not match each other. Missing labels increment `content.missing_labels` even on incomplete rows. Zero and false are present. Missing IDs, labels or partitions do not hide repeated complete content. Repeats and missing selections require review and exit 1.
 
+### Find lightly edited passages
+
+Run this offline on the same ordered JSONL you want to inspect. The first line selects one string by JSON Pointer. For nested data, try `/data/title` or `/choices/0/0`.
+
+```bash
+ms local similar <<'ROWS'
+{"text":"/passage","threshold":80}
+{"passage":"The temperature sensor recorded a reading at the north entrance."}
+{"passage":"The temperature sensor recorded a reading at the south entrance."}
+{"passage":" The  TEMPERATURE sensor recorded a reading at the north entrance. "}
+ROWS
+```
+
+The first hit points to rows 1 and 2 with a score of 8,181 basis points (81.81%). Changing one word can change the meaning even with a high score. Row 3 repeats row 1 after normalization. Keep the input order with the report. The tool writes no index and returns no passages. Compare IDs, labels and splits separately with `local coverage`.
+
+- Trim and collapse Unicode whitespace to single spaces, then lowercase. Each passage becomes a set of overlapping sequences of four Unicode scalar values including spaces and punctuation. The score is shared sequences divided by the union. An integer percentage from 50 to 100 selects pairs at or above that score (default 80). Even different strings can score 100% with identical sets. Paraphrases may score poorly.
+- `rows` counts data rows from 1. `distinct` counts eligible normalized strings. `duplicate_rows` counts later occurrences and `duplicate_examples` shows up to five first/repeat pairs. Only the first occurrence participates in comparisons. `matches` counts qualifying pairs. `hits` shows the top ten by `score_bp` (basis points rounded down), breaking ties by row numbers. `omitted` counts remaining pairs.
+- `partial` means there were `skipped` rows (missing, non-string or fewer than 16 distinct sequences) or `partial_rows` (records marked `partial: true`, still compared if eligible). Exit 0 includes matches and incomplete inputs. Exit 2 returns only an error on malformed input, duplicate keys, no eligible text or exceeded limits.
+- Allow 8 KiB for the request and 1 MiB per row including line endings, 256 MiB and 250,000 rows overall. Normalized UTF-8 text may use 64 KiB per passage and 48 MiB in total. The index allows 1.5 million unique sequences and 32 million set entries across representatives.
+- Dense collections can exceed 50 million posting visits or one billion set entries charged across scored pairs. Raise the threshold for a stricter search or narrow the input. Separate scans miss pairs across batches. No partial counts are returned on failure.
+
 ### Which items still need evidence?
 
 A collection can have 300 rows and still miss a model or year. Give `ms local coverage` a manifest of expected values. Each value goes on its own line before the data, encoded as a JSON string or integer. Use the exact type in the records. CSV and TSV cells are strings.

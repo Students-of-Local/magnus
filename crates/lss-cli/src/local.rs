@@ -1,4 +1,5 @@
 mod attention;
+mod similar;
 use std::ffi::OsString;
 use std::process::{Command, Stdio};
 
@@ -44,6 +45,8 @@ pub enum Tool {
     Provenance,
     /// Search alternate handwriting readings of the same scan on stdin.
     Readings,
+    /// Find similar passages in offline JSONL. Pipe a text pointer and threshold (50 to 100, default 80), then records.
+    Similar,
     /// Filter CSV or TSV by column. Pipe a JSON request line followed by the table.
     Table,
     /// Offline session summaries. Pipe JSONL to index DB or one JSON search to find DB.
@@ -87,6 +90,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     let import;
     let program = match tool {
         Tool::Attention => return attention::run(args),
+        Tool::Similar => return similar::run(args),
         Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
         Tool::Capture => include_str!("local/capture.py"),
