@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { isDeepStrictEqual } from "node:util";
+import { inspect, isDeepStrictEqual } from "node:util";
 import http from "node:http";
 import { readFileSync, mkdtempSync, rmSync, writeFileSync, readdirSync, mkdirSync, symlinkSync, chmodSync } from "node:fs";
 import { constants, tmpdir } from "node:os";
@@ -2435,12 +2435,30 @@ test("private save sends names only to the trusted loopback SOCKS listener", asy
   assert.deepEqual(names,["first.invalid","second.invalid","blocked.invalid","deny.invalid"]);
 });
 
-// Synchronous children block Node's test timers. Give the child itself a deadline
-// and report only a stable fixture name, never its arguments, output or environment.
+function fixtureFailure(label, error, signal, completion = false) {
+  let code;
+  try { code = error?.code; } catch { /* A thrown value need not be a Node error. */ }
+  const reason = typeof signal === "string" && Object.hasOwn(constants.signals, signal) ? signal
+    : typeof code === "string" && (Object.hasOwn(constants.errno, code) || (completion && code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"))
+      ? code : "subprocess failed";
+  return new Error(`${label}: ${reason}`);
+}
+
+// Even execFile can throw before it has a child or a callback to report the failure.
+function launchFixture(label, launch) {
+  try {
+    return launch();
+  } catch (error) {
+    throw fixtureFailure(label, error);
+  }
+}
+
+// Synchronous children block Node's test timers. Give the child itself a deadline.
 function offlineFixture(label, command, args, options = {}) {
-  const result = childProcess.spawnSync(command, args, { timeout: 10000, ...options, killSignal: "SIGKILL" });
+  const result = launchFixture(label, () =>
+    childProcess.spawnSync(command, args, { timeout: 10000, ...options, killSignal: "SIGKILL" }));
   if (result.error || result.signal) {
-    throw new Error(`${label}: ${result.error?.code ?? result.signal ?? "spawn failed"}`);
+    throw fixtureFailure(label, result.error, result.error ? undefined : result.signal);
   }
   return result;
 }
@@ -2485,16 +2503,13 @@ async function overflowFixture(label, command, args, input, timeout = 10000) {
   const rejected = await new Promise((resolve, reject) => {
     let sent = false;
     let failed = false;
-    const child = childProcess.execFile(command, args, { timeout, killSignal: "SIGKILL" }, (err, stdout, stderr) => {
+    const onExit = (err, stdout, stderr) => {
       // Only execFile's deadline sends a signal from this parent. A
       // self-terminated child has a signal but does not set killed.
       if (err?.killed && err.signal === "SIGKILL" && err.code === null) {
         reject(new Error(`${label}: ETIMEDOUT`));
       } else if (err?.signal || err?.killed || typeof err?.code === "string") {
-        const code = Object.hasOwn(constants.signals, err.signal) ? err.signal
-          : Object.hasOwn(constants.errno, err.code) || err.code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"
-            ? err.code : "subprocess failed";
-        reject(new Error(`${label}: ${code}`));
+        reject(fixtureFailure(label, err, err.signal, true));
       } else if (err?.code !== 2) {
         reject(new Error(`${label}: expected rejection`));
       } else if (!sent || failed) {
@@ -2502,7 +2517,9 @@ async function overflowFixture(label, command, args, input, timeout = 10000) {
       } else {
         resolve({ stdout, stderr });
       }
-    });
+    };
+    const child = launchFixture(label, () =>
+      childProcess.execFile(command, args, { timeout, killSignal: "SIGKILL" }, onExit));
     if (!child.stdin) return; // A failed launch reports its code through the callback.
     // The reader stops after limit + 1. Require that entire write to finish.
     // Closing the remaining pipe can report different errors on Windows and
@@ -2557,6 +2574,39 @@ test("private lookup rejection diagnostics withhold the original error", async (
   }
 });
 
+test("offline fixture launch exceptions fail immediately without reflecting input", async t => {
+  const marker = "injected-private-launch-data";
+  let failure;
+  const fail = () => { throw failure; };
+  t.mock.method(childProcess, "spawnSync", fail);
+  t.mock.method(childProcess, "execFile", fail);
+  for (const [thrown, code] of [
+    [Object.assign(new Error(marker), { code: "ENOENT" }), "ENOENT"],
+    [Object.assign(new Error(marker), { code: marker }), "subprocess failed"],
+    [Object.assign(new Error(marker), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }), "subprocess failed"],
+    [marker, "subprocess failed"],
+    [{ get code() { throw marker; } }, "subprocess failed"],
+  ]) {
+    failure = thrown;
+    for (const run of [
+      () => offlineFixture("launch probe", marker, [marker]),
+      () => overflowFixture("launch probe", marker, [marker], marker),
+    ]) {
+      const message = await Promise.race([
+        Promise.resolve().then(run).then(() => undefined, error => error?.message),
+        new Promise(resolve => setImmediate(resolve)),
+      ]);
+      assert.ok(message === "launch probe: " + code, "unexpected launch diagnostic or delay");
+    }
+  }
+});
+
+test("offline fixture reports an output limit only after launch", async () => {
+  await assert.rejects(overflowFixture("output probe", process.execPath,
+    ["-e", 'process.stdout.write("x".repeat(2 * 1024 * 1024))'], ""),
+    { message: "output probe: ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
+});
+
 test("offline fixture spawn errors are distinct from deadline expiration", async () => {
   const root = mkdtempSync(path.join(tmpdir(), "lss-no-reader-"));
   try {
@@ -2571,6 +2621,24 @@ test("offline fixture spawn errors are distinct from deadline expiration", async
 test("offline fixture early signals are distinct from deadline expiration", { skip: process.platform === "win32" }, async () => {
   await assert.rejects(overflowFixture("early signal", process.execPath,
     ["-e", 'process.kill(process.pid, "SIGKILL")'], ""), { message: "early signal: SIGKILL" });
+});
+
+function checkRecovery(result) {
+  const check = fixtureAssertions("recovery probe");
+  check.equal(result.status, 0);
+  check.equal(result.stdout, "ok");
+}
+
+test("offline fixture recovery withholds unexpected stdout", () => {
+  const marker = "unexpected-private-stdout";
+  let clean = false;
+  try {
+    checkRecovery({ status: 0, stdout: "ok " + marker });
+  } catch (error) {
+    clean = error.message === "recovery probe" && error.actual === false && error.expected === true
+      && !inspect(error, { showHidden: true, depth: null }).includes(marker);
+  }
+  assert.ok(clean, "unexpected recovery diagnostic");
 });
 
 test("offline fixture deadlines stop blocked pipes and leave the next command usable", async t => {
@@ -2605,8 +2673,7 @@ test("offline fixture deadlines stop blocked pipes and leave the next command us
     { message: "short reader: write failed" },
   );
   const next = offlineFixture("recovery probe", process.execPath, ["-e", "process.stdout.write('ok')"], { encoding: "utf8" });
-  assert.equal(next.status, 0);
-  assert.equal(next.stdout, "ok");
+  checkRecovery(next);
   const [blocked, recovered] = probe.mock.calls;
   assert.equal(recovered.arguments[2].timeout, 10000);
   assert.equal(blocked.arguments[2].killSignal, "SIGKILL");
