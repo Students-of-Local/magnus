@@ -1,4 +1,5 @@
 mod attention;
+mod quotes;
 mod similar;
 use std::ffi::OsString;
 use std::process::{Command, Stdio};
@@ -43,6 +44,8 @@ pub enum Tool {
     Preserve,
     /// Compare site claims, inspect --history SHA256 or verify and --copy SHA256 DEST from stdin.
     Provenance,
+    /// Find shared words offline. Pipe {"query":"...","min_words":6} then {"text":"..."} per source.
+    Quotes,
     /// Search alternate handwriting readings of the same scan on stdin.
     Readings,
     /// Find similar passages in offline JSONL. Pipe a text pointer and threshold (50 to 100, default 80), then records.
@@ -90,6 +93,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     let import;
     let program = match tool {
         Tool::Attention => return attention::run(args),
+        Tool::Quotes => return quotes::run(args),
         Tool::Similar => return similar::run(args),
         Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
