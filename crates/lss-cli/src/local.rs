@@ -38,6 +38,8 @@ pub enum Tool {
     Math,
     /// Offline GPS. Use index, index-geojson, index-gpx or index-kml, then find or stream. Also roads/route and trails/trail.
     Places,
+    /// Keep private offline copies on Unix. Use DIR status, plan FILE, save FILE or verify SHA256.
+    Preserve,
     /// Compare site claims, inspect --history SHA256 or verify and --copy SHA256 DEST from stdin.
     Provenance,
     /// Search alternate handwriting readings of the same scan on stdin.
@@ -109,6 +111,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Inspect => include_str!("local/inspect_data.py"),
         Tool::Math => include_str!("local/calculus.py"),
         Tool::Readings => include_str!("local/readings.py"),
+        Tool::Preserve => include_str!("local/preserve.py"),
         Tool::Provenance => include_str!("local/provenance.py"),
         Tool::Audit | Tool::Traces => include_str!("local/traces.py"),
         Tool::Tree => TREE,

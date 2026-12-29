@@ -2582,6 +2582,11 @@ test("offline mentions verifies scopes before exporting any text", async t => {
   assert.deepEqual(readdirSync(root),[binary]);
 });
 
+test("private offline preservation survives source loss and storage failures", {skip: process.platform === "win32"}, async () => {
+  const {execFileSync} = await import("node:child_process");
+  execFileSync("python3", ["-IB", path.resolve(here, "../../../scripts/test-preserve.py"), resolveLssBinary()]);
+});
+
 test("pinned local history distinguishes observations, claims and people", async t => {
   const {spawnSync} = await import("node:child_process");
   const {createHash} = await import("node:crypto");
