@@ -8,6 +8,7 @@ import os
 import re
 import stat
 import sys
+import unicodedata
 from pathlib import Path
 
 BASE = "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/1110a243fdf4706b3f48f1d95db1a4f5529b4d41/"
@@ -40,6 +41,11 @@ def asset(folder, name):
     return data
 
 
+def load_tokenizer(module, data):
+    require(module.__version__ == "0.22.2", SETUP)
+    return module.Tokenizer.from_buffer(data)
+
+
 class Encoder:
     def __init__(self):
         folder = Path(os.environ.get("LSS_MODEL_DIR", ""))
@@ -49,7 +55,7 @@ class Encoder:
         os.environ.update(OPENBLAS_NUM_THREADS="1", TOKENIZERS_PARALLELISM="false")
         import tokenizers
         import onnxruntime as ort
-        self.tokenizer = tokenizers.Tokenizer.from_buffer(tokenizer)
+        self.tokenizer = load_tokenizer(tokenizers, tokenizer)
         self.tokenizer.no_truncation()
         self.tokenizer.no_padding()
         options = ort.SessionOptions()
@@ -111,13 +117,15 @@ def select(value, path):
     return value
 
 
-def spans(ids):
+def spans(ids, sentences):
     # Keep full context across sentence boundaries. Also score shorter units so
     # a single relevant sentence can surface inside unrelated boilerplate.
     for start in range(0, len(ids), 94):
         yield start, ids[start:start+126]
         if start + 126 >= len(ids):
             break
+    if not sentences:
+        return
     seen = set()
     start = 0
     for end, token in enumerate(ids, 1):
@@ -130,7 +138,7 @@ def spans(ids):
             start = end
 
 
-def windows(stream, path, encode, report):
+def windows(stream, path, encode, report, sentences):
     size = 0
     while line := stream.readline((1 << 20)+1):
         size += len(line)
@@ -147,7 +155,7 @@ def windows(stream, path, encode, report):
         if not ids:
             report["skipped"] += 1
             continue
-        for start, chunk in spans(ids):
+        for start, chunk in spans(ids, sentences):
             report["windows"] += 1
             require(report["windows"] <= 50000)
             yield report["rows"], start, chunk
@@ -168,19 +176,22 @@ def scored(items, score):
 
 def search(stream, factory=Encoder):
     req = record(stream.readline(32769), 32768)
-    require(req.keys() <= {"queries", "limit", "text"})
+    require(req.keys() <= {"queries", "limit", "text", "sentences"})
+    sentences = req.get("sentences", False)
+    require(type(sentences) is bool)
     queries, ptr, limit = req.get("queries"), req.get("text"), req.get("limit", 5)
     require(type(limit) is int and 1 <= limit <= 10)
     require(isinstance(queries, list) and 1 <= len(queries) <= 16)
     require(all(isinstance(q, str) and q.strip() for q in queries))
     require(isinstance(ptr, str) and ptr.startswith("/") and not re.search(r"~(?![01])", ptr))
+    require(all(unicodedata.category(c) not in ("Cc", "Cs", "Cf") for s in [ptr, *queries] for c in s))
     path = [key.replace("~1", "/").replace("~0", "~") for key in ptr[1:].split("/")]
     encoder = factory()
     tokens = [encoder.tokens(q) for q in queries]
     require(all(1 <= len(q) <= 126 for q in tokens))
     report = dict(rows=0, skipped=0, partial_rows=0, windows=0)
     heaps = [[] for _ in queries]
-    items = windows(stream, path, encoder.tokens, report)
+    items = windows(stream, path, encoder.tokens, report, sentences)
     for row, group in itertools.groupby(scored(items, encoder.scorer(tokens)), key=lambda item:item[0]):
         best = [(-2, 0, 0, 0)] * len(queries)
         for _, start, end, scores in group:
