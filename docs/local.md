@@ -319,6 +319,33 @@ Use ordinary decimal coordinates such as `48.13743`. The CLI rejects extra preci
 
 The tool never reads device location. It receives the center through standard input. Use a local client for sensitive locations. Shell history, agents and their hosts can retain requests and matching coordinates. Treat labels as untrusted data.
 
+### Find a place from signs in a photo
+
+When a street photo has no GPS, read two or more nearby place names. Use [local OCR](local-capture.md) with `ms local capture street.jpg signs --ocr` if needed. Check `signs/transcript.txt` against the photo. A sign pointing toward a distant city is a poor nearby clue.
+
+Choose the most distinctive name first. This fictional map has two clock towers near cafes with the same name. A third sign narrows the search.
+
+```sh
+mkdir -m 700 town
+ms local places index town/map.db <<'CSV'
+name,latitude,longitude
+Clock Tower,0,0
+Café Nord,0,0.01
+Clock Tower,0,10
+Café Nord,0,10.01
+Harbor Library,0,10.005
+CSV
+ms local places clues town/map.db <<'JSON'
+{"names":["Clock Tower","Cafe Nord","Harbor Library"],"radius_km":2}
+JSON
+```
+
+Expect the tower on CSV line 4 with support from lines 5 and 6, in clue order. Drop the library and `total` becomes 2. Each hit's latitude and longitude belong to the **first named map point**. The camera position and direction remain unknown. A single candidate can reflect gaps in the map. Verify it against the image, the source rows and an independent reference.
+
+- Supply 2 to 6 distinct phrases up to 80 characters each. Use contiguous whole words from a name or a single slash-separated alias. Matching ignores case and folds accents on Latin, Greek and Cyrillic letters. Punctuation separates words. Region and category never count. Each point is assigned to a single clue. A full alias beats a partial match. A tie between clues at the best level excludes that point. For ambiguous or missing names, try a different sign or a longer phrase.
+- The radius must be positive and at most 100 km. Each additional name must have a separate map point inside or on that radius. For each additional clue the command picks the nearest qualifying point. First points with a full alias match (`exact_name`) rank ahead of partial names. Within each group, the smallest sum of supporting distances wins. Ties use source order. Output distances are rounded to six decimals in km.
+- `anchors` counts eligible first points. `total` counts candidates with all clues. `limit` defaults to 3 and accepts 1 to 5. If `more` is true, further candidates exist. This scans the local point index, then looks near each anchor. Above 256 anchors or 100,000 bounding-box visits the request fails. Use a more distinctive first name, a smaller radius or a regional map.
+
 ### Index a point layer from a map
 
 Use a fresh path in a private directory for each import. Input stays local. No linked maps, styles or files are fetched.
