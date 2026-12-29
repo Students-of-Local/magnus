@@ -4,6 +4,29 @@ Use `lss local --help` to see the available tools. They run from the executable 
 
 Use a trusted Unix computer, Python 3.11 or newer and a private working directory. The default interpreter is `python3`. Set `LSS_LOCAL_PYTHON` to a virtual environment's Python executable for isolated packages. If media and symbolic math use another environment, set `LSS_MEDIA_PYTHON` too. The interpreter runs in isolated mode. Keep executables and input directories under your control. No tool installs software or downloads weights.
 
+## Reverse search a photo offline
+
+To find a crop or recompressed copy without EXIF, compare it with a small set of photos you control. Use Python 3.11+ on Unix with current Pillow (including WebP), NumPy and OpenCV with SIFT. From the directory holding the images, pipe a trusted request to the CLI.
+
+```sh
+ms local photo <<'JSON'
+{"query":"detail.jpg","references":[
+  {"id":"north","path":"north.png","source":"map-7","coordinates":[45.0,10.0]},
+  {"id":"south","path":"south.png"}
+]}
+JSON
+```
+
+A `lead` returns one `reference` with its ID, optional source ID and `reference_coordinates` in latitude, longitude order (decimal degrees). Missing values are null. The coordinates come only from your catalog. Check the original and source independently. A shared image cannot establish the query's GPS, camera position, date or anyone's identity.
+
+The matcher checks distinctive SIFT features in both directions and fits a rotation, uniform scale and translation with RANSAC. It requires at least 12 distinct inlier cells on a four-pixel grid and at least half as many as the tentative correspondences. The inlier hull must cover 15% of the query and 2.5% of the reference. Projected query corners must lie within a 10% margin of the reference. Inspect `distinct_inliers` and `correspondences` as evidence, not probabilities. Shared artwork can mislead. Tiny crops, smooth surfaces and changed viewpoints can fail.
+
+Both `ambiguous` (multiple qualifying references, even with unequal scores) and `no_match` withhold the reference. Inspect conflicting sources or try a wider crop. Do not take a winner from one batch as unique across batches. This command uses no network or persistent index. Keep input and output local. A catalog can select files to read, so never accept one from an untrusted source.
+
+Use one UTF-8 JSON object up to 64 KiB and 1 to 32 references. Give each a unique ID. IDs and optional source labels use 1 to 64 ASCII letters, digits, periods, underscores or hyphens, starting with a letter or digit. Map source labels to citations privately. Use regular single-frame JPEG, PNG or WebP files without symlinks or parent traversal. Each file may be up to 16 MiB, 24 million pixels and 16,384 pixels per side. All reads together may total 128 MiB. Matching uses up to 1,400 features per image at up to 1,400 pixels on the long side. Any bad entry fails the request. Check packages, paths and limits before retrying.
+
+Run `python3 -I scripts/test_photo_match.py` after building `lss` to replay the synthetic checks from the checkout.
+
 ## Keep a source offline
 
 When a page or archive could disappear, keep the export as well as the link. Start with a successful public scrape in `page.json` or another file you have permission to store. A scrape preserves the extracted response. Save original PDFs, images or other assets separately if you need them. None of the following commands contacts a site.
