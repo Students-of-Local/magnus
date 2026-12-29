@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import childProcess, { execFile } from "node:child_process";
+import childProcess from "node:child_process";
+import { isDeepStrictEqual } from "node:util";
 import http from "node:http";
 import { readFileSync, mkdtempSync, rmSync, writeFileSync, readdirSync, mkdirSync, symlinkSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -2459,6 +2460,37 @@ function fixtureJson(label, { stdout, stderr }, forbidden, rejection = false) {
   return data;
 }
 
+// Keep the call site in the stack, but never attach either operand to a
+// failed assertion. Even valid JSON can contain unexpected private values.
+function fixtureAssertions(label) {
+  return {
+    ok: assert.ok,
+    rejects: assert.rejects,
+    equal: (value, expected, name = label) => assert.ok(Object.is(value, expected), name),
+    deepEqual: (value, expected) => assert.ok(isDeepStrictEqual(value, expected), label),
+    match: (value, pattern) => assert.ok(typeof value === "string" && pattern.test(value), label),
+  };
+}
+
+async function overflowFixture(label, command, args, input, timeout = 10000) {
+  const rejected = await new Promise((resolve, reject) => {
+    const child = childProcess.execFile(command, args, { timeout, killSignal: "SIGKILL" }, (err, stdout, stderr) => {
+      if (err?.killed || err?.signal) {
+        reject(new Error(`${label}: terminated`));
+      } else if (err?.code !== 2) {
+        reject(new Error(`${label}: expected rejection`));
+      } else {
+        resolve({ stdout, stderr });
+      }
+    });
+    child.stdin.on("error", err => {
+      if (err.code !== "EPIPE") reject(new Error(`${label}: write failed`));
+    });
+    child.stdin.end(input);
+  });
+  fixtureJson(label, rejected, /SENTINEL/, true);
+}
+
 test("offline fixture failures never include raw output", () => {
   for (const [stdout, stderr, message] of [
     ['{"error":"SENTINEL private"}', "", "unexpected output"],
@@ -2471,7 +2503,24 @@ test("offline fixture failures never include raw output", () => {
   }
 });
 
-test("offline fixture deadlines stop blocked pipes and leave the next command usable", t => {
+test("offline fixture comparisons suppress unexpected values in valid JSON", () => {
+  const config = fixtureJson("private config", {
+    stdout: '{"args":["unexpected"],"env":{"key":"unexpected"}}', stderr: "",
+  }, /SENTINEL/);
+  const check = fixtureAssertions("private config");
+  assert.throws(() => check.deepEqual(config.args, ["expected"]), { message: "private config" });
+  assert.throws(() => check.deepEqual(config.env, {}), { message: "private config" });
+  const history = fixtureJson("history", {
+    stdout: '{"sha256":"unexpected","safety_notice":"unexpected"}', stderr: "",
+  }, /SENTINEL/);
+  const fields = fixtureAssertions("history");
+  assert.throws(() => fields.equal(history.sha256, "expected"), { message: "history" });
+  for (const notice of [history.safety_notice, ["UNTRUSTED"]]) {
+    assert.throws(() => fields.match(notice, /UNTRUSTED/), { message: "history" });
+  }
+});
+
+test("offline fixture deadlines stop blocked pipes and leave the next command usable", async t => {
   const probe = t.mock.method(childProcess, "spawnSync");
   // This independent child timer also ends the test if the parent deadline regresses.
   const stalled = `
@@ -2484,6 +2533,20 @@ test("offline fixture deadlines stop blocked pipes and leave the next command us
       { input: Buffer.alloc(9 * 1024 * 1024, 42), timeout: 250 }),
     { message: "history timeout probe: ETIMEDOUT" },
   );
+  const asyncProbe = t.mock.method(childProcess, "execFile");
+  await assert.rejects(
+    overflowFixture("overflow probe", process.execPath, ["-e", stalled], Buffer.alloc(9 * 1024 * 1024), 250),
+    { message: "overflow probe: terminated" },
+  );
+  assert.equal(asyncProbe.mock.calls[0].arguments[2].timeout, 250);
+  assert.equal(asyncProbe.mock.calls[0].arguments[2].killSignal, "SIGKILL");
+  const reply = 'process.stdout.write(JSON.stringify({error:"expected"}));';
+  await assert.rejects(
+    overflowFixture("wrong status", process.execPath, ["-e", reply], ""),
+    { message: "wrong status: expected rejection" },
+  );
+  assert.equal(asyncProbe.mock.calls[1].arguments[2].timeout, 10000);
+  await overflowFixture("early reader", process.execPath, ["-e", reply + "process.exitCode=2"], "");
   const next = offlineFixture("recovery probe", process.execPath, ["-e", "process.stdout.write('ok')"], { encoding: "utf8" });
   assert.equal(next.status, 0);
   assert.equal(next.stdout, "ok");
@@ -2494,6 +2557,7 @@ test("offline fixture deadlines stop blocked pipes and leave the next command us
 });
 
 test("private profile accepts only piped queries and never falls back to the daemon", { skip: process.platform === "win32" }, async () => {
+  const assert = fixtureAssertions("private config");
   const { privateLookup } = await import("../dist/private.js");
   const dir = mkdtempSync(path.join(tmpdir(), "private-profile-"));
   const binary = path.join(dir, "fixture");
@@ -2572,6 +2636,7 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
 });
 
 test("offline mentions verifies scopes before exporting any text", async t => {
+  const assert = fixtureAssertions("mentions");
   const {copyFileSync} = await import("node:fs");
   const root = mkdtempSync(path.join(tmpdir(),"mentions-"));
   t.after(() => rmSync(root,{recursive:true,force:true}));
@@ -2707,6 +2772,7 @@ test("private offline preservation survives source loss and storage failures", {
 });
 
 test("pinned local history distinguishes observations, claims and people", async t => {
+  const assert = fixtureAssertions("history");
   const {createHash} = await import("node:crypto");
   const sha = input => createHash("sha256").update(input).digest("hex");
   const run = (input, ok = true, pin = sha(input)) => {
@@ -2715,8 +2781,9 @@ test("pinned local history distinguishes observations, claims and people", async
     assert.equal(p.status, ok ? 0 : 2, label);
     const result = fixtureJson(label, p, /SENTINEL/, !ok);
     if (ok) {
-      assert.equal(result.sha256,sha(input));
-      assert.match(result.safety_notice,/UNTRUSTED/);
+      const fields = fixtureAssertions(label);
+      fields.equal(result.sha256, sha(input));
+      fields.match(result.safety_notice, /UNTRUSTED/);
     }
     return result;
   };
@@ -2784,21 +2851,7 @@ test("pinned local history distinguishes observations, claims and people", async
   // be pending when it exits. Observe the CLI exit separately from the writer.
   const overflow = large.join("");
   const label = `history (${Buffer.byteLength(overflow)} bytes)`;
-  const rejected = await new Promise((resolve, reject) => {
-    const child = execFile(resolveLssBinary(), ["local", "provenance", "--history", sha(overflow)],
-      { timeout: 10000, killSignal: "SIGKILL" }, (err, stdout, stderr) => {
-        if (err?.code !== 2 || err.signal || err.killed) {
-          reject(new Error(`${label}: ${err?.signal ?? err?.code ?? "expected rejection"}`));
-        } else {
-          resolve({ stdout, stderr });
-        }
-      });
-    child.stdin.on("error", err => {
-      if (err.code !== "EPIPE") reject(new Error(`${label}: ${err.code}`));
-    });
-    child.stdin.end(overflow);
-  });
-  fixtureJson(label, rejected, /SENTINEL/, true);
+  await overflowFixture(label, resolveLssBinary(), ["local", "provenance", "--history", sha(overflow)], overflow);
   run(" "+large.slice(0,8).join(""),false);
   const rows = Array.from({length:129},(_,i)=>obs(new Date(1000*i).toISOString().replace(".000",""),{}));
   run(lines(rows.slice(0,128)));
@@ -2821,6 +2874,7 @@ test("pinned local history distinguishes observations, claims and people", async
 });
 
 test("verified copy never replaces a destination or publishes mismatched input", {skip:process.platform==="win32"}, async t => {
+  const assert = fixtureAssertions("verified copy");
   const {createHash} = await import("node:crypto");
   const {statSync,realpathSync} = await import("node:fs");
   const dir = realpathSync(mkdtempSync(path.join(tmpdir(),"verified-")));
@@ -2852,6 +2906,7 @@ test("verified copy never replaces a destination or publishes mismatched input",
 });
 
 test("offline provenance separates platform hints, publisher claims and package declarations", { skip: process.platform === "win32" }, async t => {
+  const assert = fixtureAssertions("site provenance");
   const dir = mkdtempSync(path.join(tmpdir(), "site-audit-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const audit = path.join(dir, "audit");
@@ -2938,6 +2993,7 @@ exec(start)
 });
 
 test("offline audit locates possible disclosures without repeating any input", { skip: process.platform === "win32" }, async t => {
+  const assert = fixtureAssertions("audit");
   const dir = mkdtempSync(path.join(tmpdir(), "audit-"));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   const binary = resolveLssBinary();
@@ -2989,6 +3045,7 @@ test("offline audit locates possible disclosures without repeating any input", {
 });
 
 test("offline traces search reviewed exports without exposing raw events", { skip: process.platform === "win32" }, async t => {
+  const assert = fixtureAssertions("traces");
   const { chmodSync, existsSync, linkSync, statSync, symlinkSync, unlinkSync } = await import("node:fs");
   const binaryPath = resolveLssBinary();
   const dir = mkdtempSync(path.join(tmpdir(), "traces-"));
