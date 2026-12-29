@@ -2052,6 +2052,18 @@ test("offline feedback compares distinct public texts without exposing comments"
   }
   assert.deepEqual([correct, predicted, gold], [6,6,6]);
   t.diagnostic("Synthetic service mentions: precision "+correct/predicted+", recall "+correct/gold);
+  const ascii = check([
+    {text:"WiFi_DRIVER 42",source:"Desk\tA"},
+    {text:"wifi\r\ndriver-42",source:"desk a"},
+    {text:"wifi driver42",source:"DESK A"},
+  ]);
+  assert.deepEqual(ascii.groups[0], {
+    group:"hardware",rows:2,distinct_texts:1,sources:1,example_rows:[1],review_repetition:false
+  });
+  for (const control of ["\b","\v","\f","\x0e","\x1f","\x7f"]) {
+    run(config+line({text:"wifi"+control+"driver"}),2);
+  }
+  run(config+line({text:"wifi driver",source:"desk\x7f"}),2);
   const unicode = run(line({groups:{water:["पानी"],bus:["línea rápida"],street:["straße"]}}) + [
     {text:"Li\u0301nea-ra\u0301pida",source:"Café"}, {text:"LÍNEA RÁPIDA",source:"CAFE\u0301"},
     {text:"पानी"}, {text:"पन"}, {text:"STRASSE"}
