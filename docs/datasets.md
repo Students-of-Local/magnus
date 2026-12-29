@@ -155,6 +155,25 @@ printf '%s\n' '{"format":"csv","identity":"/id","group":"/series","split":"/part
 - Supply at most 8 KiB for the request including newline, 12 required fields, 64 expected splits, 1,024 total splits, 512 bytes per split name and 250,000 records of up to 1 MiB each within 1 GiB. One JSON object per line is the default. Use `format` for CSV or TSV. Check all partitions together to detect overlap across files.
 - No field values or digests appear in the report. Use a private pipe for real requests. The reader keeps counts and fingerprints in memory and writes no dataset or index.
 
+### Find repeated examples under different IDs
+
+Choose the fields that define the example. Leave out the ID, partition and answer. This check reads each record once and leaves the dataset unchanged.
+
+```bash
+ms local coverage <<'ROWS'
+{"identity":"/id","content":["/question","/choices"],"label":"/answer","split":"/part"}
+{"id":1,"question":"How many hours in a day?","choices":[12,24],"answer":24,"part":"train"}
+{"id":2,"question":"How many hours in a day?","choices":[12,24],"answer":12,"part":"test"}
+ROWS
+```
+
+Both IDs are unique. The command exits 1 because the same question and choices appear twice. Under `content`, the duplicate, split overlap and label conflict examples all point to `[1,2]`. Check the source records before deciding whether to relabel, move or keep them. Intentional weighting can repeat examples.
+
+- Supply 1 to 12 JSON Pointers in `content`. Add one optional `label` pointer. None of these paths may coincide or contain another. To compare across sources, leave the source out of the content fields. To count only exact repeats with the same answer, put the answer in `content` and omit `label`.
+- Matching compares parsed JSON values with sorted object keys. Array order, string case, and types matter. CSV and TSV cells are strings. No fuzzy matching or automatic label correction occurs.
+- `content.duplicate_rows` counts complete occurrences beyond the first. The top-level duplicate count still checks IDs. Each distinct example counts at most once in `cross_split` and once in `conflicting_labels`. Pairs point to the first valid observation and the first disagreement. Each example list shows up to five pairs, numbered from data record 1 after the request, manifest and table header.
+- A missing, null, blank or empty field makes the selected content incomplete. Such rows increment `content.missing` once and do not match each other. Missing labels increment `content.missing_labels` even on incomplete rows. Zero and false are present. Missing IDs, labels or partitions do not hide repeated complete content. Repeats and missing selections require review and exit 1.
+
 ### Which items still need evidence?
 
 A collection can have 300 rows and still miss a model or year. Give `ms local coverage` a manifest of expected values. Each value goes on its own line before the data, encoded as a JSON string or integer. Use the exact type in the records. CSV and TSV cells are strings.
