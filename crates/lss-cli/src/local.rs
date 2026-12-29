@@ -1,3 +1,5 @@
+mod attention;
+mod similar;
 use std::ffi::OsString;
 use std::process::{Command, Stdio};
 
@@ -5,6 +7,8 @@ use std::process::{Command, Stdio};
 pub enum Tool {
     /// Search ZIP filenames and text from stdin. Use --names-only to skip member contents.
     Archive,
+    /// Inspect directed public evidence and attention snapshots from JSONL stdin.
+    Attention,
     /// Check stdin for possible disclosure. Use --jsonl for JSON Lines. Reports counts, line numbers and warning categories.
     Audit,
     /// Read research cards with show or gaps. Collect report text with report.
@@ -25,6 +29,8 @@ pub enum Tool {
     Feedback,
     /// Find family and associate leads. Pipe a JSON name request line followed by CSV.
     Genealogy,
+    /// Inspect unverified AI disclosures on stdin. Choose jpeg, png, docx or text.
+    Generation,
     /// Track small motion in MP4 START_MS END_MS with OpenCV and FFmpeg.
     Motion,
     /// Search STL faces, byte offsets and bounding boxes from binary stdin.
@@ -35,12 +41,18 @@ pub enum Tool {
     Inspect,
     /// Run diff, integrate, series or factor on an expression in x with SymPy.
     Math,
+    /// Reverse match a photo against local references on JSON stdin. Needs Pillow, NumPy and OpenCV.
+    Photo,
     /// Offline GPS. Use index, index-geojson, index-gpx or index-kml, then find or stream. Also roads/route and trails/trail.
     Places,
+    /// Keep private offline copies on Unix. Use DIR status, plan FILE, save FILE or verify SHA256.
+    Preserve,
     /// Compare site claims, inspect --history SHA256 or verify and --copy SHA256 DEST from stdin.
     Provenance,
     /// Search alternate handwriting readings of the same scan on stdin.
     Readings,
+    /// Find similar passages in offline JSONL. Pipe a text pointer and threshold (50 to 100, default 80), then records.
+    Similar,
     /// Filter CSV or TSV by column. Pipe a JSON request line followed by the table.
     Table,
     /// Offline session summaries. Pipe JSONL to index DB or one JSON search to find DB.
@@ -85,16 +97,38 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     #[cfg(unix)]
     let import;
     let program = match tool {
+        Tool::Attention => return attention::run(args),
+        Tool::Similar => return similar::run(args),
         Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
+        // Load the book tool as a module for its bounded file reader and SIFT features.
+        Tool::Photo => concat!(
+            "__name__ = 'lss_figures'\n",
+            include_str!("../../../scripts/lss-figures"),
+            "\n",
+            include_str!("local/photo.py")
+        ),
         Tool::Capture => include_str!("local/capture.py"),
         // Embed only the needed definitions to stay within the Windows command line limit.
+        #[cfg(unix)]
+        Tool::Dataset => concat!(
+            include_str!("local/links.py"),
+            "\n",
+            include_str!("local/collect.py"),
+            "\n",
+            include_str!("local/dataset.py")
+        ),
+        #[cfg(not(unix))]
         Tool::Dataset => concat!(
             include_str!("local/collect.py"),
             "\n",
             include_str!("local/dataset.py")
         ),
-        Tool::Coverage => include_str!("local/dataset.py"),
+        Tool::Coverage => concat!(
+            include_str!("local/coverage.py"),
+            "\n",
+            include_str!("local/dataset.py")
+        ),
         Tool::Table => concat!(
             include_str!("local/table_dates.py"),
             "\n",
@@ -104,12 +138,17 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Events => include_str!("local/events.py"),
         Tool::Feedback => include_str!("local/feedback.py"),
         Tool::Genealogy => include_str!("local/genealogy.py"),
+        Tool::Generation => concat!(
+            include_str!("local/zip_input.py"),
+            include_str!("local/generation.py")
+        ),
         Tool::Motion => include_str!("local/motion.py"),
         Tool::Mesh => include_str!("local/mesh.py"),
         Tool::Mentions => include_str!("local/mentions.py"),
         Tool::Inspect => include_str!("local/inspect_data.py"),
         Tool::Math => include_str!("local/calculus.py"),
         Tool::Readings => include_str!("local/readings.py"),
+        Tool::Preserve => include_str!("local/preserve.py"),
         Tool::Provenance => include_str!("local/provenance.py"),
         Tool::Audit | Tool::Traces => include_str!("local/traces.py"),
         Tool::Tree => TREE,
@@ -166,8 +205,10 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         if matches!(
             tool,
             Tool::Places
+                | Tool::Photo
                 | Tool::Archive
                 | Tool::Audit
+                | Tool::Generation
                 | Tool::Genealogy
                 | Tool::Traces
                 | Tool::Tree

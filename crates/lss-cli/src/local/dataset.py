@@ -1,7 +1,7 @@
 """Offline dataset collection. All source content comes from stdin."""
 import argparse
 import csv
-from datetime import date
+from datetime import date, datetime, timezone
 import operator
 import unicodedata
 from decimal import Decimal, InvalidOperation
@@ -52,7 +52,11 @@ def arguments():
     p.add_argument("output", help="new JSONL file in a trusted directory with mode 0700")
     p.add_argument("--source", required=True, help="short source label, no secrets")
     p.add_argument("--license", help="reported license label, unverified")
-    p.add_argument("--format", choices=("json", "jsonl", "csv", "tsv"), default="json")
+    formats = ("json", "jsonl", "csv", "tsv")
+    if "inventory" in globals():
+        formats += ("text",)
+        link_options(p)
+    p.add_argument("--format", choices=formats, default="json")
     p.add_argument("--rows", type=pointer, help="array pointer per JSON document, e.g. /hits")
     p.add_argument("--field", action="append", default=[], help="required projection, e.g. title=/title/0")
     p.add_argument("--expect", type=int, help="expected number of input records before deduplication")
@@ -100,16 +104,16 @@ class Input:
         self.total = self.size = 0
         self.partial = False
 
-    def decode(self, raw, limit):
+    def decode(self, raw, limit, bom=True):
         self.total += len(raw)
         self.size += len(raw)
         require(self.total <= 1024 * MIB and self.size <= limit, "Input or record too large. Split the source.")
         self.digest.update(raw)
-        return raw.decode("utf-8-sig" if self.total == len(raw) else "utf-8")
+        return raw.decode("utf-8-sig" if bom and self.total == len(raw) else "utf-8")
 
-    def lines(self):
+    def lines(self, bom=True):
         while raw := sys.stdin.buffer.readline(MIB + 1):
-            yield self.decode(raw, MIB)
+            yield self.decode(raw, MIB, bom)
 
     def table_lines(self, delimiter):
         # csv.reader(strict=True) accepts stray quotes inside unquoted cells.
@@ -156,6 +160,9 @@ class Input:
                 self.partial |= incomplete(doc)
             elif isinstance(doc, list):
                 self.partial |= any(incomplete(item) for item in doc if isinstance(item, dict))
+            if getattr(args, "links", False):
+                yield doc
+                continue
             if args.rows:
                 doc = select(doc, args.rows)
                 require(isinstance(doc, list), "Row path must select an array.")
@@ -179,7 +186,8 @@ TABLE_HELP = """Pipe a JSON line, then CSV or TSV with a header.
 {"select":["date","label"],"where":[["amount","gt","2.50"]],"limit":10}
 Use civil for mixed Julian and Gregorian dates.
 Use format "tsv" for tabs. All filters must match. Use is, contains, lt, le, gt, ge,
-eq, since or before with string operands. See docs/datasets.md for limits."""
+eq, since or before with string operands. Add time for an instant range or near
+for a radius in km. See docs/datasets.md for examples and limits."""
 
 
 def normalized(text):
@@ -221,6 +229,95 @@ def predicate(condition, columns):
     return check
 
 
+INSTANT = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}"
+    r"(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])?"
+)
+
+
+def instant(value, zone=None):
+    match = isinstance(value, str) and INSTANT.fullmatch(value)
+    if not match or match[1] == "-00:00":
+        return None
+    try:
+        stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if stamp.tzinfo is None:
+            if zone is None:
+                return None
+            stamp = stamp.replace(tzinfo=zone)
+            # A different offset for fold=1 signals a repeated or skipped wall time.
+            if stamp.utcoffset() != stamp.replace(fold=1).utcoffset():
+                return None
+        return stamp.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def time_window(spec, columns):
+    msg = "Check time column, since and before with explicit offsets, and optional zone."
+    require(isinstance(spec, dict) and spec.keys() <= {"column", "since", "before", "zone"}, msg)
+    col = spec.get("column")
+    require(isinstance(col, str) and col in columns, msg)
+    index = columns[col]
+    start, end = instant(spec.get("since")), instant(spec.get("before"))
+    require(start and end and start < end, msg)
+    zone = None
+    if "zone" in spec:
+        name = spec["zone"]
+        zone = timezone.utc
+        if name != "UTC":
+            from zoneinfo import ZoneInfo, ZoneInfoNotFoundError, available_timezones
+            missing = "Use an installed IANA zone or UTC."
+            require(isinstance(name, str) and name not in ("localtime", "posixrules")
+                    and name in available_timezones(), missing)
+            try:
+                zone = ZoneInfo(name)
+            except (ZoneInfoNotFoundError, OSError, ValueError):
+                raise Invalid(missing) from None
+
+    def check(row):
+        stamp = instant(row[index], zone)
+        return None if stamp is None else start <= stamp < end
+    return check
+
+
+def nearby(spec, columns):
+    msg = "Use near with lat and lon columns, center [latitude, longitude] and positive km."
+    require(isinstance(spec, dict) and spec.keys() == {"lat", "lon", "center", "km"}, msg)
+    names = spec["lat"], spec["lon"]
+    require(all(isinstance(k, str) and k in columns for k in names) and names[0] != names[1], msg)
+    y, x = (columns[k] for k in names)
+    center, km = spec["center"], spec["km"]
+    require(isinstance(center, list) and len(center) == 2 and
+            all(type(v) in (int, Decimal) for v in [*center, km]) and
+            -90 <= center[0] <= 90 and -180 <= center[1] <= 180 and
+            0 < km <= sys.float_info.max and float(km) > 0, msg)
+    lat, lon = map(float, center)
+    km = float(km)
+
+    def cosine(deg):
+        return 0 if abs(deg) == 90 else math.cos(math.radians(deg))
+
+    c0, s0 = cosine(lat), math.sin(math.radians(lat))
+
+    def check(row):
+        a, b = row[y], row[x]
+        if len(a) > 128 or len(b) > 128 or not DECIMAL.fullmatch(a) or not DECIMAL.fullmatch(b):
+            return None
+        a, b = Decimal(a), Decimal(b)
+        if not (-90 <= a <= 90 and -180 <= b <= 180):
+            return None
+        a, b = float(a), float(b)
+        dx = math.radians(math.remainder(b - lon, 360))
+        # atan2 retains the angular separation even near the opposite point.
+        c, s = cosine(a), math.sin(math.radians(a))
+        east = c * math.sin(dx)
+        north = c0 * s - s0 * c * math.cos(dx)
+        dot = s0 * s + c0 * c * math.cos(dx)
+        return 6371.0088 * math.atan2(math.hypot(east, north), dot) <= km
+    return check
+
+
 def table():
     if sys.argv[1:] in (["-h"], ["--help"]):
         print(TABLE_HELP)
@@ -232,7 +329,7 @@ def table():
         require(os.get_blocking(sys.stdin.fileno()), "Supply a blocking input stream.")
     line = sys.stdin.buffer.readline(8193)
     require(len(line) <= 8192 and line.endswith(b"\n"), message)
-    req = json.loads(line.decode(), object_pairs_hook=unique)
+    req = json.loads(line.decode(), object_pairs_hook=unique, parse_float=Decimal, parse_constant=number)
     require(isinstance(req, dict), message)
     fmt = req.get("format", "csv")
     require(fmt in ("csv", "tsv"), message)
@@ -240,7 +337,7 @@ def table():
     if schema:
         require(req.keys() <= {"format", "schema"}, message)
     else:
-        require(req.keys() <= {"format", "select", "where", "limit"}, message)
+        require(req.keys() <= {"format", "select", "where", "limit", "near", "time"}, message)
     cap = req.get("limit", 10)
     fields, filters = req.get("select", []), req.get("where", [])
     require(type(cap) is int and 1 <= cap <= 50 and isinstance(filters, list) and
@@ -253,6 +350,10 @@ def table():
     require(schema or (fields and all(isinstance(k, str) and k in columns for k in fields)
                        and len(fields) == len(set(fields))), "Select distinct, existing columns.")
     checks = [predicate(f, columns) for f in filters]
+    if "time" in req:
+        checks.append(time_window(req["time"], columns))
+    if "near" in req:
+        checks.append(nearby(req["near"], columns))
     # At most 33 bytes are uncertain until all five counters are known.
     # A hit needs at least 37 bytes, so any borderline hit must be the last.
     max_rows = 1_000_000
@@ -307,6 +408,8 @@ COVERAGE_HELP = """Pipe a JSON line followed by JSONL objects, CSV or TSV.
 {"identity":"/id","split":"/split","group":"/series","required":["/label"]}
 Use format "csv" or "tsv" for a table with a header. Add expect for distinct
 identities, splits for expected partition names, source_partial for a receipt.
+Add content ["/question","/choices"] to check repeats independently of IDs.
+Optionally add label "/answer" to compare labels for the same content.
 Add manifest {"rows":2,"field":"/skill","minimum":1} and pipe one JSON string
 or integer per expected value before the data. The field defaults to identity.
 Exit 0 passed configured checks, 1 found gaps, 2 rejected the input."""
@@ -387,40 +490,6 @@ class Manifest:
                     unexpected_rows=self.unexpected, unexpected_examples=self.unexpected_examples)
 
 
-class Occurrences:
-    """One entry per distinct key. Remember the first valid split, not every pair."""
-    def __init__(self):
-        self.seen = {}
-        self.missing = self.repeats = self.overlap = 0
-        self.conflicts = []
-        self.duplicates = []
-
-    def add(self, key, part, row):
-        if key is None:
-            self.missing += 1
-            return
-        first = self.seen.get(key)
-        if first is None:
-            self.seen[key] = [row, part, row]
-            return
-        self.repeats += 1
-        if len(self.duplicates) < 5:
-            self.duplicates.append([first[0], row])
-        if part is None or first[1] == -1:
-            return
-        if first[1] is None:
-            first[1:] = [part, row]
-        elif part != first[1]:
-            self.overlap += 1
-            first[1] = -1
-            if len(self.conflicts) < 5:
-                self.conflicts.append([first[2], row])
-
-    def summary(self):
-        return dict(distinct=len(self.seen), missing=self.missing, cross_split=self.overlap,
-                    cross_split_examples=self.conflicts)
-
-
 def coverage():
     if sys.argv[1:] == ["--help"]:
         print(COVERAGE_HELP)
@@ -432,7 +501,8 @@ def coverage():
     line = sys.stdin.buffer.readline(8193)
     require(len(line) <= 8192 and line.endswith(b"\n"), bad)
     req = json.loads(line.decode(), object_pairs_hook=unique, parse_constant=number)
-    keys = {"identity", "split", "group", "required", "splits", "expect", "format", "source_partial", "manifest"}
+    keys = {"identity", "split", "group", "required", "splits", "expect", "format", "source_partial", "manifest",
+            "content", "label"}
     require(isinstance(req, dict) and "identity" in req and req.keys() <= keys, bad)
     encode(req)  # Reject unmatched Unicode surrogates.
     fmt = req.get("format", "jsonl")
@@ -441,7 +511,7 @@ def coverage():
     expect = req.get("expect")
     require(type(partial) is bool and ("expect" not in req or
             (type(expect) is int and 1 <= expect <= 250000)), bad)
-    for key, limit in [("splits", 64), ("required", 12)]:
+    for key, limit in [("splits", 64), ("required", 12), ("content", 12)]:
         if key in req:
             items = req[key]
             require(isinstance(items, list) and 1 <= len(items) <= limit and
@@ -457,6 +527,8 @@ def coverage():
     expected = req.get("splits", [])
     partitions = {key: i for i, key in enumerate(expected)}
     counts = [0] * len(expected)
+    require("label" not in req or ("content" in req and isinstance(req["label"], str)), bad)
+    content = Content(req, bad) if "content" in req else None
     manifest = Manifest(req["manifest"], req["identity"]) if "manifest" in req else None
     identities, groups = Occurrences(), Occurrences()
     source = Input()
@@ -484,6 +556,8 @@ def coverage():
             key = identity if manifest.path == paths["identity"] else fingerprint(field(row, manifest.path))
             manifest.add(key, rows, identity is not None and identity not in identities.seen)
         identities.add(identity, part, rows)
+        if content:
+            content.add(row, part, rows)
         if "group" in paths:
             groups.add(fingerprint(field(row, paths["group"])), part, rows)
         for i, path in enumerate(required):
@@ -493,7 +567,7 @@ def coverage():
     mismatch = expect is not None and expect != len(identities.seen)
     clean = not (source.partial or partial or identities.missing or identities.repeats or mismatch
                  or groups.missing or groups.overlap or unassigned or unknown or 0 in counts or any(missing))
-    result = dict(clean=clean, rows=rows, source_partial=source.partial or partial,
+    result = dict(rows=rows, source_partial=source.partial or partial,
                   identity=identities.summary(), count_mismatch=mismatch,
                   duplicate_rows=identities.repeats, duplicate_examples=identities.duplicates,
                   required_missing=missing)
@@ -503,11 +577,14 @@ def coverage():
                       + len(partitions) - len(expected))
     if "group" in paths:
         result["group"] = groups.summary()
+    if content:
+        result["content"] = content.summary()
+        clean &= not (content.items.missing or content.items.repeats or content.missing_labels)
     if manifest:
         report = manifest.summary()
         result["manifest"] = report
         clean &= report["matched"] == report["expected"] and not (manifest.invalid or manifest.unexpected)
-        result["clean"] = clean
+    result["clean"] = clean
     output = encode(result) + b"\n"
     require(len(output) <= MAX_REPLY, "Coverage report exceeds the output limit.")
     sys.stdout.buffer.write(output)

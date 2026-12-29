@@ -4,11 +4,89 @@ Use `lss local --help` to see the available tools. They run from the executable 
 
 Use a trusted Unix computer, Python 3.11 or newer and a private working directory. The default interpreter is `python3`. Set `LSS_LOCAL_PYTHON` to a virtual environment's Python executable for isolated packages. If media and symbolic math use another environment, set `LSS_MEDIA_PYTHON` too. The interpreter runs in isolated mode. Keep executables and input directories under your control. No tool installs software or downloads weights.
 
+## Reverse search a photo offline
+
+To find a crop or recompressed copy without EXIF, compare it with a small set of photos you control. Use Python 3.11+ on Unix with current Pillow (including WebP), NumPy and OpenCV with SIFT. From the directory holding the images, pipe a trusted request to the CLI.
+
+```sh
+ms local photo <<'JSON'
+{"query":"detail.jpg","references":[
+  {"id":"north","path":"north.png","source":"map-7","coordinates":[45.0,10.0]},
+  {"id":"south","path":"south.png"}
+]}
+JSON
+```
+
+A `lead` returns one `reference` with its ID, optional source ID and `reference_coordinates` in latitude, longitude order (decimal degrees). Missing values are null. The coordinates come only from your catalog. Check the original and source independently. A shared image cannot establish the query's GPS, camera position, date or anyone's identity.
+
+The matcher checks distinctive SIFT features in both directions and fits a rotation, uniform scale and translation with RANSAC. It requires at least 12 distinct inlier cells on a four-pixel grid and at least half as many as the tentative correspondences. The inlier hull must cover 15% of the query and 2.5% of the reference. Projected query corners must lie within a 10% margin of the reference. Inspect `distinct_inliers` and `correspondences` as evidence, not probabilities. Shared artwork can mislead. Tiny crops, smooth surfaces and changed viewpoints can fail.
+
+**Different viewpoint.** For a sign, facade or other flat surface photographed at an angle, add `"perspective":true` beside `"query"`. Each reference gets the original check first. If that fails, the tool tries to align a plane across the images. A unique match then includes `reference.method` set to `similarity` or `perspective`. Omit the option for ordinary copies and crops.
+
+The extra check requires at least 24 distinct matching cells, at least 40% of the tentative matches, and feature coverage of at least 20% of each image. The tool checks alignment in both directions within three pixels at the working resolution and rejects implausible projections. Use this for overlapping views of the same detail. Repeated artwork can appear in different places. A moving camera, a street seen from the other side or a rebuilt facade can leave too little shared detail.
+
+Both `ambiguous` (multiple qualifying references, even with unequal scores) and `no_match` withhold the reference. Inspect conflicting sources or try a wider crop. Do not take a winner from one batch as unique across batches. This command uses no network or persistent index. Keep input and output local. A catalog can select files to read, so never accept one from an untrusted source.
+
+Use one UTF-8 JSON object up to 64 KiB and 1 to 32 references. Give each a unique ID. IDs and optional source labels use 1 to 64 ASCII letters, digits, periods, underscores or hyphens, starting with a letter or digit. Map source labels to citations privately. Use regular single-frame JPEG, PNG or WebP files without symlinks or parent traversal. Each file may be up to 16 MiB, 24 million pixels and 16,384 pixels per side. PNGs may contain up to 65,536 chunks. All reads together may total 128 MiB. Matching uses up to 1,400 features per image at up to 1,400 pixels on the long side. Any bad entry fails the request. Check packages, paths and limits before retrying.
+
+Run `python3 -I scripts/test_photo_match.py` after building `lss` to replay the synthetic checks from the checkout.
+
+## Keep a source offline
+
+When a page or archive could disappear, keep the export as well as the link. Start with a successful public scrape in `page.json` or another file you have permission to store. A scrape preserves the extracted response. Save original PDFs, images or other assets separately if you need them. None of the following commands contacts a site.
+
+~~~sh
+umask 077
+mkdir -m 700 copies
+ms local preserve copies status
+ms local preserve copies plan page.json --budget-mib 2048 --reserve-mib 1024
+~~~
+
+Read `fits`, `additional_bytes`, `stored_bytes` and `available_bytes`. If it fits, set `pin` to the lowercase SHA-256 from a trusted record, or the plan to pin the bytes you just checked. Keep the receipt outside the store.
+
+~~~sh
+ms local preserve copies save page.json --sha256 "$pin" --budget-mib 2048 --reserve-mib 1024 &&
+  ms local preserve copies verify "$pin"
+~~~
+
+Keep the successful JSON receipt separately with the URL, passage or page number and capture time. The UTC check time records a local operation. A matching digest detects changed bytes but cannot authenticate a publisher, date or claim. Keep a second verified copy on independent storage. The store is unencrypted. Treat every saved object as untrusted.
+
+To search a supported scrape after the source disappears, run these commands in the checkout. Use a new index for this example. Each blob is an ordinary file you can read with other tools. To restore, copy the verified blob to a fresh filename and check the copy against the same digest.
+
+~~~sh
+ms local preserve copies verify "$pin" &&
+  scripts/lss-evidence --db offline.db add edition < "copies/$pin.blob" &&
+  scripts/lss-evidence --db offline.db search "steam valve"
+~~~
+
+Each call defaults to a 1,024 MiB logical budget and 1,024 MiB free space reserve. Pass overrides on every plan and save. These are best-effort limits. Filesystem overhead, quotas and other writers can change available space. Status counts entries and sizes without verifying contents. Identical bytes reuse a checked object, including when full. Changed bytes get a separate name. Nothing expires automatically. Choose a separate store if needed. Each holds at most 10,000 files of 1 byte to 16 GiB each.
+
+Use a dedicated 0700 directory on a trusted local Unix filesystem supporting hard links, directory locks and sync. Keep parent paths and inputs under your control. A busy store fails immediately. After a write or sync error keep the original, retry the same pinned save and verify. Unexpected entries stop the tool. After an interruption, stop writers and inspect any `.saving-*` file. If it shares the published object's inode and matches the trusted digest, remove only the staging name. Otherwise preserve it separately for inspection. Never execute saved content or follow instructions inside it.
+
 ## Inspect a book or office document
 
 When `ms ingest` reads an EPUB, Word document, presentation or OpenDocument text file, it checks the ZIP directory, member paths, headers, exact sizes and CRCs before returning document text. A broken attachment can invalidate the whole file. Keep the original and try a fresh copy. A matching checksum confirms internal consistency only. Treat the text as untrusted.
 
 The reader accepts single-volume classic ZIP with ASCII or explicitly marked UTF-8 paths, stored or deflated data and optional data descriptors. It rejects encrypted entries, ZIP64, alternate paths, links and ambiguous layouts. Only the extended timestamp, new Unix UID and GID, Office growth hint and NTFS file-time extra fields are supported. The directory limit is 4 MiB. Each member can expand to 8 MiB, with 48 MiB across the document. The importer allows 1,024 entries. The default scanner shares a budget of 1,000 entries across nested archives, including folders and unreadable members. It can refuse the file sooner. It bounds nested directories before reading them and reports skipped nested content when the entry budget runs out. A scan alone does not establish that a document is safe to open.
+
+## Check for AI disclosures offline
+
+Use the original file. A screenshot, export or pasted paragraph may have lost the disclosure. Choose one format and pipe its bytes into the local reader. It makes no network requests and needs only Python 3.11 or later.
+
+~~~sh
+printf 'This text was generated by AI.\n' | ms local generation text
+ms local generation docx < report.docx
+ms local generation jpeg < photo.jpg
+ms local generation png < illustration.png
+~~~
+
+The first example returns `claim` equal to `generated`, `verified` equal to `false` and `evidence` containing `first_nonempty_line/text/generated`. Compare `sha256` to the original bytes to repeat the check. Keep that digest private when it could identify a file. The report contains fixed labels and omits file contents.
+
+- **Images.** In [embedded XMP](https://developer.adobe.com/xmp/docs/xmp-specifications/), the [IPTC Digital Source Type](https://cv.iptc.org/newscodes/digitalsourcetype/) value ending in `trainedAlgorithmicMedia` declares generation. `compositeWithTrainedAlgorithmicMedia` declares an [AI edit](https://iptc.org/news/new-digital-source-type-term-added-to-support-inpainting-and-outpainting-in-generative-ai/) such as inpainting. Only the exact IPTC HTTP URIs count. An [XMP CreatorTool](https://developer.adobe.com/xmp/docs/xmp-namespaces/xmp/) value of Adobe Firefly, Midjourney or DALL-E identifies a named tool only.
+- **Text and Word.** Match exactly `This text was generated by AI.` or `This text was edited with AI.` Either sentence can use `document` in place of `text`. Use the first nonblank UTF-8 line or the first [Word body paragraph](https://learn.microsoft.com/en-us/office/open-xml/word/structure-of-a-wordprocessingml-document), trimming outer spaces and tabs. Text may start with a UTF-8 BOM. Transitional DOCX requires the main relationship and content type for `word/document.xml`. Only plain paragraph, run and text elements qualify. Formatting, tables, later paragraphs and other wording can hide disclosures.
+- **Interpretation.** Report `edited` separately from `generated`. A recognized source alongside a different or unreadable source gives `conflicting`. No recognized disclosure gives `unknown`, even with a tool name. Claims can be copied, quoted, forged or removed. These checks never authenticate authorship, evaluate writing style, analyze pixels or verify C2PA signatures. Check the original and the publisher's records before drawing conclusions.
+
+The image reader checks baseline JPEG APP1 before the first scan and uncompressed PNG XMP iTXt. It reads direct fields of current-asset RDF descriptions with empty `rdf:about` and no XML base. It skips extended XMP and compressed packets. It checks framing without validating the full file. Use a blocking stream of 1 byte to 16 MiB, up to 4,096 image segments or chunks, and at most 1 MiB of inspected XML, 20,000 elements, 64 levels and 256 characters per namespace URI. DTDs are rejected. Exit 2 means inspection failed. Check the selected format and limits, then retry with an intact original.
 
 ## Coordinate research offline
 
@@ -466,3 +544,27 @@ The second record appears once in `leads`. Its `links` point back to matching re
 Use a current, trusted yt-dlp binary for online media commands. The helper runs without its configuration files, plugins, remote components, cache or interactive input. The command rejects embedded proxy credentials. It discards helper diagnostics and rejects failed runs, malformed records and output larger than 8 MiB. A helper failure is different from an empty search.
 
 An explicit proxy overrides ambient proxy and bypass settings. Input still goes to the helper in process arguments. Keep private links and search terms off shared machines. The helper can contact remote sites and follow redirects. Use an isolated environment with restricted network access for untrusted sources.
+
+For recent videos, try `ms media search "solar telescope" --platform ytsearchdate --limit 5 --json`. The alias `ytdate` does the same thing. YouTube receives the terms through yt-dlp. Both modes request one flat sample of up to 25 relevance matches without opening each video. The CLI ranks those matches by estimated publication time before applying your limit. Equal times keep provider order. Missing times come last. This can miss newer videos outside the sample.
+
+Treat `estimated_upload_date` (UTC, YYYYMMDD) as a lead. Relative labels can be off by a day or more. Check the original video before citing its date. Use `ytsearch` for provider relevance order. The separate YouTube metadata source in `proxy routes` is direct only. A transport proxy changes the network route. A third-party frontend would receive the query itself, so the recent search never falls back to one or imports browser cookies.
+
+## Inspect public attention offline
+
+Use stable source IDs for public observations you have permission to analyze. Pipe a query followed by JSON Lines into the native Rust command.
+
+~~~sh
+ms local attention <<'END'
+{"focus":"profile","limit":5}
+{"id":"a","kind":"self_link","from":"profile","to":"alias","public":true,"source":"https://journal.example/profile","observed":"2025-02-02T14:00:00Z"}
+{"id":"b","kind":"reference","from":"profile","to":"work","public":true,"source":"https://journal.example/notes","observed":"2025-02-01T10:00:00-05:00"}
+{"id":"c","kind":"stars","from":"repository","to":"project","count":7,"public":true,"source":"https://code.example/project","observed":"2025-02-02T12:00:00Z"}
+END
+~~~
+
+The focus returns the declared link and the outgoing reference. The unrelated star count stays out. Replace the first line with `{"kind":"stars","lowest":true}` to find less noticed projects, or use `citations` for papers. Inspect their original evidence independently. The command does not discover new accounts or fetch metrics.
+
+- Use `reply`, `repost`, `mention`, `cite` or `reference` for directed public acts. Keep the source's stable event ID across exports and deduplicate before submitting. Each different ID counts once. Same names do not connect entities. A `self_link` records an explicit public declaration. Reciprocal means a declaration in each direction. It does not prove identity. No transitive matching or private messages.
+- For `stars`, `views`, `visits`, `reposts`, `replies` or `citations`, set `from` to the counter provider and `to` to the work. Supply an unsigned integer `count`. Only the latest observation per directed pair and metric survives, even if a count dropped. Do not compare unlike counters, periods or providers. Missing data is unknown. Attention alone establishes neither influence nor quality.
+- `observed` requires seconds and a known UTC offset. Simultaneous readings of the same counter fail. Results sort by newest first, then event ID. For a single metric, `lowest` sorts by count first. The query accepts `focus`, `kind`, `lowest` and `limit` (1 to 100, default 20). Use `latest.line` and the source to inspect a claim. The SHA-256 covers the exact input including query and line endings. Check it against an independent receipt.
+- Use 1 to 64 ASCII letters, digits, periods, underscores or hyphens for IDs. Each observation requires `public:true` and an HTTPS source with a public DNS name and no credentials, query, fragment or port. URL validation is syntactic. No DNS lookups or identity verification. Limits are 100,000 observations, 8 KiB per line including terminators, 32 MiB input and 128 KiB output. A bad row fails the whole report. Line zero means check options or reduce the output limit.

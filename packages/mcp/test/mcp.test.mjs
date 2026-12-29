@@ -1795,6 +1795,79 @@ test("local table returns only requested cells and checks the whole export", asy
     }
     return b;
   };
+  const time = {column:"t", since:"2026-01-01T00:00Z", before:"2026-01-01T01:00:00+00:00"};
+  const near = {lat:"y", lon:"x", center:[0,179.9], km:25};
+  const request = {select:["id"], where:[["kind","is","station"]], time, near, limit:1};
+  const header = "id,t,y,x,kind,note\n";
+  const observations = header +
+    "start,2025-12-31T19:00-05:00,0,-179.9,station,SENTINEL\n" +
+    "early,2026-01-01T05:29:59.999999+05:30,0,-179.9,station,SENTINEL\n" +
+    "omit,2026-01-01 06:29:59.999999+05:30,0,179.9,station,SENTINEL\n" +
+    "end,2026-01-01T01:00Z,0,179.9,station,SENTINEL\n" +
+    "far,2026-01-01T00:00Z,0,179.6,station,SENTINEL\n" +
+    "skip,2026-01-01T00:00Z,0,179.9,aircraft,SENTINEL\n" +
+    "both,invalid,91,NaN,ship,SENTINEL\n" +
+    "naive,2026-01-01T00:00,0,179.9,station,SENTINEL\n";
+  const hits = run(request,observations);
+  assert.deepEqual(hits.hits,[{start:2,end:2,values:{id:"start"}}]);
+  assert.deepEqual([hits.rows,hits.matched,hits.omitted,hits.invalid_rows],[8,2,1,2]);
+  const utc = {...time,zone:"UTC"};
+  assert.equal(run({...request,time:utc},observations).matched,3);
+  const badTimes = ["-00:00","+00:60","+24:00","z",":00.0000001Z",":60Z"].map(
+    end => "2026-01-01T00:00" + end).concat(["0001-01-01T00:00+01:00","2026-02-29T00:00Z"]);
+  assert.equal(run({select:["t"],time:utc},"t\n"+badTimes.join("\n")).invalid_rows,badTimes.length);
+  for(const t of [{...time,zone:"../SENTINEL"}, {...time,column:"missing"}, {...time,before:time.since},
+    {...time,since:"2025-12-31T23:00",zone:"UTC"}, {...time,before:42}, {...time,extra:1},null])
+    run({...request,time:t},observations,true);
+  for(const n of [{...near,lat:"x"}, {...near,lon:"missing"}, {...near,km:false}, {...near,km:0},
+    {...near,center:[true,0]}, {...near,center:[0,181]}, {...near,extra:1},null])
+    run({...request,near:n},observations,true);
+  run('{"select":["id"],"near":{"lat":"y","lon":"x","center":[90.0000000000000001,0],"km":1}}',observations,true);
+  const distance = {select:["x"], near:{...near,center:[0,0],km:6371.0088*(Math.PI/180)}};
+  const around = run(distance,"y,x\n0,0.999999\n0,1\n0,1.000001\n-91,0\n0,-181\n0,NaN\n0,1e1000\n90.0000000000000001,0\n");
+  assert.deepEqual(around.hits.map(h=>h.values.x),["0.999999","1"]);
+  assert.equal(around.invalid_rows,5);
+  assert.equal(run({select:["y"],near:{...near,center:[90,-180],km:1e-15}},"y,x\n90,20\n").matched,1);
+  const north = run({select:["y"],near:{...near,center:[60,0],km:60}},"y,x\n60.5,0\n61,0\n60,1\n60,1.1\n");
+  assert.deepEqual(north.hits.map(h=>h.start),[2,4]);
+  const far = run({select:["x"],near:{...near,center:[0,0],km:20015.114437}},"y,x\n0,179.9999999\n0,180\n");
+  assert.deepEqual(far.hits.map(h=>h.values.x),["179.9999999"]);
+  const wall = {column:"t",since:"2026-01-01T00:00Z",before:"2027-01-01T00:00Z",zone:"America/New_York"};
+  const transitions = "t\n2026-03-08T02:30\n2026-11-01T01:30\n2026-11-01T01:30-04:00\n2026-11-01T01:30-05:00\n2026-01-01T00:00\n";
+  if (spawnSync("python3",["-I","-c","from zoneinfo import ZoneInfo; ZoneInfo('America/New_York')"]).status===0) {
+    const local = run({select:["t"],time:wall},transitions);
+    assert.deepEqual(local.hits.map(h=>h.start),[4,5,6]);
+    assert.equal(local.invalid_rows,2);
+    const boundary = run({select:["t"],time:{...time,zone:wall.zone}},"t\n2025-12-31T19:00\n2026-01-01T00:00\n2026-01-01T00:01+00:00\n");
+    assert.deepEqual(boundary.hits.map(h=>h.start),[2,4]);
+  }
+  // Simulate a Python runtime with no system tzdb or third-party packages.
+  const cwd = path.resolve(here, "../../../crates/lss-cli/src");
+  const isolated = `
+import pathlib, subprocess, sys, zoneinfo
+zoneinfo.reset_tzpath(())
+zoneinfo.available_timezones = lambda: {"SENTINEL"}
+source = pathlib.Path("local/dataset.py").read_text("utf8")
+start = pathlib.Path("local.rs").read_text("utf8").split('const START: &str = r#"')[1].split('"#;')[0]
+# Windows receives the full concatenated program, including the per-tool prelude.
+def with_prelude(name):
+    return pathlib.Path(f"local/{name}.py").read_text("utf8") + "\\n" + source
+programs = {"table": with_prelude("table_dates"), "dataset": with_prelude("collect"), "coverage": with_prelude("coverage")}
+for tool, program in programs.items():
+    args = ["python3"] + (["-B"] if tool == "coverage" else []) + ["-I", "-c", start, program, tool, "--help"]
+    windows = [arg.replace("\\n", "\\r\\n") for arg in args]
+    assert len(subprocess.list2cmdline(windows).encode("utf-16-le")) // 2 + 1 <= 32000, tool
+sys.argv = ["lss local table"]
+exec(programs["table"])
+`;
+  for (const [zone,expected] of [[wall.zone,2],["SENTINEL",2],["UTC",0]]) {
+    const input = JSON.stringify({select:["t"],time:{...wall,zone}})+"\n"+transitions;
+    const p = spawnSync("python3",["-I","-S","-c",isolated],{cwd,input,encoding:"utf8"});
+    assert.equal(p.status,expected,p.stderr);
+    assert.doesNotMatch(p.stdout+p.stderr,/SENTINEL/);
+    if (expected) assert.match(JSON.parse(p.stdout).error,/installed IANA/);
+    else assert.equal(JSON.parse(p.stdout).matched,5);
+  }
   const csv = "\ufeffid,date,name,amount,note\r\n" +
     '0012,2024-02-29,"Cafe\u0301,\r\nSouth",9007199254740993.01,SENTINEL\r\n' +
     '12,2024-02-28,Café,9007199254740993.00,SENTINEL\r\n' +
@@ -1979,6 +2052,18 @@ test("offline feedback compares distinct public texts without exposing comments"
   }
   assert.deepEqual([correct, predicted, gold], [6,6,6]);
   t.diagnostic("Synthetic service mentions: precision "+correct/predicted+", recall "+correct/gold);
+  const ascii = check([
+    {text:"WiFi_DRIVER 42",source:"Desk\tA"},
+    {text:"wifi\r\ndriver-42",source:"desk a"},
+    {text:"wifi driver42",source:"DESK A"},
+  ]);
+  assert.deepEqual(ascii.groups[0], {
+    group:"hardware",rows:2,distinct_texts:1,sources:1,example_rows:[1],review_repetition:false
+  });
+  for (const control of ["\b","\v","\f","\x0e","\x1f","\x7f"]) {
+    run(config+line({text:"wifi"+control+"driver"}),2);
+  }
+  run(config+line({text:"wifi driver",source:"desk\x7f"}),2);
   const unicode = run(line({groups:{water:["पानी"],bus:["línea rápida"],street:["straße"]}}) + [
     {text:"Li\u0301nea-ra\u0301pida",source:"Café"}, {text:"LÍNEA RÁPIDA",source:"CAFE\u0301"},
     {text:"पानी"}, {text:"पन"}, {text:"STRASSE"}
@@ -2066,6 +2151,67 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   for(const extra of [{expect:true},{bad:1},{identity:"~bad"},{required:["/x","/x"]},{split:"/s",splits:["x","x"]},
       {splits:["x"]},{identity:"/"+"x".repeat(8192)}]) check({...key,...extra},[{id:1}],2);
   check({...key,format:"csv"},"id,id\nA,B\n",2);
+  // Unique IDs can conceal repeated examples, even across evaluation splits.
+  const byContent = {...key, content:["/text","/items/0"], label:"/a~1b/~0", split:"/part"};
+  const sample = (id,answer,part) => ({id, text:"SENTINEL", items:[{a:0,b:false}],
+    "a/b":{"~":answer},part});
+  const examples = [sample(1,null,null),sample(2,0,"train"),sample(3,false,"test")];
+  examples[2].items[0] = {b:false,a:0};
+  assert.equal(check(key,examples,0).content,undefined);
+  const detected = check(byContent,examples,1);
+  assert.equal(detected.duplicate_rows,0);
+  assert.deepEqual(detected.content,{distinct:1,missing:0,duplicate_rows:2,duplicate_examples:[[1,2],[1,3]],
+    cross_split:1,cross_split_examples:[[2,3]],missing_labels:1,conflicting_labels:1,
+    conflicting_label_examples:[[2,3]]});
+  const repeated = check(byContent,[...examples,sample(4,1,"third"),sample(5,2,"fourth")],1);
+  assert.equal(repeated.content.conflicting_labels,1);
+  assert.equal(repeated.content.cross_split,1);
+  const separate = check(byContent,[sample(1,"A",null),sample(2,null,"train"),
+    sample(3,"B","train"),sample(4,"B","test")],1).content;
+  assert.deepEqual(separate.conflicting_label_examples,[[1,3]]);
+  assert.deepEqual(separate.cross_split_examples,[[2,4]]);
+  const single = sample(1,false,"train");
+  assert.equal(check(byContent,[single],0).content.distinct,1);
+  assert.equal(check(byContent,[sample(1," ","train")],1).content.missing_labels,1);
+  assert.equal(check(byContent,[{...single,items:[]}],1).content.missing,1);
+  const incomplete = check(byContent,[{}, {...single,text:null}, {...single,id:2,text:{}}],1).content;
+  assert.deepEqual([incomplete.missing,incomplete.missing_labels,incomplete.distinct],[3,1,0]);
+  const noID = check(byContent,[single,sample(null,0,"test")],1);
+  assert.equal(noID.identity.missing,1);
+  assert.equal(noID.content.conflicting_labels,1);
+  const fields = {...key,content:["/x","/y"]};
+  const unique = [["ab","c"],["a","bc"],[false,0],[0,false],["0",false],[[1,2],0],[[2,1],0]];
+  const distinct = check(fields,unique.map(([x,y],id)=>({x,y,id})),0).content;
+  assert.equal(distinct.distinct,unique.length);
+  assert.equal(distinct.conflicting_labels,undefined);
+  const repeatedGroups = Array.from({length:14},(_,i)=>({...sample(i,i>=7,i<7?"train":"test"),text:String(i%7)}));
+  const capped = check(byContent,repeatedGroups,1).content;
+  assert.equal(capped.duplicate_rows,7);
+  assert.equal(capped.conflicting_labels,7);
+  for(const k of ["duplicate_examples","cross_split_examples","conflicting_label_examples"])
+    assert.deepEqual(capped[k],[[1,8],[2,9],[3,10],[4,11],[5,12]]);
+  for(const format of ["csv","tsv"]) {
+    const table = "id,x,y,z\n1,SENTINEL,A,yes\n2,SENTINEL,A,no\n".replaceAll(",",format==="csv"?",":"\t");
+    assert.deepEqual(check({...fields,format,label:"/z"},table,1).content.conflicting_label_examples,[[1,2]]);
+  }
+  const manifestContent = check({...fields,manifest:{rows:2},label:"/z"},
+    [1,2,{id:1,x:"SENTINEL",y:1,z:[0]},{id:2,x:"SENTINEL",y:1,z:[0]}],1);
+  assert.equal(manifestContent.manifest.matched,2);
+  assert.equal(manifestContent.content.conflicting_labels,0);
+  assert.deepEqual(manifestContent.content.duplicate_examples,[[1,2]]);
+  const twelve = Array.from({length:12},(_,i)=>"/"+i);
+  check({...key,content:twelve},[{id:1,...twelve},{id:2,...twelve,11:"other"}],0);
+  const last = check(fields,[{id:1,x:"same",y:1},{id:2,x:"same",y:2},{id:3,x:"same",y:2}],1).content;
+  assert.equal(last.distinct,2);
+  assert.equal(last.duplicate_rows,1);
+  assert.deepEqual(last.duplicate_examples,[[2,3]]);
+  for(const content of [[],null,"/x",[""],["bad"],["/x~2"],[false],["/x","/x"],["/x/y","/x"],[...twelve,"/extra"]])
+    check({...key,content},[single],2);
+  for(const label of [null,false,"","x","/x","/y/0","/~2"])
+    check({...fields,label},[single],2);
+  check({...key,label:"/answer"},[single],2);
+  check({...key,content:["/x~1y/0"],label:"/x~1y"},[single],2);
+  check(fields,'{"id":1,"x":2,"y":3}\n{"id":2,"x":"SENTINEL","x":9}\n',2);
   // A distinct count alone cannot catch a substitution.
   const ids = {...key, expect:2, manifest:{rows:2}};
   assert.equal(check({...key,expect:2},[{id:1},{id:3}],0).manifest,undefined);
@@ -2495,6 +2641,11 @@ test("offline mentions verifies scopes before exporting any text", async t => {
   run(Array(513).fill(search),2);
   run(Array.from({length:34},(_,i)=>replies("c1",v,"r"+i,"C++ "+"x".repeat(65000))),2);
   assert.deepEqual(readdirSync(root),[binary]);
+});
+
+test("private offline preservation survives source loss and storage failures", {skip: process.platform === "win32"}, async () => {
+  const {execFileSync} = await import("node:child_process");
+  execFileSync("python3", ["-IB", path.resolve(here, "../../../scripts/test-preserve.py"), resolveLssBinary()]);
 });
 
 test("pinned local history distinguishes observations, claims and people", async t => {

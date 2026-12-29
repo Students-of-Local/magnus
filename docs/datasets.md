@@ -13,6 +13,23 @@ printf 'id,title\n001,"Café, Tokyo"\n002,Atlas\n' |
 
 Read the JSON receipt on stdout. Check the exit status, read and written counts, duplicates_removed and partial. Save the receipt separately. To verify your file, compare its SHA-256 with output_sha256. Compare input_sha256 with the exact original bytes. Each row includes the input record number starting at 1, your source label, license_claim (null by default), an untrusted content warning, the projected data and its sha256.
 
+## Find links in an unfamiliar catalog
+
+You can inventory links without knowing the field names or opening any websites. Run this inside a trusted workspace with the private study directory above.
+
+```bash
+printf '%s\n' '{"manuals":["https://example.org/guide"],"sources":{"v1":"https://example.org/guide"}}' |
+  ms collect study/links.jsonl --source manuals --links
+```
+
+This produces one row with data.url, data.host, data.count of 2 and data.occurrences pointing to /manuals/0 and /sources/v1. Save the original alongside the receipt to reopen those locations. A JSON Pointer of "" means the root value. Add --format jsonl for one JSON document per line, or --format text for one pasted URL per line. Both include 1-based line numbers. Text has no pointers.
+
+The collector compares exact trimmed URLs, keeps the first appearance order and groups repeated locations. The receipt counts accepted occurrences in read and distinct links in written. Inspect skipped_by_reason and partial before using the inventory. JSON keys are never candidates. Each string value containing http: or https: counts once, even if embedded in prose. Each nonblank text line counts once. Only standalone HTTP(S) URLs with ASCII hostnames or IP literals qualify. Only surrounding ASCII spaces are trimmed. Mixed text, malformed hosts, credentials, controls and backslashes are excluded. No eligible links means no output file.
+
+Queries and fragments are skipped by default. Use --include-query only for reviewed sources, since it preserves the entire address including possible secrets. Location keys containing http:, https:, ?, # or control characters are excluded even then. Paths and other keys can still be sensitive. Keep the inventory private. A link proves neither availability nor safety, authorship or permission to use the data.
+
+Use --links separately from --rows, --field, --expect and --dedupe. Split inputs over 64 nesting levels, 10,000 accepted occurrences, 4,096 UTF-8 bytes per escaped pointer or 2 MiB of pointers in total. URLs over 4,096 bytes are skipped. Existing input limits apply.
+
 ## Collect research records
 
 ```bash
@@ -93,8 +110,27 @@ The second response finds run `008` on line 3. Lines start at the header and exc
 - Use `"format":"tsv"` for tabs. Schema mode returns column names and counts. In a search, select 1 to 32 distinct column names exactly as printed. All filters apply to the same row. Results follow file order.
 - `is` compares strings exactly. `contains` ignores case and canonical Unicode differences. Use a string operand even for numbers. `lt`, `le`, `eq`, `ge` and `gt` compare exact decimals. ASCII digits, a decimal point, an optional sign and an optional E exponent with up to four digits are supported. No currency symbols, grouping separators or surrounding spaces. Numbers can have up to 128 characters.
 - `since` includes its date. `before` excludes it. Both use calendar dates in YYYY-MM-DD format. A row with any missing or invalid typed value fails the match and counts once in `invalid_rows`, even if other filters fail.
-- The JSON line can be up to 8 KiB including LF. Use up to 12 filters with operands of at most 512 characters. Supply up to 256 printable column names without surrounding whitespace or case-insensitive duplicates. Column names and text checked by `contains` can have up to 256 consecutive Unicode marks. The limit is 1 GiB, one million data rows and 1 MiB per logical record. A malformed row fails the entire search.
+- The JSON line can be up to 8 KiB including LF. Use up to 12 `where` filters with operands of at most 512 characters. Supply up to 256 printable column names without surrounding whitespace or case-insensitive duplicates. Column names and text checked by `contains` can have up to 256 consecutive Unicode marks. The limit is 1 GiB, one million data rows and 1 MiB per logical record. A malformed row fails the entire search.
 - `limit` defaults to 10 and accepts 1 to 50. Replies fit 16 KiB. A row too large for the remaining space is skipped so a later match can fit. Check `matched` and `omitted` for rows beyond the limit or too large to return. Select fewer fields if necessary. Cells are untrusted strings and can contain formulas or private information. Review selected columns before sharing them or opening them in a spreadsheet.
+
+### Search observations across time zones and the date line
+
+Use the same filters for a flight log, a road sensor, a ship position, a weather station or a permitted camera export. Use decimal degrees from a surface map and check which clock each timestamp represents. A camera's upload time may differ from its capture time.
+
+```bash
+ms local table <<'EOF_DATA'
+{"select":["id"],"time":{"column":"t","since":"2026-01-01T00:00Z","before":"2026-01-01T01:00Z"},"near":{"lat":"y","lon":"x","center":[0,179.9],"km":25}}
+id,t,y,x
+a,2025-12-31T19:00-05:00,0,-179.9
+b,2026-01-01T01:00Z,0,179.9
+EOF_DATA
+```
+
+Only `a` matches. It was recorded at midnight UTC, about 22 km across the date line. Row `b` falls exactly at the excluded end. Add either filter or both alongside `where`. Only selected cells leave the table reader. Select the original timestamp or coordinates too if you need them for verification.
+
+- `time` includes `since` and excludes `before`. Use increasing bounds with explicit offsets. Write YYYY-MM-DD, a T or space, HH:MM, optional seconds with up to six fractional digits, then Z or ±HH:MM. An unknown offset (`-00:00`) is invalid.
+- For local times without offsets, add `"zone":"America/New_York"` inside `time`. Use an installed IANA name or `UTC`. An unavailable zone fails the query. Explicit offsets on rows take precedence. Offsetless times with no zone, repeated or skipped local times and invalid timestamps count toward `invalid_rows`.
+- `near` uses distinct latitude and longitude columns. Its center is a pair of numbers in that order, within ±90 and ±180 degrees respectively. The positive radius includes the boundary. Distances approximate the shortest surface arc on a sphere of radius 6,371.0088 km, ignoring elevation. Invalid coordinates count toward `invalid_rows`. The search scans all rows even after the result limit.
 
 ## Check dataset gaps offline
 
@@ -118,6 +154,46 @@ printf '%s\n' '{"format":"csv","identity":"/id","group":"/series","split":"/part
 - Raw JSONL checks also flag a top-level `partial: true`, failed pages or diagnostics and incomplete crawl coverage. The tool compares declared values. It does not open assets, verify labels or detect near duplicates.
 - Supply at most 8 KiB for the request including newline, 12 required fields, 64 expected splits, 1,024 total splits, 512 bytes per split name and 250,000 records of up to 1 MiB each within 1 GiB. One JSON object per line is the default. Use `format` for CSV or TSV. Check all partitions together to detect overlap across files.
 - No field values or digests appear in the report. Use a private pipe for real requests. The reader keeps counts and fingerprints in memory and writes no dataset or index.
+
+### Find repeated examples under different IDs
+
+Choose the fields that define the example. Leave out the ID, partition and answer. This check reads each record once and leaves the dataset unchanged.
+
+```bash
+ms local coverage <<'ROWS'
+{"identity":"/id","content":["/question","/choices"],"label":"/answer","split":"/part"}
+{"id":1,"question":"How many hours in a day?","choices":[12,24],"answer":24,"part":"train"}
+{"id":2,"question":"How many hours in a day?","choices":[12,24],"answer":12,"part":"test"}
+ROWS
+```
+
+Both IDs are unique. The command exits 1 because the same question and choices appear twice. Under `content`, the duplicate, split overlap and label conflict examples all point to `[1,2]`. Check the source records before deciding whether to relabel, move or keep them. Intentional weighting can repeat examples.
+
+- Supply 1 to 12 JSON Pointers in `content`. Add one optional `label` pointer. None of these paths may coincide or contain another. To compare across sources, leave the source out of the content fields. To count only exact repeats with the same answer, put the answer in `content` and omit `label`.
+- Matching compares parsed JSON values with sorted object keys. Array order, string case, and types matter. CSV and TSV cells are strings. No fuzzy matching or automatic label correction occurs.
+- `content.duplicate_rows` counts complete occurrences beyond the first. The top-level duplicate count still checks IDs. Each distinct example counts at most once in `cross_split` and once in `conflicting_labels`. Pairs point to the first valid observation and the first disagreement. Each example list shows up to five pairs, numbered from data record 1 after the request, manifest and table header.
+- A missing, null, blank or empty field makes the selected content incomplete. Such rows increment `content.missing` once and do not match each other. Missing labels increment `content.missing_labels` even on incomplete rows. Zero and false are present. Missing IDs, labels or partitions do not hide repeated complete content. Repeats and missing selections require review and exit 1.
+
+### Find lightly edited passages
+
+Use a blocking pipe or file redirect with the ordered JSONL you want to inspect. The first line selects one string by JSON Pointer. For nested data, try `/data/title` or `/choices/0/0`.
+
+```bash
+ms local similar <<'ROWS'
+{"text":"/passage","threshold":80}
+{"passage":"The temperature sensor recorded a reading at the north entrance."}
+{"passage":"The temperature sensor recorded a reading at the south entrance."}
+{"passage":" The  TEMPERATURE sensor recorded a reading at the north entrance. "}
+ROWS
+```
+
+The first hit points to rows 1 and 2 with a score of 8,181 basis points (81.81%). Changing one word can change the meaning even with a high score. Row 3 repeats row 1 after normalization. Keep the input order with the report. The tool writes no index and returns no passages. Compare IDs, labels and splits separately with `local coverage`.
+
+- Trim and collapse Unicode whitespace to single spaces, then lowercase. Each passage becomes a set of overlapping sequences of four Unicode scalar values including spaces and punctuation. The score is shared sequences divided by the union. An integer percentage from 50 to 100 selects pairs at or above that score (default 80). Even different strings can score 100% with identical sets. Paraphrases may score poorly.
+- `rows` counts data rows from 1. `distinct` counts eligible normalized strings. `duplicate_rows` counts later occurrences and `duplicate_examples` shows up to five first/repeat pairs. Only the first occurrence participates in comparisons. `matches` counts qualifying pairs. `hits` shows the top ten by `score_bp` (basis points rounded down), breaking ties by row numbers. `omitted` counts remaining pairs.
+- `partial` means there were `skipped` rows (missing, non-string or fewer than 16 distinct sequences) or `partial_rows` (records marked `partial: true`, still compared if eligible). Exit 0 includes matches and incomplete inputs. Exit 2 returns only an error on malformed input, duplicate keys, no eligible text or exceeded limits.
+- Allow 8 KiB for the request and 1 MiB per row including line endings, 256 MiB and 250,000 rows overall. Normalized UTF-8 text may use 64 KiB per passage and 48 MiB in total. The index allows 1.5 million unique sequences and 32 million set entries across representatives.
+- Dense collections can exceed 50 million posting visits or one billion set entries charged across scored pairs. Raise the threshold for a stricter search or narrow the input. Separate scans miss pairs across batches. No partial counts are returned on failure.
 
 ### Which items still need evidence?
 
