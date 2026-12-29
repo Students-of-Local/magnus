@@ -928,6 +928,8 @@ Each raster member or query is limited to 16 MiB and 24 megapixels. PDF pages re
 
 ### Search local photos by time, place and relationships
 
+For a crop or copy without EXIF, [reverse search a local reference catalog](docs/local.md#reverse-search-a-photo-offline) with `ms local photo`. Any coordinates belong to the reference.
+
 Use Python 3.11+ on Unix with SQLite FTS5 and a current Pillow for import. Only the listed
 files are read. Pick a private directory and use paths without symlinks or parent traversal.
 

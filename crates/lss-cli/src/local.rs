@@ -39,6 +39,8 @@ pub enum Tool {
     Inspect,
     /// Run diff, integrate, series or factor on an expression in x with SymPy.
     Math,
+    /// Reverse match a photo against local references on JSON stdin. Needs Pillow, NumPy and OpenCV.
+    Photo,
     /// Offline GPS. Use index, index-geojson, index-gpx or index-kml, then find or stream. Also roads/route and trails/trail.
     Places,
     /// Keep private offline copies on Unix. Use DIR status, plan FILE, save FILE or verify SHA256.
@@ -95,6 +97,13 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Similar => return similar::run(args),
         Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
+        // Load the book tool as a module for its bounded file reader and SIFT features.
+        Tool::Photo => concat!(
+            "__name__ = 'lss_figures'\n",
+            include_str!("../../../scripts/lss-figures"),
+            "\n",
+            include_str!("local/photo.py")
+        ),
         Tool::Capture => include_str!("local/capture.py"),
         // Embed only the needed definitions to stay within the Windows command line limit.
         #[cfg(unix)]
@@ -181,6 +190,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         if matches!(
             tool,
             Tool::Places
+                | Tool::Photo
                 | Tool::Archive
                 | Tool::Audit
                 | Tool::Generation
