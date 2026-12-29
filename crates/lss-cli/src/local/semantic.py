@@ -178,7 +178,10 @@ def excerpt(text, offsets, start, end):
     return text[left:right]
 
 
-def windows(stream, path, encoder, report, sentences, rerank):
+def windows(stream, path, encoder, report, sentences, rerank, distinct):
+    seen = set()
+    if distinct:
+        report["duplicates"] = 0
     size = 0
     while line := stream.readline((1 << 20)+1):
         size += len(line)
@@ -188,7 +191,13 @@ def windows(stream, path, encoder, report, sentences, rerank):
         report["partial_rows"] += obj.get("partial") is True
         text = select(obj, path)
         if isinstance(text, str):
-            require(len(text.encode("utf8")) <= 16384)
+            raw = text.encode("utf8")
+            require(len(raw) <= 16384)
+            if distinct:
+                digest = hashlib.sha256(raw).digest()
+                if digest in seen:
+                    report["duplicates"] += 1
+                    continue
             if rerank:
                 ids, offsets = encoder.passage(text)
                 require(len(ids) == len(offsets), SETUP)
@@ -199,6 +208,9 @@ def windows(stream, path, encoder, report, sentences, rerank):
         if not ids:
             report["skipped"] += 1
             continue
+        # Only searchable rows can represent later copies of the same text.
+        if distinct:
+            seen.add(digest)
         for start, chunk in spans(ids, sentences):
             report["windows"] += 1
             require(report["windows"] <= 50000)
@@ -234,7 +246,9 @@ def ranked(heap, question, limit, reranker):
 
 def search(stream, factory=Encoder, rank_factory=Reranker):
     req = record(stream.readline(32769), 32768)
-    require(req.keys() <= {"queries", "limit", "text", "sentences", "rerank"})
+    require(req.keys() <= {"queries", "limit", "text", "sentences", "rerank", "distinct"})
+    distinct = req.get("distinct", False)
+    require(type(distinct) is bool)
     rerank = req.get("rerank", False)
     require(type(rerank) is bool)
     sentences = req.get("sentences", False)
@@ -253,7 +267,7 @@ def search(stream, factory=Encoder, rank_factory=Reranker):
     capacity = 10 if rerank else limit
     report = dict(rows=0, skipped=0, partial_rows=0, windows=0)
     heaps = [[] for _ in queries]
-    items = windows(stream, path, encoder, report, sentences, rerank)
+    items = windows(stream, path, encoder, report, sentences, rerank, distinct)
     for row, group in itertools.groupby(scored(items, encoder.scorer(tokens)), key=lambda item:item[0]):
         best = [(-2, 0, 0, 0)] * len(queries)
         for _, start, end, scores, passage in group:
