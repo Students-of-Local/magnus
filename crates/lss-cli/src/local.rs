@@ -37,7 +37,8 @@ pub enum Tool {
     Inspect,
     /// Run diff, integrate, series or factor on an expression in x with SymPy.
     Math,
-    /// Offline GPS. Use index, index-geojson, index-gpx or index-kml, then find, stream or clues. Also roads/route and trails/trail.
+    /// Offline GPS. Use index, index-geojson, index-gpx or index-kml, then find or stream. Also roads/route and trails/trail.
+    /// Use clues on Unix to look up nearby names without a starting position.
     Places,
     /// Keep private offline copies on Unix. Use DIR status, plan FILE, save FILE or verify SHA256.
     Preserve,
