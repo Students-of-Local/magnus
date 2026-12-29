@@ -41,7 +41,7 @@ Run `python3 -I scripts/test-ci-mac.py` to replay the decision offline. Revert t
 
 Every platform tries to restore compatible Rust dependencies. Only pushes to `main` save them. A cache saved on a PR merge ref can only help reruns of that PR. Multiple copies can evict the caches shared by all PRs.
 
-A cold PR build can recompile on each retry until a matching job succeeds on `main`. If a Mac job on `main` went unassigned, use **Re-run all jobs** on that run to warm the fallback cache. Check the Rust cache step on the next matching build for a restore. Every platform still runs the full checks and release build on a cache hit.
+A cold PR build can recompile on each retry until a matching job succeeds on `main`. If GitHub confirms a hosted runner capacity cancellation on `main` as described above, use **Re-run all jobs** to warm the Intel fallback cache. Manual cancellation does not trigger the switch. Check the Rust cache step on the next matching build for a restore. Every platform still runs the full checks and release build on a cache hit.
 
 ## When cutting a release
 
