@@ -687,7 +687,7 @@ def main():
     path = Path(dest).absolute()
     if op in TREE_IMPORTS or op in ("index", "index-geojson", "index-gpx", "index-kml", "roads", "trails"):
         return emit(build(path, op))
-    require(op in ("find", "stream", "route", "trail"))
+    require(op in ("find", "stream", "route", "trail", "clues"))
     source = sys.stdin.buffer
     while raw := (source.readline(4097) if op == "stream" else source.read(4097)):
         try:
@@ -696,6 +696,8 @@ def main():
                     raw = source.readline(4097)
                 raise ValueError
             req = json.loads(raw.decode(), object_pairs_hook=unique, parse_float=Decimal)
+            if op == "clues":
+                return emit(place_clues(path, req))
             emit(route(path, req) if op == "route" else nearby(path, req, trails=op == "trail"))
         except (ValueError, KeyError, OSError, sqlite3.Error, RecursionError, InvalidOperation):
             if op != "stream":

@@ -37,7 +37,7 @@ pub enum Tool {
     Inspect,
     /// Run diff, integrate, series or factor on an expression in x with SymPy.
     Math,
-    /// Offline GPS. Use index, index-geojson, index-gpx or index-kml, then find or stream. Also roads/route and trails/trail.
+    /// Offline GPS. Use index, index-geojson, index-gpx or index-kml, then find, stream or clues. Also roads/route and trails/trail.
     Places,
     /// Keep private offline copies on Unix. Use DIR status, plan FILE, save FILE or verify SHA256.
     Preserve,
@@ -141,6 +141,13 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         {
             import = format!("{TREE}\n{PLACES}");
             &import
+        }
+        #[cfg(unix)]
+        Tool::Places if args.first().is_some_and(|op| op == "clues") => {
+            concat!(
+                include_str!("local/place_clues.py"),
+                include_str!("local/places.py")
+            )
         }
         Tool::Places => PLACES,
         Tool::Archive => concat!(
