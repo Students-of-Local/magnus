@@ -4,6 +4,7 @@ import {
   chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync,
   renameSync, rmSync, symlinkSync, writeFileSync,
 } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -111,9 +112,30 @@ function printEntry(script, cwd, overrides, flags = []) {
   return JSON.parse(raw).mcpServers["local-studio-search"];
 }
 
+function removeAgentTools(folder, remove = rm) {
+  // Windows may briefly hold the copied ms.exe after the MCP client closes.
+  return remove(folder, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+}
+
+test("agent tools cleanup bounds retries and surfaces a persistent lock", async t => {
+  const folder = mkdtempSync(path.join(tmpdir(), "cleanup probe "));
+  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  const file = path.join(folder, "ms.exe");
+  writeFileSync(file, "fixture");
+  const busy = Object.assign(new Error("still locked"), { code: "EBUSY" });
+  await assert.rejects(removeAgentTools(folder, async (target, options) => {
+    assert.equal(target, folder);
+    assert.deepEqual(options, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+    throw busy;
+  }), err => err === busy);
+  assert.equal(readFileSync(file, "utf8"), "fixture");
+  await removeAgentTools(folder);
+  assert.equal(existsSync(folder), false);
+});
+
 test("printed paths keep the selected executable when the agent changes directories", async t => {
   const folder = realpathSync(mkdtempSync(path.join(tmpdir(), "agent tools ")));
-  t.after(() => rmSync(folder, { recursive: true, force: true }));
+  t.after(() => removeAgentTools(folder));
   const script = path.join(root, "packages/mcp/dist/cli.js");
   const file = process.platform === "win32" ? "ms.exe" : "ms";
   copyFileSync(cli, path.join(folder, file));
