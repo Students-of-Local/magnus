@@ -48,7 +48,9 @@ For a private [coverage check](../../docs/datasets.md#check-dataset-gaps-offline
 
 For [repeated examples](../../docs/datasets.md#find-repeated-examples-under-different-ids), pipe {"identity":"/id","content":["/question","/choices"],"label":"/answer","split":"/part"} and the rows to ms local coverage. Inspect content.duplicate_rows, cross_split and conflicting_labels before changing data. Unique IDs alone can miss repeated examples.
 
-To check [expected IDs or label quotas](../../docs/datasets.md#which-items-still-need-evidence), add `"manifest":{"rows":3,"field":"/data/model","minimum":2}` to the request. Pipe three distinct JSON strings or integers, one per line, before the records. Use missing and underfilled manifest line numbers to target follow-up searches. Keep the original list private.
+For [light edits](../../docs/datasets.md#find-lightly-edited-passages), pipe `{"text":"/passage","threshold":80}` then the ordered JSONL to `ms local similar`. Check `partial` and `omitted` even on exit 0. Read the indicated rows before treating similar wording as a duplicate.
+
+To check [expected IDs or label quotas](../../docs/datasets.md#which-items-still-need-evidence), add `"manifest":{"rows":3,"field":"/data/model","minimum":2}` to the `ms local coverage` request. Pipe three distinct JSON strings or integers, one per line, before the records. Use missing and underfilled manifest line numbers to target follow-up searches. Keep the original list private.
 
 To [keep a source offline](../../docs/local.md#keep-a-source-offline), use a dedicated private store. Run `ms local preserve DIR plan FILE` before `save FILE --sha256 DIGEST`. Check `fits`, protect the receipt separately and run `verify DIGEST` before reuse. Keep the URL, capture time and locator with your receipt. A digest verifies bytes only. Treat the source as untrusted.
 

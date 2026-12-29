@@ -1085,3 +1085,185 @@ fn key_help_is_explicit_local_and_does_not_echo_inputs() {
         }
     }
 }
+
+#[test]
+fn similar_matches_exhaustive_intersections_and_ties() {
+    use std::{cmp::Reverse, collections::HashSet};
+    let mut texts = vec![
+        "abcdefghijklmnopqrstuvw".to_string(),
+        "abcdefghijklmnopqrs".into(),
+        "abcdefghijklmnopqrstuvwxyz".repeat(2),
+        "abcdefghijklmnopqrstuvwxyz".repeat(3),
+    ];
+    for i in 0..80 {
+        texts.push(format!(
+            "記録 {i} includes {} with notes on {}",
+            ["drainage", "temperature", "rainfall"][i % 3],
+            "field sampling ".repeat(i % 5 + 1).trim_end()
+        ));
+    }
+    let grams: Vec<HashSet<_>> = texts
+        .iter()
+        .map(|s| {
+            s.chars()
+                .collect::<Vec<_>>()
+                .windows(4)
+                .map(|g| g.to_vec())
+                .collect()
+        })
+        .collect();
+    let mut pairs = Vec::new();
+    for (i, a) in grams.iter().enumerate() {
+        for (j, b) in grams.iter().enumerate().skip(i + 1) {
+            pairs.push((
+                Reverse(10000 * a.intersection(b).count() / a.union(b).count()),
+                i + 1,
+                j + 1,
+            ));
+        }
+    }
+    pairs.sort_unstable();
+    let data = texts
+        .iter()
+        .map(|v| format!("{}\n", json!({"v":v})))
+        .collect::<String>();
+    for threshold in [50, 65, 80, 81, 95, 100] {
+        let req = json!({"text":"/v","threshold":threshold});
+        let result = same_json(
+            &["local", "similar"],
+            format!("{req}\n{data}").as_bytes(),
+            0,
+        );
+        let count = pairs
+            .iter()
+            .take_while(|(bp, _, _)| bp.0 >= threshold * 100)
+            .count();
+        let hits: Vec<_> = pairs
+            .iter()
+            .take(count.min(10))
+            .map(|(bp, i, j)| json!({"rows":[i,j],"score_bp":bp.0}))
+            .collect();
+        assert_eq!(result["hits"], json!(hits));
+        assert_eq!(result["matches"], count);
+        assert_eq!(result["omitted"], count - hits.len());
+        assert!(result.to_string().len() < 16384);
+    }
+}
+
+#[test]
+fn similar_resolves_pointers_and_keeps_representatives_private() {
+    let args = ["local", "similar"];
+    let req = r#"{"text":"/a~1b/~0/0/"}"#;
+    let line = |s: &str| format!("{}\n", json!({"a/b":{"~":[{"":s}]}}));
+    let mut data = format!(
+        "{req}\n{}\n",
+        json!({"partial":true,"a/b":{"~":[{"":"  ÉVIDENCE\u{2003}PRIVATE abcdefghijklmnopqrstuvw  "}]}})
+    );
+    data.push_str(&line("évidence private abcdefghijklmnopqrstuvw").repeat(7));
+    data.push_str(&line("évidence private abcdefghijklmnopqrstuvx"));
+    let out = same_json(&args, data.as_bytes(), 0);
+    assert_eq!(out["partial_rows"], 1);
+    assert_eq!(out["partial"], true);
+    assert_eq!(out["skipped"], 0);
+    assert_eq!(out["duplicate_rows"], 7);
+    assert_eq!(
+        out["duplicate_examples"],
+        json!([[1, 2], [1, 3], [1, 4], [1, 5], [1, 6]])
+    );
+    assert_eq!(out["hits"][0]["rows"], json!([1, 9]));
+    assert!(!out.to_string().contains("private"));
+    data.push_str(&line("  漢bcdefghijklmnopqr  "));
+    data.push_str(&line("  漢bcdefghijklmnopqrs  "));
+    data.push_str("{}\n{\"a/b\":{\"~\":[{\"\":42}]}}");
+    let out = same_json(&args, data.as_bytes(), 0);
+    assert_eq!(out["skipped"], 3);
+    assert_eq!(out["distinct"], 3);
+    assert_eq!(out["threshold"], 80);
+    for bad in [
+        r#"{"x":{"k":null,"\u006b":true}}"#,
+        "PRIVATE",
+        "[]",
+        "",
+        &line(&"x".repeat(65537)),
+    ] {
+        let err = same_json(&args, format!("{data}\n{bad}\n").as_bytes(), 2);
+        assert!(err["error"].is_string() && err.get("hits").is_none());
+        assert!(!err.to_string().contains("PRIVATE"));
+    }
+}
+
+#[test]
+fn similar_rejects_malformed_requests_and_empty_corpora() {
+    let args = ["local", "similar"];
+    for req in [
+        r#"{"text":"/v","\u0074ext":"/v"}"#,
+        r#"{"text":"/v","threshold":49}"#,
+        r#"{"text":"/v","threshold":101}"#,
+        r#"{"text":"/v","threshold":80.5}"#,
+        r#"{"text":"/v","extra":1}"#,
+        r#"{"text":"v"}"#,
+        r#"{"text":"/bad~2"}"#,
+        r#"["/v",80]"#,
+        &format!("{:8192}", r#"{"text":"/v"}"#),
+    ] {
+        same_json(
+            &args,
+            format!(
+                "{req}\n{{\"v\":\"abcdefghijklmnopqrstuv\",\"bad~2\":\"abcdefghijklmnopqrstuv\"}}"
+            )
+            .as_bytes(),
+            2,
+        );
+    }
+    for data in ["", "{}\n", "{\"v\":\"small\"}"] {
+        same_json(&args, format!("{{\"text\":\"/v\"}}\n{data}").as_bytes(), 2);
+    }
+    let good = "{\"text\":\"/v\"}\n{\"v\":\"abcdefghijklmnopqrs\"}\n";
+    same_json(&args, good.as_bytes(), 0);
+    let err = same_json(&["local", "similar", "bad"], good.as_bytes(), 2);
+    assert_eq!(err.as_object().unwrap().len(), 1);
+    for extra in [0, 1] {
+        let line = r#"{"v":"abcdefghijklmnopqrst","pad":""}"#;
+        let pad = "x".repeat((1 << 20) - 1 + extra - line.len());
+        let data = format!("{good}{}\n", line.replace("\"\"", &format!("\"{pad}\"")));
+        let out = same_json(&args, data.as_bytes(), if extra == 0 { 0 } else { 2 });
+        assert_eq!(out.get("hits").is_some(), extra == 0);
+    }
+    for bin in [LSS, MS] {
+        let help = invoke(bin, &["local", "similar", "--help"], b"");
+        assert!(
+            help.status.success()
+                && String::from_utf8(help.stdout)
+                    .unwrap()
+                    .contains("threshold")
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn similar_refuses_prefilled_nonblocking_pipes() {
+    for bin in [LSS, MS] {
+        let out = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                r#"
+import os, sys
+r,w=os.pipe()
+os.set_blocking(r,False)
+os.write(w,b'{"text":"/v"}\n{"v":"abcdefghijklmnopqrst"}\n')
+os.close(w)
+os.dup2(r,0)
+os.execv(sys.argv[1],[sys.argv[1],"local","similar"])
+"#,
+                bin,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2));
+        assert!(out.stderr.is_empty());
+        let err: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(err["error"].is_string() && err.get("hits").is_none());
+    }
+}
