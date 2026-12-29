@@ -354,7 +354,7 @@ export function createSearchMcpServer(options: LssClientOptions & { compact?: bo
       platform: z
         .string()
         .optional()
-        .describe("Search platform: ytsearch (default), scsearch, ytsearchdate, rumble, twitch, odysee, podcasts"),
+        .describe("Search platform: ytsearch (default), scsearch, rumble, twitch, odysee, podcasts, ytsearchdate (newest estimates first within 25 YouTube matches)"),
       lang: z.string().optional().describe("Subtitle language code for mode='transcript' (default 'en')"),
       cueQuery: z.string().optional().describe("Optional phrase or keywords to filter timestamped cues when mode='transcript'"),
       limit: z.number().int().min(1).max(25).optional().describe("Max search results (default 8)"),
