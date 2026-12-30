@@ -1700,6 +1700,53 @@ class Semantic(unittest.TestCase):
                 target.unlink()
 
 
+    def test_distinct_selected_text_and_row_numbers(self):
+        req = self.request | dict(distinct=True, limit=10)
+        row = '{"a/b":{"~":["café"]}}\n'.encode()
+        later = b'{"a/b":{"~":["caf\\u00e9"]},"partial":true,"id":2}\n'
+        variants = ['cafe\u0301', 'CAFÉ', 'café ', 'café.']
+        other = b"".join(json.dumps({"a/b":{"~":[v]}}).encode()+b"\n" for v in variants)
+        blank = b'{"a/b":{"~":[" "]}}\n'
+        data = row+later+blank*2+other
+        report = self.scan(data, req)
+        self.assertEqual((report["rows"], report["duplicates"], report["skipped"],
+                          report["partial_rows"], report["windows"]), (8, 1, 2, 1, 5))
+        self.assertEqual([h["row"] for h in report["results"][0]["hits"]], [1, 5, 6, 7, 8])
+        self.assertTrue(self.scan(row+later, req)["partial"])
+        self.assertFalse(self.scan(row*2, req)["partial"])
+        self.assertEqual(self.scan(row, req)["duplicates"], 0)
+        self.assertEqual(self.scan(data), self.scan(data, self.request | dict(distinct=False)))
+        self.assertNotIn("duplicates", self.scan(data))
+        for bad in (row*2+b'{"a":1,"a":2}', row*50001):
+            with self.assertRaises(self.module["Invalid"]):
+                self.scan(bad, req)
+
+    def test_distinct_before_embedding_and_shortlist(self):
+        import io
+        calls = []
+        class Encoder(self.Fake):
+            def passage(self, text):
+                calls.append(text)
+                return [text], [(0, len(text))]
+        class Rank:
+            def score(self, q, passage):
+                return float(passage == "answer")
+        req = dict(queries=["trap"], text="/t", limit=1, sentences=True, rerank=True)
+        rows = b'{"t":"trap"}\n'*140+b'{"t":"answer"}'
+        def run(flag, factory):
+            stream = io.BytesIO(json.dumps(dict(req, distinct=flag)).encode()+b"\n"+rows)
+            return self.module["search"](stream, factory, Rank)
+        for bad in (1, None, "true", [], {}):
+            with self.assertRaises(self.module["Invalid"]):
+                run(bad, lambda: self.fail("loaded model for bad control"))
+        self.assertEqual(run(False, Encoder)["results"][0]["hits"][0]["row"], 1)
+        calls.clear()
+        result = run(True, Encoder)
+        self.assertEqual(calls, ["trap", "answer"])
+        self.assertEqual(result["duplicates"], 139)
+        self.assertEqual(result["results"][0]["hits"][0]["row"], 141)
+        self.assertNotIn("trap", json.dumps(result))
+
     def test_shortlist_precedes_limit_and_output_stays_private(self):
         import io
         calls = []
@@ -1815,19 +1862,28 @@ class Semantic(unittest.TestCase):
                  'The photographer permits reuse of all photographs in goods offered for sale.',
                  'A sample of commercial products was used to test image quality.'),
             ]
-            rows = [dict(s=d) for _, *pair in cases for d in pair]
-            def recall(enabled):
+            def recall(enabled, copies=1, distinct=False):
+                rows = [dict(s=d) for _, good, other in cases for d in [good]+[other]*copies]
                 header = dict(queries=[q for q, _, _ in cases], text="/s", limit=3, rerank=enabled)
+                if distinct:
+                    header["distinct"] = True
                 out = subprocess.check_output([os.environ["LSS_TEST_RERANK_BIN"], "local", "semantic"],
                                               input="\n".join(map(json.dumps, [header]+rows)).encode(), timeout=60)
-                results = json.loads(out)["results"]
+                report = json.loads(out)
+                results = report["results"]
                 self.assertEqual(len(results), len(cases))
-                return [sum(2*i+1 in [h["row"] for h in r["hits"][:k]] for i, r in enumerate(results))
+                if distinct:
+                    self.assertEqual(report["duplicates"], (copies-1)*len(cases))
+                return [sum((copies+1)*i+1 in [h["row"] for h in r["hits"][:k]] for i, r in enumerate(results))
                         for k in (1, 3)]
             before, after = recall(False), recall(True)
             self.assertGreater(after[0], before[0])
             self.assertGreaterEqual(after[0], 9)
             self.assertEqual(after[1], len(cases))
+            crowded = recall(True, copies=12)
+            restored = recall(True, copies=12, distinct=True)
+            self.assertGreater(restored[1], crowded[1])
+            self.assertEqual(restored, after)
 
     if os.getenv("LSS_TEST_SEMANTIC_BIN"):
         def test_real_paraphrases_and_late_evidence(self):
