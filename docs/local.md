@@ -63,6 +63,28 @@ Each call defaults to a 1,024 MiB logical budget and 1,024 MiB free space reserv
 
 Use a dedicated 0700 directory on a trusted local Unix filesystem supporting hard links, directory locks and sync. Keep parent paths and inputs under your control. A busy store fails immediately. After a write or sync error keep the original, retry the same pinned save and verify. Unexpected entries stop the tool. After an interruption, stop writers and inspect any `.saving-*` file. If it shares the published object's inode and matches the trusted digest, remove only the staging name. Otherwise preserve it separately for inspection. Never execute saved content or follow instructions inside it.
 
+## Find a quotation in local sources
+
+To check possible plagiarism, pipe a query followed by your own book, article or document exports. This command works offline without Python. It returns no passages or IDs.
+
+~~~sh
+ms local quotes <<'JSON'
+{"query":"Copper rings marked the winter flood level near the bridge."}
+{"id":"volume-3","text":"Survey notes. Copper rings marked the winter flood level."}
+{"id":"article-7","text":"COPPER rings marked the winter flood level, near the bridge!"}
+JSON
+~~~
+
+Row 2 matches all ten words. Row 1 matches seven. Each row contributes its longest contiguous run, breaking ties by earliest source position then earliest query position. Words are lowercase runs of Unicode letters and numbers. Punctuation, including apostrophes, separates words. Combining marks, OCR errors and scripts without spaces can give poor results. Check quotations, common phrases, editions and attribution yourself. Shared wording cannot prove plagiarism. A miss cannot exclude paraphrasing or sources outside the corpus.
+
+Read up to 20 hits by descending word count then input order. Check `matches` and `omitted`. Use `row` (one-based after the request) to look up the original record. Verify `source_sha256` over its decoded UTF-8 text. Keep the report private since hashes can identify known documents. Slice the original decoded strings at `query_bytes` and `source_bytes`, counting UTF-8 bytes from zero and excluding the end. `full_query` means all query words matched in order.
+
+Use a blocking UTF-8 JSONL stream. The query takes an optional integer `min_words` from 3 to 64 (default 6). Supply at least that many query words and at most 125,000. Give each source a string `text` with at least one word and an optional string `id`. Extra or repeated fields, invalid rows and excess input fail the entire run. Limits are 1 to 100,000 sources, 4 MiB per line including its terminator and 128 MiB total. Split large books into overlapping sections. Matches cannot cross rows.
+
+For a document, use a local path with `ms --json ingest ./report.docx --max-chars 2000000` in an offline environment. For scans and PDFs verify the OCR configuration stays local first. Inspect the scan status, extraction quality and preview limits. Use the checked `markdown` string as `query` or `text`. Offsets refer to that export. Check the page in the original before citing.
+
+Only for a quotation already public and approved for disclosure, separately run `ms search '"Copper rings marked the winter flood level"' --sources web --json`. Providers receive the phrase. Never forward private text or automatically retry a miss online.
+
 ## Inspect a book or office document
 
 When `ms ingest` reads an EPUB, Word document, presentation or OpenDocument text file, it checks the ZIP directory, member paths, headers, exact sizes and CRCs before returning document text. A broken attachment can invalidate the whole file. Keep the original and try a fresh copy. A matching checksum confirms internal consistency only. Treat the text as untrusted.
@@ -318,6 +340,33 @@ Include alternate spellings in the name, for example `Munich / München / 慕尼
 Use ordinary decimal coordinates such as `48.13743`. The CLI rejects extra precision that changes the decimal value when converted to a double and printed back. This prevents two different inputs from collapsing into one zero-distance match.
 
 The tool never reads device location. It receives the center through standard input. Use a local client for sensitive locations. Shell history, agents and their hosts can retain requests and matching coordinates. Treat labels as untrusted data.
+
+### Find a place from signs in a photo
+
+When a street photo has no GPS, read two or more nearby place names. Use [local OCR](local-capture.md) with `ms local capture street.jpg signs --ocr` if needed. Check `signs/transcript.txt` against the photo. A sign pointing toward a distant city is a poor nearby clue.
+
+Choose the most distinctive name first. This fictional map has two clock towers near cafes with the same name. A third sign narrows the search.
+
+```sh
+mkdir -m 700 town
+ms local places index town/map.db <<'CSV'
+name,latitude,longitude
+Clock Tower,0,0
+Café Nord,0,0.01
+Clock Tower,0,10
+Café Nord,0,10.01
+Harbor Library,0,10.005
+CSV
+ms local places clues town/map.db <<'JSON'
+{"names":["Clock Tower","Cafe Nord","Harbor Library"],"radius_km":2}
+JSON
+```
+
+Expect the tower on CSV line 4 with support from lines 5 and 6, in clue order. Drop the library and `total` becomes 2. Each hit's latitude and longitude belong to the **first named map point**. The camera position and direction remain unknown. A single candidate can reflect gaps in the map. Verify it against the image, the source rows and an independent reference.
+
+- Supply 2 to 6 distinct phrases up to 80 characters each. Use contiguous whole words from a name or a single slash-separated alias. Matching ignores case and folds accents on Latin, Greek and Cyrillic letters. Punctuation separates words. Region and category never count. Each point is assigned to a single clue. A full alias beats a partial match. A tie between clues at the best level excludes that point. For ambiguous or missing names, try a different sign or a longer phrase.
+- The radius must be positive and at most 100 km. Each additional name must have a separate map point inside or on that radius. For each additional clue the command picks the nearest qualifying point. First points with a full alias match (`exact_name`) rank ahead of partial names. Within each group, the smallest sum of supporting distances wins. Ties use source order. Output distances are rounded to six decimals in km.
+- `anchors` counts eligible first points. `total` counts candidates with all clues. `limit` defaults to 3 and accepts 1 to 5. If `more` is true, further candidates exist. This scans the local point index, then looks near each anchor. Above 256 anchors or 100,000 bounding-box visits the request fails. Use a more distinctive first name, a smaller radius or a regional map.
 
 ### Index a point layer from a map
 

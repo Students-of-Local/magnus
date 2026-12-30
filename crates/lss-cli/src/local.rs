@@ -1,4 +1,5 @@
 mod attention;
+mod quotes;
 mod similar;
 use std::ffi::OsString;
 use std::process::{Command, Stdio};
@@ -44,11 +45,14 @@ pub enum Tool {
     /// Reverse match a photo against local references on JSON stdin. Needs Pillow, NumPy and OpenCV.
     Photo,
     /// Offline GPS. Use index, index-geojson, index-gpx or index-kml, then find or stream. Also roads/route and trails/trail.
+    /// Use clues on Unix to look up nearby names without a starting position.
     Places,
     /// Keep private offline copies on Unix. Use DIR status, plan FILE, save FILE or verify SHA256.
     Preserve,
     /// Compare site claims, inspect --history SHA256 or verify and --copy SHA256 DEST from stdin.
     Provenance,
+    /// Find shared words offline. Pipe {"query":"...","min_words":6} then {"text":"..."} per source.
+    Quotes,
     /// Search alternate handwriting readings of the same scan on stdin.
     Readings,
     /// Find similar passages in offline JSONL. Pipe a text pointer and threshold (50 to 100, default 80), then records.
@@ -98,6 +102,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     let import;
     let program = match tool {
         Tool::Attention => return attention::run(args),
+        Tool::Quotes => return quotes::run(args),
         Tool::Similar => return similar::run(args),
         Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
@@ -161,6 +166,13 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         {
             import = format!("{TREE}\n{PLACES}");
             &import
+        }
+        #[cfg(unix)]
+        Tool::Places if args.first().is_some_and(|op| op == "clues") => {
+            concat!(
+                include_str!("local/place_clues.py"),
+                include_str!("local/places.py")
+            )
         }
         Tool::Places => PLACES,
         Tool::Archive => concat!(

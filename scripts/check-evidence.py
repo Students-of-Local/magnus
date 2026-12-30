@@ -4,6 +4,7 @@ from contextlib import closing
 import hashlib
 import json
 import os
+import runpy
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -22,6 +23,174 @@ thread = {
     "post": {"url": post, "title": "Piano repair"},
     "comments": [{"id": "t1_c1", "body": "piano action hammer"}],
 }
+
+
+class InspectionLines(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = Path(__file__).resolve().parents[1] / "crates/lss-cli/src/local/inspect_data.py"
+        cls.lines = staticmethod(runpy.run_path(str(source))["lines"])
+
+    def test_record_limit_precedes_iteration(self):
+        prefix = b"\n" * 1_999_999
+        for last in (b"a\n", b"a"):
+            self.assertEqual(next(self.lines(prefix + last)), (1, ""))
+            with self.assertRaises(ValueError):
+                next(self.lines(b"\n" + prefix + last))
+            # UnicodeDecodeError also subclasses ValueError. The record limit
+            # must stop this file before even its first invalid byte is decoded.
+            with self.assertRaises(ValueError) as caught:
+                next(self.lines(b"\xff\n" + prefix + last))
+            self.assertIs(type(caught.exception), ValueError)
+
+    def test_line_boundaries_and_invalid_tails(self):
+        self.assertEqual(list(self.lines(b"")), [])
+        self.assertEqual(list(self.lines(b" \r\nA\rB\n c ")), [(1, ""), (2, "A\rB"), (3, "c")])
+        end = b"x" * ((1 << 20) - 1)
+        self.assertEqual(next(self.lines(end + b"\n")), (1, end.decode()))
+        for tail in (end + b"x\n", b"\x00", b"\xff"):
+            rows = self.lines(b"ok\n" + tail)
+            self.assertEqual(next(rows), (1, "ok"))
+            with self.assertRaises(ValueError):
+                next(rows)
+
+
+@unittest.skipUnless(os.name == "posix", "private point indexes require Unix")
+class PlaceClues(unittest.TestCase):
+    names = ["Clock Tower", "Cafe Nord"]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "private.db"
+        self.exe = Path(__file__).resolve().parents[1] / "target/debug/lss"
+
+    def command(self, op, data, fail=False):
+        p = subprocess.run([self.exe, "local", "places", op, self.db], input=data.encode(),
+                           capture_output=True, timeout=30)
+        self.assertEqual(p.returncode, 2 if fail else 0, p.stdout[:200])
+        self.assertNotIn(b"PRIVATE", p.stdout+p.stderr)
+        self.assertNotIn(os.fsencode(self.db), p.stdout+p.stderr)
+        obj = json.loads(p.stdout)
+        if fail:
+            self.assertEqual(list(obj), ["error"])
+        return obj
+
+    def index(self, data):
+        self.command("index", "name,latitude,longitude,region,kind\n"+data)
+
+    def find(self, fail=False, **changes):
+        req = dict(names=self.names, radius_km=3) | changes
+        return self.command("clues", json.dumps(req), fail)
+
+    def test_ambiguity_and_nearest_evidence(self):
+        self.index("Old Clock-Tower,0,179.99,,\n"
+                   "Café Nord,0,-179.99,,\n"
+                   "Clock Tower,0,0,,\n"
+                   "Bistro / Café Nord,0,0.01,,\n"
+                   "Café Nord,0,-0.01,,\n"
+                   "Library,0,179.98,,\n"
+                   "Clock Tower,0,90,,\n")
+        report = self.find(limit=1)
+        self.assertEqual((report["anchors"], report["total"], report["more"]), (3, 2, True))
+        self.assertEqual(report["coordinates"], "reference_point_only")
+        self.assertEqual(len(report["hits"]), 1)
+        hit = report["hits"][0]
+        self.assertEqual((hit["line"], hit["support"][0]["line"]), (4, 5))
+        self.assertFalse(self.find(limit=2)["more"])
+        narrowed = self.find(names=self.names+["Library"])
+        hit, = narrowed["hits"]
+        self.assertEqual((hit["line"], hit["longitude"]), (2, 179.99))
+        self.assertEqual([s["line"] for s in hit["support"]], [3, 7])
+        self.assertEqual(self.find(radius_km=1)["total"], 0)
+
+    def test_vowel_marks_are_part_of_the_name(self):
+        self.index("का,0,0,,\nLibrary,0,0.01,,\nक,0,0.02,,\nक्,0,0.005,,\n")
+        hit, = self.find(names=["क", "Library"])["hits"]
+        self.assertEqual(hit["line"], 4)
+        hit, = self.find(names=["क्", "का", "क"])["hits"]
+        self.assertEqual((hit["line"], [s["line"] for s in hit["support"]]), (5, [2, 4]))
+        self.find(True, names=["™", "Library"])
+
+    def test_accents_and_distinct_clues(self):
+        self.index("Αθήνα,0,0,,\nLibrary,0,0.01,,\nСофия,0,0.005,,\n")
+        hit, = self.find(names=["Αθηνα", "Library"])["hits"]
+        self.assertEqual(hit["line"], 2)
+        hit, = self.find(names=["Library", "ΑΘΗΝΑ", "Со́фия"])["hits"]
+        self.assertEqual([s["line"] for s in hit["support"]], [2, 4])
+        self.find(True, names=["Αθήνα", "Αθηνα"])
+
+    def test_full_name_resolves_nested_clues(self):
+        self.index("207 St,0,0,,\nInwood-207 St,0,0.01,,\n"
+                   "207 St / Inwood-207 St,0,0.001,,\nInwood-207 St / 207 St,0,0.002,,\n")
+        hit, = self.find(names=["207 St", "Inwood-207 St"])["hits"]
+        self.assertEqual((hit["line"], hit["support"][0]["line"]), (2, 3))
+
+    def test_anchor_specificity_and_nearest_support(self):
+        self.index("Old Clock Tower,0,0,,\nCafe Nord,0,0.001,,\n"
+                   "Clock Tower,0,10,,\nCafe Nord,0,10.01,,\nCafe Nord East,0,10.005,,\n")
+        full, partial = self.find()["hits"]
+        self.assertTrue(full["exact_name"])
+        self.assertFalse(partial["exact_name"])
+        self.assertEqual((full["line"], full["support"][0]["line"]), (4, 6))
+
+    def test_name_only_and_no_shared_support(self):
+        self.index("Clock Tower,0,0,,\n"
+                   "Cafe Nordic,0,0,,\n"
+                   "Cafe / Nord,0,0,,\n"
+                   "Bakery,0,0,Cafe Nord,Cafe Nord\n"
+                   "Old Clock Tower with Cafe Nord,0,0,,\n"
+                   "Clock Tower / Cafe Nord,0,0,,\n"
+                   "Cafe Nord,0.02,0.02,,\n")
+        self.assertEqual(self.find()["hits"], [])
+        self.assertEqual(self.find()["anchors"], 1)
+
+    def test_poles_and_sub_millimeter_order(self):
+        self.index("Clock Tower,89.99,0,,\nCafe Nord,89.99,180,,\nCafe Nord,89.98,180,,\n"
+                   "Clock Tower,-89.99,0,,\nCafe Nord,-89.99,180,,\nCafe Nord,-89.98,180,,\n"
+                   "Clock Tower,0,0,,\nCafe Nord,0,0.010000001,,\n"
+                   "Clock Tower,0,10,,\nCafe Nord,0,10.01,,\n")
+        hits = self.find(limit=5)["hits"]
+        self.assertEqual([h["line"] for h in hits], [10, 8, 2, 5])
+        self.assertEqual([h["support"][0]["line"] for h in hits], [11, 9, 3, 6])
+        self.assertEqual(hits[0]["support"][0]["distance_km"], hits[1]["support"][0]["distance_km"])
+
+        self.assertEqual(self.find(limit=1)["hits"][0]["line"], 10)
+
+    def test_total_distance_matters_within_radius(self):
+        self.index("Clock Tower,0,0,,\nCafe Nord,0,0.01,,\nLibrary,0,0.012,,\n"
+                   "Clock Tower,0,10,,\nCafe Nord,0,10.001,,\nLibrary,0,10.013,,\n")
+        names = self.names+["Library"]
+        for order in (names, [names[0], names[2], names[1]]):
+            self.assertEqual([h["line"] for h in self.find(names=order)["hits"]], [5, 2])
+        self.assertEqual([h["line"] for h in self.find(names=names, radius_km=1.4)["hits"]], [2])
+
+    def test_private_errors(self):
+        self.index("Clock Tower,0,0,,\nCafe Nord,0,0,,\n")
+        for update in (dict(names=["PRIVATE"]), dict(names=["A", "á."]), dict(names=["A", "!"]),
+                       dict(names=["A", "B"*81]), dict(names=["A", 1]), dict(limit=True),
+                       dict(radius_km=0), dict(radius_km=101), dict(extra="PRIVATE")):
+            self.find(True, **update)
+        valid = json.dumps(dict(names=self.names, radius_km=1))
+        self.command("clues", valid.ljust(4096))
+        self.command("clues", valid.ljust(4097), True)
+        self.command("clues", '{"names":[],"names":["a","b"],"radius_km":1}', True)
+        self.db.chmod(0o644)
+        self.find(True)
+
+    def test_anchor_cap(self):
+        self.index("Clock Tower,0,0,,\n"*256)
+        self.assertEqual(self.find()["anchors"], 256)
+        self.db.unlink()
+        self.index("Clock Tower,0,0,,\n"*257)
+        self.find(True)
+
+    def test_visit_cap(self):
+        self.index("Clock Tower,0,0,,\n"*100+"Cafe Nord,0,0,,\n"*900)
+        self.assertEqual(self.find()["total"], 100)
+        self.db.unlink()
+        self.index("Clock Tower,0,0,,\n"*100+"Cafe Nord,0,0,,\n"*901)
+        self.find(True)
 
 
 class Index(unittest.TestCase):

@@ -408,6 +408,9 @@ COVERAGE_HELP = """Pipe a JSON line followed by JSONL objects, CSV or TSV.
 {"identity":"/id","split":"/split","group":"/series","required":["/label"]}
 Use format "csv" or "tsv" for a table with a header. Add expect for distinct
 identities, splits for expected partition names, source_partial for a receipt.
+For each required field, required_missing counts all gaps. In the same order,
+required_missing_examples lists the first five missing data record numbers
+per field, starting at 1 after the request, manifest and table header.
 Add content ["/question","/choices"] to check repeats independently of IDs.
 Optionally add label "/answer" to compare labels for the same content.
 Add manifest {"rows":2,"field":"/skill","minimum":1} and pipe one JSON string
@@ -494,7 +497,7 @@ def coverage():
     if sys.argv[1:] == ["--help"]:
         print(COVERAGE_HELP)
         return
-    bad = "Check ms local coverage --help and supply a valid request."
+    bad = "Check ms local coverage -- --help and supply a valid request."
     require(len(sys.argv) == 1 and not sys.stdin.isatty() and sys.version_info >= (3, 11), bad)
     if os.name == "posix":
         require(os.get_blocking(sys.stdin.fileno()), "Supply a blocking input stream.")
@@ -524,6 +527,7 @@ def coverage():
             paths[key] = pointer(req[key])
     required = [pointer(x) for x in req.get("required", [])]
     missing = [0] * len(required)
+    missing_examples = [[] for _ in required]
     expected = req.get("splits", [])
     partitions = {key: i for i, key in enumerate(expected)}
     counts = [0] * len(expected)
@@ -563,6 +567,8 @@ def coverage():
         for i, path in enumerate(required):
             if not present(field(row, path)):
                 missing[i] += 1
+                if missing[i] <= 5:
+                    missing_examples[i].append(rows)
     require(rows, "Supply at least one record.")
     mismatch = expect is not None and expect != len(identities.seen)
     clean = not (source.partial or partial or identities.missing or identities.repeats or mismatch
@@ -571,6 +577,8 @@ def coverage():
                   identity=identities.summary(), count_mismatch=mismatch,
                   duplicate_rows=identities.repeats, duplicate_examples=identities.duplicates,
                   required_missing=missing)
+    if required:
+        result["required_missing_examples"] = missing_examples
     if "split" in paths:
         result.update(split_missing=unassigned, unexpected_split_rows=unknown,
                       expected_split_counts=counts, observed_splits=sum(bool(x) for x in counts)
