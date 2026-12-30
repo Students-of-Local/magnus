@@ -2521,9 +2521,13 @@ function fixtureAssertions(label) {
 }
 
 async function overflowFixture(label, command, args, input, timeout = 10000) {
+  return historyFixture(label, command, args, input, false, timeout);
+}
+
+async function historyFixture(label, command, args, input, ok, timeout = 10000) {
   const bytes = Buffer.isBuffer(input) ? input : Buffer.from(input);
   const boundary = 8 * 1024 * 1024 + 1;
-  const rejected = await new Promise((resolve, reject) => {
+  const reply = await new Promise((resolve, reject) => {
     let sent = false;
     let failed = false;
     const onExit = (err, stdout, stderr) => {
@@ -2533,8 +2537,8 @@ async function overflowFixture(label, command, args, input, timeout = 10000) {
         reject(new Error(`${label}: ETIMEDOUT`));
       } else if (err?.signal || err?.killed || typeof err?.code === "string") {
         reject(fixtureFailure(label, err, err.signal, true));
-      } else if (err?.code !== 2) {
-        reject(new Error(`${label}: expected rejection`));
+      } else if (ok ? err != null : err?.code !== 2) {
+        reject(new Error(`${label}: expected ${ok ? "success" : "rejection"}`));
       } else if (!sent || failed) {
         reject(new Error(`${label}: write failed`));
       } else {
@@ -2556,7 +2560,7 @@ async function overflowFixture(label, command, args, input, timeout = 10000) {
       child.stdin.end(bytes.subarray(boundary));
     });
   });
-  fixtureJson(label, rejected, /SENTINEL/, true);
+  return fixtureJson(label, reply, /SENTINEL/, !ok);
 }
 
 test("offline fixture failures never include raw output", () => {
@@ -2919,6 +2923,13 @@ test("private offline preservation survives source loss and storage failures", {
 });
 
 test("pinned local history distinguishes observations, claims and people", async t => {
+  const sync = childProcess.spawnSync;
+  t.mock.method(childProcess, "spawnSync", (command, args, options) => {
+    if (options?.input && Buffer.byteLength(options.input) > 128 * 1024) {
+      throw new Error("large history input requires asynchronous delivery");
+    }
+    return sync(command, args, options);
+  });
   const assert = fixtureAssertions("history");
   const {createHash} = await import("node:crypto");
   const sha = input => createHash("sha256").update(input).digest("hex");
@@ -2987,19 +2998,33 @@ test("pinned local history distinguishes observations, claims and people", async
   }
   run(lines([first]).replace('"name":"J. Reed"','"name":"SENTINEL","name":"J. Reed"'),false);
   run(lines([obs(first.seen,{name:"SENTINEL","@type":"Unknown"})]));
-  run(lines([obs(first.seen,{...article,headline:"SENTINEL".repeat(17000)})]),false);
+  // Keep large stdin writes out of spawnSync, including the 136,580-byte rejection.
+  const largeHistory = async (input, ok) => {
+    const pin = sha(input);
+    const result = await historyFixture(
+      `history (${Buffer.byteLength(input)} bytes)`, resolveLssBinary(),
+      ["local", "provenance", "--history", pin], input, ok,
+    );
+    if (ok) {
+      assert.equal(result.sha256, pin);
+      assert.match(result.safety_notice, /UNTRUSTED/);
+    }
+    return result;
+  };
+  await largeHistory(lines([obs(first.seen,{...article,headline:"SENTINEL".repeat(17000)})]), false);
   const large = Array.from({length:9},(_,i)=>{
     const row = obs("2020-01-0"+(i+1)+"T00:00:00Z",article);
     const s = lines([row]);
     return s.replace("SENTINEL","x".repeat(1024*1024 - s.length + 8));
   });
-  run(large.slice(0,8).join(""));
+  const exact = large.slice(0,8).join("");
+  await largeHistory(exact, true);
   // The reader stops at 8 MiB + 1. With a longer pipe, a write can still
   // be pending when it exits. Observe the CLI exit separately from the writer.
   const overflow = large.join("");
   const label = `history (${Buffer.byteLength(overflow)} bytes)`;
   await overflowFixture(label, resolveLssBinary(), ["local", "provenance", "--history", sha(overflow)], overflow);
-  run(" "+large.slice(0,8).join(""),false);
+  await largeHistory(" " + exact, false);
   const rows = Array.from({length:129},(_,i)=>obs(new Date(1000*i).toISOString().replace(".000",""),{}));
   run(lines(rows.slice(0,128)));
   run(lines(rows),false);
@@ -3007,7 +3032,7 @@ test("pinned local history distinguishes observations, claims and people", async
     dateModified:["2020-02-02"],author:Array(129).fill({...person,name:["Name"],birthDate:["1901"],
       alumniOf:[{name:["School"]}]})},"x".repeat(1<<20));
   many.page.json_ld.push(...Array(513).fill({}));
-  const full = run(lines([many]));
+  const full = await largeHistory(lines([many]), true);
   const record = full.pages[url][0];
   assert.equal(record.skipped,514);
   const byline = record.claims[0];
