@@ -732,6 +732,115 @@ def check_collection(d, root, binary, private):
     collect("study", raw, fail=True)
     assert not (root / "absent").exists() and (root/"study").read_bytes() == (root/"copy").read_bytes()
 
+    check_link_inventory(collect, root, binary)
+
+
+def check_link_inventory(collect, root, binary):
+    link = "https://Example.org/manual/v1"
+    other = "https://[::1]:8080/a"
+    raw = json.dumps([{"a/~": [link, other]}, link, link.lower(), {"partial": True}]).encode()
+    result, rows = collect("inventory", raw, "--links")
+    assert (result["read"], result["written"], result["duplicates_removed"], result["skipped"]) == (4, 3, 1, 0)
+    assert result["partial"] and [r["data"]["url"] for r in rows] == [link, other, link.lower()]
+    assert rows[0]["data"] == dict(url=link, host="example.org", count=2,
+                                   occurrences=[{"pointer": "/0/a~1~0/0"}, {"pointer": "/1"}])
+    assert rows[1]["data"]["host"] == "::1"
+    for row in rows:
+        blob = json.dumps(row["data"], sort_keys=True, separators=(",", ":")).encode()
+        assert row["untrusted_source"] and row["sha256"] == hashlib.sha256(blob).hexdigest()
+
+    bom = ("\ufeff"+link+"\n"+other+"\n").encode()
+    status, kept = collect("bom", bom, "--links", "--format", "text")
+    assert status["partial"] and status["skipped"] == 1
+    assert [r["data"]["url"] for r in kept] == [other]
+    host = ("a"*63+".")*3 + "b"*61
+    urls = ["https://"+host+suffix for suffix in ("", ".", "b", "b.")]
+    status, kept = collect("hosts", json.dumps(urls).encode(), "--links")
+    assert status["skipped"] == 2 and [r["data"]["url"] for r in kept] == urls[:2]
+    keys = {k: link for k in ("?", "a\\b\t", "\u200b", "?"+"x"*4096)}
+    status, kept = collect("private-keys", json.dumps([keys, link]).encode(), "--links")
+    assert status["skipped"] == 4 and kept[0]["data"]["occurrences"] == [{"pointer": "/1"}]
+
+    opts = ("--links", "--format", "jsonl")
+    one = json.dumps(link).encode() + b"\n"
+    two = json.dumps({"where": [link], "nested": {"partial": True}}).encode() + b"\n"
+    receipt, rows = collect("json-lines", one + two, *opts, local=True)
+    assert not receipt["partial"]
+    assert rows[0]["data"]["occurrences"] == [{"line": 1, "pointer": ""}, {"line": 2, "pointer": "/where/0"}]
+    part = b'{"partial":true}\n'
+    for i, data in enumerate((part + two, two + part, one + b'{"pages_failed":1}\n')):
+        assert collect(f"partial-{i}", data, *opts)[0]["partial"]
+
+    private = [link+"?PRIVATE", link+"#PRIVATE", "https://PRIVATE@x.test/"]
+    invalid = ["http:/", "http://", "https://:1", "http://[::1]bad", "http://[bad",
+               "http://x:test", "http://x:65536", "https://x:", "http://x\\path", "http://a..b",
+               "see "+link, link+" "+link, link+" here", "\t"+link, link+"\r", link+"\u200b"]
+    excluded = {"nested": {private[0]: link}, "https:": {"": {"PRIVATE": link}}, "x#PRIVATE": link}
+    mixed = json.dumps([link, *private, *invalid, excluded]).encode()
+    for allow in (False, True):
+        name = f"filtered-{allow}"
+        receipt, rows = collect(name, mixed, "--links", *(["--include-query"] if allow else []))
+        assert receipt["partial"] and receipt["skipped"] == len(invalid) + 6 - 2*allow
+        assert receipt["skipped_by_reason"] == dict(query_or_fragment=2-2*allow,
+                                                     invalid_or_mixed=len(invalid)+1, private_location=3)
+        assert [r["data"]["url"] for r in rows] == [link] + private[:2]*allow
+        assert rows[0]["data"]["count"] == 1 and (root/name).read_bytes().count(b"PRIVATE") == 2*allow
+
+    text = ("  "+link+" \r\n\n"+link+"\n"+link+" "+link+"\n"+link+" prose\n\t"+link+"\nother").encode()
+    receipt, rows = collect("pasted", text, "--links", "--format", "text")
+    assert receipt["skipped"] == 4 and receipt["partial"]
+    assert rows[0]["data"]["occurrences"] == [{"line": 1}, {"line": 3}]
+    doc = json.dumps({"hits": [{"a": link}], "a": link}).encode()
+    for flags in (("--dedupe",), ("--field", "url=/a"), ("--rows", "/hits"), ("--expect", "1")):
+        collect("bad", doc, "--links", *flags, fail=True)
+    for fmt in ("csv", "tsv"):
+        collect("bad", b"url\n"+link.encode()+b"\n", "--links", "--format", fmt, fail=True)
+    collect("bad", b"{}", "--include-query", fail=True)
+    collect("bad", b"{}", "--format", "text", fail=True)
+    for bad in (one+b"{", one+b'{"a":1,"a":2}', json.dumps(excluded).encode(), b"{}", b""):
+        collect("bad", bad, *opts, fail=True)
+        assert not (root/"bad").exists()
+
+    big = link + "é"*100 + "x"*(4096-len(link)-200)
+    assert collect("long", json.dumps([big, big+"x"]).encode(), "--links")[0]["skipped"] == 1
+    for n in (64, 65):
+        collect(f"depth{n}", b"["*n + one + b"]"*n, "--links", fail=n > 64)
+    collect("many", one*10000, *opts)
+    collect("bad", one*10001, *opts, fail=True)
+    # Leading slash, escaped slash, one byte and 2046 two-byte characters.
+    key = "/a"+"é"*2046
+    wide = json.dumps({key: link}, ensure_ascii=False).encode()+b"\n"
+    collect("wide", wide*512, *opts)
+    collect("bad", wide*512+two, *opts, fail=True)
+    collect("bad", json.dumps({key+"b": link}).encode(), *opts, fail=True)
+    assert not (root/"bad").exists()
+
+    # Instrument the interpreter running the actual embedded program.
+    wrapper = root / "audit-python"
+    wrapper.write_text("""#!/bin/sh
+exec "$REAL_PYTHON" -I -c '
+import sys, socket
+def guard(event, args):
+    if event.startswith("socket."):
+        with open("socket-events", "a") as output:
+            print(event, file=output)
+        raise RuntimeError()
+sys.addaudithook(guard)
+try:
+    socket.getaddrinfo("example.invalid", 80)
+except RuntimeError:
+    pass
+assert sys.argv[1:3] == ["-I", "-c"]
+del sys.argv[1:3]
+exec(sys.argv.pop(1))
+' "$@"
+""")
+    wrapper.chmod(0o700)
+    subprocess.run([binary, "collect", "offline", "--source", "study", "--links"], input=mixed,
+                   env=dict(os.environ, LSS_LOCAL_PYTHON=str(wrapper), REAL_PYTHON=sys.executable),
+                   cwd=root, capture_output=True, check=True, timeout=10)
+    assert (root/"socket-events").read_text().splitlines() == ["socket.getaddrinfo"]
+
 
 def check_board(d, root, binary, private):
     def board(data, *options, fail=False):
@@ -1220,6 +1329,190 @@ def check_mesh(d, root, binary, private):
     assert seen == list(range(1, 72))
 
 
+def check_generation(d, root, binary, private):
+    import base64, io, struct, zipfile, zlib
+    error = {"error": "Check local inputs, optional packages and docs/local.md"}
+    env = dict(os.environ, LSS_LOCAL_PYTHON=sys.executable)
+
+    def check(mode, data, claim="unknown", *evidence):
+        p = subprocess.run([binary, "local", "generation", mode], input=data, cwd=root,
+                           env=env, capture_output=True, timeout=10)
+        assert not p.stderr and b"PRIVATE" not in p.stdout and len(p.stdout) < 1024, p
+        obj = json.loads(p.stdout)
+        if claim is None:
+            assert p.returncode == 2 and obj == error, p
+        else:
+            assert p.returncode == 0 and obj["safety_notice"] and obj == dict(
+                format=mode, claim=claim, verified=False, evidence=sorted(evidence),
+                sha256=hashlib.sha256(data).hexdigest(),
+                safety_notice="Untrusted declarations. No signature or authorship verified. Missing evidence proves nothing."), p
+
+    ns = "http://schemas.openxmlformats.org/"
+    link = f'<Relationship Id="rId1" Type="{ns}officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>'
+    content = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    def docx(text, links=link, kind=content, before="", after="", duplicate=False, understate=False,
+             codec=None, defaults="", total=None):
+        buf = io.BytesIO()
+        doc = (f'<w:document xmlns:w="{ns}wordprocessingml/2006/main"><w:body>{before}<w:p>'
+               f'<w:r><w:t>{text[:4]}</w:t></w:r><w:r><w:t>{text[4:]}</w:t></w:r></w:p>'
+               f'{after}<w:p><w:r><w:t>PRIVATE</w:t></w:r></w:p></w:body></w:document>').encode()
+        if codec:
+            doc = ('\ufeff<?xml version="1.0" encoding="UTF-16"?>'+doc.decode()).encode(codec)
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            z.writestr("_rels/.rels", f'<Relationships xmlns="{ns}package/2006/relationships">{links}</Relationships>')
+            override = f'<Override PartName="/word/document.xml" ContentType="{kind}"/>' if kind else ""
+            z.writestr("[Content_Types].xml", f'<Types xmlns="{ns}package/2006/content-types">{defaults}{override}</Types>')
+            if total:
+                doc += b" "*(total-len(doc)-sum(f.file_size for f in z.infolist()))
+            if duplicate:
+                z.writestr("WORD/document.xml", doc)
+            z.writestr("word/document.xml", doc+b" " if understate else doc)
+        data = bytearray(buf.getvalue())
+        if understate:
+            for pos in (data.rindex(b"PK\x03\x04")+14, data.rindex(b"PK\x01\x02")+16):
+                struct.pack_into("<I", data, pos, zlib.crc32(doc))
+                struct.pack_into("<I", data, pos+8, len(doc))
+                assert struct.unpack_from("<I", data, pos+4)[0] == z.getinfo("word/document.xml").compress_size > 0
+        return data
+
+    for noun in ("text", "document"):
+        for verb, label in (("generated by", "generated"), ("edited with", "edited")):
+            line = f"This {noun} was {verb} AI."
+            check("text", (line+"\n").encode(), label, f"first_nonempty_line/{noun}/{label}")
+            check("docx", docx(line), label, f"word/document.xml/p1/{noun}/{label}")
+    for near in ('"This text was generated by AI."', "This text was not generated by AI.",
+                 "PRIVATE ChatGPT", "This text was generated by AI. See below.", line.lower()):
+        check("text", near.encode())
+        check("docx", docx(near))
+    check("text", b"\xef\xbb\xbf\t\r\n This text was generated by AI.\t\rPRIVATE", "generated", "first_nonempty_line/text/generated")
+    check("text", b"Example\nThis text was generated by AI.")
+    check("docx", docx(line, before="<w:p><w:hyperlink/></w:p>"))
+    check("docx", docx(line, before="Not true: "))
+    check("docx", docx(line, after=" except that it was not."))
+    for codec in ("utf-16-le", "utf-16-be"):
+        check("docx", docx(line, codec=codec), "edited", "word/document.xml/p1/document/edited")
+    other = link.replace("rId1", "rId2").replace("document.xml", "other.xml")
+    for links in ("", link.replace(" Target=", ' TargetMode="External" Target='), link+other, other+link):
+        check("docx", docx(line, links=links), None)
+    for kw in (dict(kind="wrong"), dict(duplicate=True), dict(understate=True)):
+        check("docx", docx(line, **kw), None)
+    default = f'<Default Extension="xml" ContentType="{content}"/>'
+    for kind, defaults in (("", default), (content, default.replace(content, "other"))):
+        check("docx", docx(line, kind=kind, defaults=defaults), "edited", "word/document.xml/p1/document/edited")
+    for kind, defaults in (("", default*2), ("other", default)):
+        check("docx", docx(line, kind=kind, defaults=defaults), None)
+    for position in ("before", "after"):
+        check("docx", docx(line, **{position: "&#xA0;"}))
+    for extra, result in ((0,"unknown"), (1,None)):
+        check("docx", docx("x", total=(1 << 20)+extra), result)
+        # The two package parts contain four nodes and the document contains ten.
+        check("docx", docx("x", after="<w:p/>"*(20000-14+extra)), result)
+    check("docx", docx("a"*(1 << 20)), None)
+
+    # A one-pixel grayscale JPEG with standard XMP inserted after JFIF.
+    photo = base64.b64decode(
+        "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a"
+        "HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAA"
+        "AAAAAAAAAAAAAP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AP//Z")
+    def jpeg(xml, padding=0, marker=225):
+        data = b"http://ns.adobe.com/xap/1.0/\0"+xml
+        return photo[:20]+b"\xff\xfe\0\2"*padding+struct.pack(">BBH",255,marker,len(data)+2)+data+photo[20:]
+
+    def chunk(tag, data):
+        return struct.pack(">I",len(data))+tag+data+struct.pack(">I",zlib.crc32(tag+data))
+    head = b"\x89PNG\r\n\x1a\n"+chunk(b"IHDR", struct.pack(">IIBBBBB",1,1,8,0,0,0,0))
+    end = chunk(b"IDAT",zlib.compress(b"\0\x80"))+chunk(b"IEND",b"")
+    def png(*packets):
+        return head+b"".join(chunk(b"iTXt",b"XML:com.adobe.xmp\0\0\0\0\0"+x) for x in packets)+end
+
+    prefix = "http://cv.iptc.org/newscodes/digitalsourcetype/"
+    gen, edit = "trainedAlgorithmicMedia", "compositeWithTrainedAlgorithmicMedia"
+    g, e = ("iptc:DigitalSourceType/"+v for v in (gen, edit))
+    def xmp(field="", attrs="", subject='r:about=""'):
+        return (f'<x:xmpmeta xmlns:x="adobe:ns:meta/"><r:RDF xmlns:r="http://www.w3.org/1999/02/22-rdf-syntax-ns#" '
+                f'xmlns:i="http://iptc.org/std/Iptc4xmpExt/2008-02-29/" xmlns:t="http://ns.adobe.com/xap/1.0/">'
+                f'<r:Description {subject} {attrs}>{field}</r:Description></r:RDF></x:xmpmeta>').encode()
+    attr = f'i:DigitalSourceType="{prefix}{gen}"'
+    made = xmp(attrs=attr)
+    changed = xmp(f'<i:DigitalSourceType>{prefix}{edit}</i:DigitalSourceType>')
+    check("jpeg", jpeg(made), "generated", g)
+    check("jpeg", jpeg(made, marker=254))
+    check("png", png(changed), "edited", e)
+    check("png", png(made, made), "generated", g)
+    check("png", head+chunk(b"tEXt", b"Comment\0"+made)+end)
+    check("png", png(xmp(f'<i:DigitalSourceType r:resource="{prefix}{gen}"/>')), "generated", g)
+    for bad in (xmp('<i:DigitalSourceType r:resource="PRIVATE"/>'), xmp("<i:DigitalSourceType/>"),
+                xmp(f"<i:DigitalSourceType><a>{prefix}{gen}</a></i:DigitalSourceType>"),
+                xmp(attrs=attr.replace(gen, gen+"PRIVATE"))):
+        check("png", png(bad))
+        for packet, match in ((made,g), (changed,e)):
+            check("png", png(bad, packet), "conflicting", match)
+            check("png", png(packet, bad), "conflicting", match)
+    nested = made.replace(b"<r:RDF", b"<a><r:RDF").replace(b"</r:RDF>", b"</r:RDF></a>")
+    for pair in ((nested, changed), (changed, nested)):
+        check("png", png(*pair), "edited", e)
+    mixed = xmp(f'<i:DigitalSourceType r:resource="{prefix}{gen}">&#xA0;</i:DigitalSourceType>')
+    check("png", png(mixed))
+    check("png", png(mixed, changed), "conflicting", e)
+    for pair in ((made, changed), (changed, made)):
+        check("png", png(*pair), "conflicting", g, e)
+    excluded = [xmp(attrs=attr, subject=s) for s in ("", 'r:about="other"', 'r:about="" r:ID="x"', 'r:about="" r:nodeID="x"')]
+    excluded += [made.replace(tag, tag+b' xml:base="https://example.org/"') for tag in (b"<x:xmpmeta", b"<r:RDF", b"<r:Description")]
+    for foreign in [*excluded, made.replace(b"iptc.org", b"example.org", 1), xmp(f'<nested><r:Description r:about="" {attr}/></nested>')]:
+        check("png", png(foreign, changed), "edited", e)
+    for tool in ("Midjourney", "Adobe Firefly", "DALL-E"):
+        check("png", png(xmp(attrs=f't:CreatorTool="{tool}" i:DigitalSourceType="PRIVATE"')), "unknown", "xmp:CreatorTool/"+tool)
+        for other in (tool.lower(), tool+" 1"):
+            check("png", png(xmp(attrs=f't:CreatorTool="{other}"')))
+    sample = jpeg(made)
+    frame = sample[sample.index(b"\xff\xc0"):][:13]
+    progressive = frame.replace(b"\xff\xc0", b"\xff\xc2")
+    for invalid in (b"\0\0", b"\x51\0", b"\x11\4"):
+        check("jpeg", sample.replace(frame, frame[:-2]+invalid), None)
+    for mix in (frame+progressive, progressive+frame, progressive):
+        check("jpeg", sample.replace(frame, mix), None)
+    for scan in (b"", b"\xff\xda\0\x0a\2\1\0\2\0\0?\0", b"\xff\xda\0\10\1\1\0\1?\0"):
+        check("jpeg", sample[:sample.index(b"\xff\xda")]+scan+sample[-3:], None)
+    for bad in (jpeg(made)[:-2], jpeg(made).replace(b"\xff\xc0", b"\xff\xfe"), jpeg(made,4090)):
+        check("jpeg", bad, None)
+    check("jpeg", jpeg(made,4089), "generated", g)
+    for bad in (png(made)[:-12], head[:8]+png(made)[len(head):], png(made)[:-12]+chunk(b"IEND", b"x")):
+        check("png", bad, None)
+    for depth, color, method in ((0,0,0), (8,0,1), (4,2,0)):
+        header = chunk(b"IHDR", struct.pack(">IIBBBBB",1,1,depth,color,method,0,0))
+        check("png", head[:8]+header+png(made)[len(head):], None)
+    for bad in (png(made)[:-16]+b"BAD!"+png(made)[-12:], png(made)[:-len(end)]+end[-12:], png(b"<!DOCTYPE a><a/>")):
+        check("png", bad, None)
+    for extra, result in ((0,"unknown"),(1,None)):
+        check("png", png(b"<a/>",b"<b/>"+b" "*((1 << 20)-8+extra)),result)
+        check("png", png(b"<a/>",b"<b>"+b"<c/>"*(19998+extra)+b"</b>"),result)
+        check("png", png(b"<a>"*(64+extra)+b"</a>"*(64+extra)),result)
+        check("png", png(b'<a xmlns:f="'+b"x"*(256+extra)+b'"/>'),result)
+        check("png", head+chunk(b"tEXt",b"x\0y")*(4093+extra)+end,result)
+    check("text", b"x")
+    check("text", b"x"*(16 << 20))
+    for invalid in (b"", b"PRIVATE\0", b"\xff"):
+        check("text", invalid, None)
+    check("PRIVATE", b"x", None)
+    with tempfile.TemporaryFile(dir=root) as stream:
+        stream.seek(16 << 20)
+        stream.write(b"xPRIVATE")
+        stream.seek(0)
+        result = subprocess.run([binary, "local", "generation", "text"], cwd=root, env=env, stdin=stream,
+                                capture_output=True, timeout=5)
+        assert result.returncode == 2 and json.loads(result.stdout) == error and stream.read() == b"PRIVATE"
+    with ThreadPoolExecutor(max_workers=1) as producer, subprocess.Popen(
+            [binary, "local", "generation", "text"], cwd=root, env=env, stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0) as p:
+        try:
+            write = producer.submit(p.stdin.write, b"x"*((16 << 20)+1))
+            assert write.result(timeout=5) == (16 << 20)+1
+            assert p.wait(timeout=5) == 2 and json.load(p.stdout) == error and not p.stderr.read()
+        finally:
+            if p.poll() is None:
+                p.kill()
+
+
 def run(check):
     with tempfile.TemporaryDirectory() as d:
         root = Path(d)
@@ -1237,7 +1530,8 @@ def run(check):
 # finish cleanup before reporting a failure from any of the workers.
 with ThreadPoolExecutor(max_workers=3) as pool:
     checks = (check_family_pages, check_places, check_board,
-              check_records, check_files, check_collection, check_mesh, check_archive)
+              check_records, check_files, check_collection, check_mesh, check_archive,
+              check_generation)
     # Keep a single list so a new check also runs in the copied CLI tests.
     if sys.argv[2:]:
         parts = {f"{i+1}/{n}": (i, n) for n in (2, 4) for i in range(n)}

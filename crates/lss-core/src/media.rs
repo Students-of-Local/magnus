@@ -32,11 +32,13 @@ pub async fn search_media_platform(
     proxy: Option<&str>,
     cfg: &MediaConfig,
 ) -> Result<Vec<MediaItem>> {
-    let count = limit.clamp(1, 25);
+    const SAMPLE: usize = 25;
+    let count = limit.clamp(1, SAMPLE);
+    let recent = matches!(platform_prefix, "ytdate" | "ytsearchdate");
     let prefix = match platform_prefix {
         "youtube" | "yt" | "ytsearch" => "ytsearch",
         "soundcloud" | "sc" | "scsearch" => "scsearch",
-        "ytdate" | "ytsearchdate" => "ytsearchdate",
+        _ if recent => "ytsearch",
         other
             if !other.is_empty()
                 && other.len() <= 48
@@ -51,7 +53,9 @@ pub async fn search_media_platform(
             });
         }
     };
-    let target = format!("{prefix}{count}:{query}");
+    // The old ytsearchdate extractor was removed. Rank one flat sample locally.
+    let candidates = if recent { SAMPLE } else { count };
+    let target = format!("{prefix}{candidates}:{query}");
 
     let mut args = vec![
         "--dump-json".to_string(),
@@ -59,28 +63,63 @@ pub async fn search_media_platform(
         "--no-warnings".to_string(),
         "--skip-download".to_string(),
     ];
+    if recent {
+        args.extend([
+            "--extractor-args".into(),
+            "youtubetab:approximate_date".into(),
+        ]);
+    }
     push_proxy(&mut args, proxy)?;
     args.push("--".into());
     args.push(target);
 
     let stdout = run_ytdlp(&cfg.ytdlp_bin, &args, cfg.timeout_secs).await?;
 
-    let mut items = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    search_rows(
+        &stdout,
+        candidates,
+        count,
+        recent,
+        chrono::Utc::now().timestamp(),
+    )
+}
+
+fn search_rows(
+    stdout: &str,
+    candidates: usize,
+    count: usize,
+    recent: bool,
+    now: i64,
+) -> Result<Vec<MediaItem>> {
+    let mut rows = Vec::new();
+    for line in stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let value: Value = serde_json::from_str(line).map_err(|_| malformed())?;
+        let mut item = parse_ytdlp_json(&value).ok_or_else(malformed)?;
+        if rows.len() >= candidates {
             continue;
         }
-        let item = serde_json::from_str::<Value>(trimmed)
-            .ok()
-            .as_ref()
-            .and_then(parse_ytdlp_json)
-            .ok_or_else(malformed)?;
-        if items.len() < count {
-            items.push(item);
+        let mut published = None;
+        if recent {
+            // Flat results are estimates based on labels like "2 days ago".
+            // Never promote a relative label or a scheduled premiere to a verified date.
+            item.upload_date = None;
+            published = value
+                .get("timestamp")
+                .and_then(Value::as_i64)
+                .filter(|&t| (1..=now).contains(&t))
+                .and_then(|t| chrono::DateTime::from_timestamp(t, 0));
+            item.estimated_upload_date = published.map(|date| date.format("%Y%m%d").to_string());
         }
+        rows.push((published, item));
     }
-    Ok(items)
+    if recent {
+        rows.sort_by_key(|(published, _)| std::cmp::Reverse(*published));
+    }
+    Ok(rows.into_iter().take(count).map(|(_, item)| item).collect())
 }
 
 /// Inspect any supported video/audio URL (1,000+ sites via yt-dlp: YouTube, Twitch, Rumble,
@@ -1142,6 +1181,7 @@ pub fn parse_ytdlp_json(val: &Value) -> Option<MediaItem> {
             .get("thumbnail")
             .and_then(|v| v.as_str())
             .map(String::from),
+        estimated_upload_date: None,
         upload_date: val
             .get("upload_date")
             .and_then(|v| v.as_str())
@@ -1161,6 +1201,103 @@ pub fn parse_ytdlp_json(val: &Value) -> Option<MediaItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_search_keeps_ties_and_unknowns_in_provider_order() {
+        let data = r#"{"id":"missing","upload_date":"20260915"}
+{"id":"first","timestamp":1750000100}
+{"id":"future","timestamp":1850000000}
+{"id":"early","timestamp":1750000000}
+{"id":"second","timestamp":1750000100}
+{"id":"bad","timestamp":"unknown"}"#;
+        let read = |data: &str, limit| search_rows(data, 25, limit, true, 1750000200);
+        let items = read(data, 25).unwrap();
+        assert_eq!(
+            items.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+            ["first", "second", "early", "missing", "future", "bad"]
+        );
+        assert_eq!(read(data, 1).unwrap()[0].id, "first");
+        assert!(
+            items[3..]
+                .iter()
+                .all(|v| v.upload_date.is_none() && v.estimated_upload_date.is_none())
+        );
+        assert!(read(&format!("{data}\nbroken"), 1).is_err());
+        assert!(read("", 2).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recent_search_records_one_flat_call_even_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("helper");
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+set -eu
+echo call >> "$0.calls"
+printf '%s\n' "$@" > "$0.argv"
+case "$*" in *broken*) exit 1;; esac
+echo '{"id":"old","timestamp":1600000000,"upload_date":"20200913"}'
+echo '{"id":"unknown"}'
+echo '{"id":"new","timestamp":1750000000,"upload_date":"20250615"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = MediaConfig {
+            ytdlp_bin: path.display().to_string(),
+            ..Default::default()
+        };
+        let query = "--version & 森 #1";
+        let proxy = Some("socks5h://127.0.0.1:9050");
+        let args = || std::fs::read_to_string(path.with_extension("argv")).unwrap();
+        for alias in ["ytsearchdate", "ytdate"] {
+            let hits = search_media_platform(query, alias, 1, proxy, &cfg)
+                .await
+                .unwrap();
+            let argv = args();
+            assert!(
+                argv.ends_with(&format!(
+                    "--proxy\nsocks5h://127.0.0.1:9050\n--\nytsearch25:{query}\n"
+                )),
+                "{argv}"
+            );
+            assert!(argv.contains("--extractor-args\nyoutubetab:approximate_date\n"));
+            assert!(argv.contains("--flat-playlist\n") && argv.contains("--skip-download\n"));
+            let json = serde_json::to_value(hits).unwrap();
+            assert_eq!(json.as_array().unwrap().len(), 1);
+            assert_eq!(json[0]["id"], "new");
+            assert_eq!(json[0]["estimated_upload_date"], "20250615");
+            assert!(json[0].get("upload_date").is_none());
+            assert!(
+                search_media_platform("broken", alias, 5, proxy, &cfg)
+                    .await
+                    .is_err()
+            );
+        }
+        for platform in ["scsearch", "ytsearch"] {
+            let hits = search_media_platform(query, platform, 1, None, &cfg)
+                .await
+                .unwrap();
+            assert_eq!(hits[0].id, "old");
+            assert_eq!(hits[0].upload_date.as_deref(), Some("20200913"));
+            assert!(args().ends_with(&format!("--\n{platform}1:{query}\n")));
+            assert!(!args().contains("approximate_date"));
+        }
+        assert!(
+            search_media_platform(query, "ytdate", 1, Some("bad"), &cfg)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            6
+        );
+    }
 
     #[test]
     fn cleans_and_deduplicates_vtt_captions() {

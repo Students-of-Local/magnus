@@ -1,4 +1,4 @@
-"""Replay the inline runner choice without a network or credentials."""
+"""Check the verification workflow without a network or credentials."""
 
 import json
 import os
@@ -57,6 +57,18 @@ def replay(*jobs, attempt=None, marker=None, peer=None, reason=NO_RUNNER, total=
         if attempt == 1:
             assert not calls
         return output.read_text().strip()
+
+
+class RustCache(unittest.TestCase):
+    def test_restore_on_every_platform_save_only_on_main_push(self):
+        matrix = WORKFLOW.split("\n  verify-os:", 1)[1].split("\n  verify:", 1)[0]
+        steps = matrix.split("\n      - ")[1:]
+        cache, = [step for step in steps if "Swatinem/rust-cache@" in step]
+        self.assertEqual(cache.strip(), (
+            "uses: Swatinem/rust-cache@v2\n"
+            "        with:\n"
+            "          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}"
+        ))
 
 
 class RunnerChoice(unittest.TestCase):
