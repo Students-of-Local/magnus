@@ -1647,7 +1647,7 @@ class Semantic(unittest.TestCase):
 
     def test_controls_before_loading(self):
         import io
-        for update in (dict(sentences=1), dict(text="/~9"), dict(text="/a\x00"), dict(queries=["a\x00b"])):
+        for update in (dict(rerank=1), dict(sentences=1), dict(text="/~9"), dict(text="/a\x00"), dict(queries=["a\x00b"])):
             data = json.dumps(self.request | update).encode()+b"\n{}"
             with self.assertRaises(self.module["Invalid"]):
                 self.module["search"](io.BytesIO(data), lambda: self.fail("loaded model"))
@@ -1699,6 +1699,135 @@ class Semantic(unittest.TestCase):
                 self.assertNotIn(os.fsencode(root), p.stdout+p.stderr)
                 target.unlink()
 
+
+    def test_shortlist_precedes_limit_and_output_stays_private(self):
+        import io
+        calls = []
+
+        class Encoder(self.Fake):
+            def tokens(self, text):
+                return [text]
+
+            def passage(self, text):
+                return self.tokens(text), [(0, len(text))]
+
+        class Rank:
+            def score(self, q, passage):
+                calls.append((q, passage))
+                return float(passage in {"ÉCOLE", "excluded"})
+
+        docs = ["direct"]*8+["wrong", "ÉCOLE", "excluded"]
+        data = b"".join(json.dumps({"t": t}).encode()+b"\n" for t in docs)+b'{"partial":true}'
+        req = dict(queries=["direct"]*16, text="/t", limit=1)
+        def run(**kwargs):
+            stream = io.BytesIO(json.dumps(req | kwargs).encode()+b"\n"+data)
+            return self.module["search"](stream, Encoder, Rank)
+
+        baseline = run()
+        self.assertEqual(baseline, run(rerank=False))
+        self.assertEqual(calls, [])
+        self.assertEqual(baseline["results"][0]["hits"][0]["row"], 1)
+        report = run(rerank=True)
+        self.assertEqual(calls, [("direct", t) for t in docs[:10]]*16)
+        self.assertTrue(report["partial"])
+        self.assertEqual((report["skipped"], report["partial_rows"]), (1, 1))
+        for result in report["results"]:
+            self.assertEqual(result["hits"], [dict(row=10, score=0, rerank_score=1, start=0, end=1)])
+        self.assertNotIn("direct", json.dumps(report))
+        self.assertNotIn("ÉCOLE", json.dumps(report, ensure_ascii=False))
+        hits = run(rerank=True, limit=4)["results"][0]["hits"]
+        self.assertEqual([h["row"] for h in hits], [10, 1, 2, 3])
+
+    def test_rerank_window_and_pair_limits(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        excerpt = self.module["excerpt"]
+        self.assertEqual(excerpt("🌊 Zürich café.", [(0, 1), (2, 8), (9, 13), (13, 14)], 1, 3),
+                         "Zürich café")
+        for offsets in [[(-1, 1)], [(2, 1)], [(0, 10)], []]:
+            with self.assertRaises(self.module["Invalid"]):
+                excerpt("secret", offsets, 0, 1)
+
+        cls = self.module["Reranker"]
+        rank = object.__new__(cls)
+        rank.tokenizer = SimpleNamespace(encode=lambda q, p: SimpleNamespace(ids=[0]*p))
+        fake = SimpleNamespace(array=lambda ids, dtype: ids, ones_like=lambda ids: ids, int64=int)
+        calls = []
+        class Output:
+            shape = (1, 1)
+            value = 0.2345671
+            def __getitem__(self, key):
+                return self.value
+        def infer(_, inputs):
+            calls.append([len(row) for row in inputs["input_ids"]])
+            return [Output()]
+        rank.model = SimpleNamespace(run=infer)
+        with patch.dict(sys.modules, numpy=fake):
+            self.assertEqual(rank.score("q", 500), 0.234567)
+            with self.assertRaises(self.module["Invalid"]):
+                rank.score("q", 501)
+            self.assertEqual(calls, [[500]])
+            for Output.value, Output.shape in [(float("nan"), (1, 1)), (0.5, (1, 2))]:
+                with self.assertRaises(self.module["Invalid"]):
+                    rank.score("q", 20)
+
+    def test_rerank_pins(self):
+        out = subprocess.check_output([sys.executable, "-IB", self.script, "models", "rerank"])
+        self.assertEqual(set(json.loads(out)), {"bread.onnx", "bread-tokenizer.json"})
+
+    if os.getenv("LSS_TEST_RERANK_BIN"):
+        def test_real_answer_rank(self):
+            cases = [
+                ('Which airport suspended arrivals due to fog?',
+                 'Poor visibility halted incoming flights at Northport airfield.',
+                 'Fog caused vehicles to slow on the airport road.'),
+                ('What prevents students from switching to Linux?',
+                 'College users stay on Windows because their required exam software cannot run on Linux.',
+                 'Students described switching to Linux as an easy choice.'),
+                ('Where can I borrow a bicycle at no cost?',
+                 'The waterfront kiosk lends bikes without charging a rental fee.',
+                 'A new bicycle shop opened opposite the free parking lot.'),
+                ('What caused the reservoir to overflow?',
+                 'Record rainfall pushed the lake above the top of the dam.',
+                 'The reservoir overflow drain is cleaned each year.'),
+                ('Who is exempt from paying the application fee?',
+                 'Low-income applicants can submit requests at no charge.',
+                 'All other applicants pay the fee before submitting their application.'),
+                ('When are meeting minutes made public?',
+                 'The council publishes its written proceedings a week after each session.',
+                 'The meeting starts at noon and is open to the public.'),
+                ('Did the publication correct its original statistics?',
+                 'The journal issued an erratum replacing its initial numerical results.',
+                 'The statistics department launched a publication last month.'),
+                ('Where are historical ship passenger lists kept?',
+                 'City archives hold the original manifests for all vessels arriving before 1910.',
+                 'The ship has a waiting list for passengers on the next cruise.'),
+                ('Where do I get the raw observations for this experiment?',
+                 'The authors deposited the unprocessed measurements in the university data repository.',
+                 'The experiment involved 320 observations and a summary of their mean.'),
+                ('What closes the trail each spring?',
+                 'The park bans hiking on this path during nesting season to protect breeding birds.',
+                 'The trail is open for the spring festival.'),
+                ('Which parcels were sold below assessed value?',
+                 'Lot 44 changed hands for less than its official tax valuation.',
+                 'The parcels sold at prices above their assessed values.'),
+                ('Can the images be used in commercial products?',
+                 'The photographer permits reuse of all photographs in goods offered for sale.',
+                 'A sample of commercial products was used to test image quality.'),
+            ]
+            rows = [dict(s=d) for _, *pair in cases for d in pair]
+            def recall(enabled):
+                header = dict(queries=[q for q, _, _ in cases], text="/s", limit=3, rerank=enabled)
+                out = subprocess.check_output([os.environ["LSS_TEST_RERANK_BIN"], "local", "semantic"],
+                                              input="\n".join(map(json.dumps, [header]+rows)).encode(), timeout=60)
+                results = json.loads(out)["results"]
+                self.assertEqual(len(results), len(cases))
+                return [sum(2*i+1 in [h["row"] for h in r["hits"][:k]] for i, r in enumerate(results))
+                        for k in (1, 3)]
+            before, after = recall(False), recall(True)
+            self.assertGreater(after[0], before[0])
+            self.assertGreaterEqual(after[0], 9)
+            self.assertEqual(after[1], len(cases))
 
     if os.getenv("LSS_TEST_SEMANTIC_BIN"):
         def test_real_paraphrases_and_late_evidence(self):
