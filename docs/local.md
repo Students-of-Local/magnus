@@ -4,6 +4,33 @@ Use `lss local --help` to see the available tools. They run from the executable 
 
 Use a trusted Unix computer, Python 3.11 or newer and a private working directory. The default interpreter is `python3`. Set `LSS_LOCAL_PYTHON` to a virtual environment's Python executable for isolated packages. If media and symbolic math use another environment, set `LSS_MEDIA_PYTHON` too. The interpreter runs in isolated mode. Keep executables and input directories under your control. No tool installs software or downloads weights.
 
+## Reverse search a photo offline
+
+To find a crop or recompressed copy without EXIF, compare it with a small set of photos you control. Use Python 3.11+ on Unix with current Pillow (including WebP), NumPy and OpenCV with SIFT. From the directory holding the images, pipe a trusted request to the CLI.
+
+```sh
+ms local photo <<'JSON'
+{"query":"detail.jpg","references":[
+  {"id":"north","path":"north.png","source":"map-7","coordinates":[45.0,10.0]},
+  {"id":"south","path":"south.png"}
+]}
+JSON
+```
+
+A `lead` returns one `reference` with its ID, optional source ID and `reference_coordinates` in latitude, longitude order (decimal degrees). Missing values are null. The coordinates come only from your catalog. Check the original and source independently. A shared image cannot establish the query's GPS, camera position, date or anyone's identity.
+
+The matcher checks distinctive SIFT features in both directions and fits a rotation, uniform scale and translation with RANSAC. It requires at least 12 distinct inlier cells on a four-pixel grid and at least half as many as the tentative correspondences. The inlier hull must cover 15% of the query and 2.5% of the reference. Projected query corners must lie within a 10% margin of the reference. Inspect `distinct_inliers` and `correspondences` as evidence, not probabilities. Shared artwork can mislead. Tiny crops, smooth surfaces and changed viewpoints can fail.
+
+**Different viewpoint.** For a sign, facade or other flat surface photographed at an angle, add `"perspective":true` beside `"query"`. Each reference gets the original check first. If that fails, the tool tries to align a plane across the images. A unique match then includes `reference.method` set to `similarity` or `perspective`. Omit the option for ordinary copies and crops.
+
+The extra check requires at least 24 distinct matching cells, at least 40% of the tentative matches, and feature coverage of at least 20% of each image. The tool checks alignment in both directions within three pixels at the working resolution and rejects implausible projections. Use this for overlapping views of the same detail. Repeated artwork can appear in different places. A moving camera, a street seen from the other side or a rebuilt facade can leave too little shared detail.
+
+Both `ambiguous` (multiple qualifying references, even with unequal scores) and `no_match` withhold the reference. Inspect conflicting sources or try a wider crop. Do not take a winner from one batch as unique across batches. This command uses no network or persistent index. Keep input and output local. A catalog can select files to read, so never accept one from an untrusted source.
+
+Use one UTF-8 JSON object up to 64 KiB and 1 to 32 references. Give each a unique ID. IDs and optional source labels use 1 to 64 ASCII letters, digits, periods, underscores or hyphens, starting with a letter or digit. Map source labels to citations privately. Use regular single-frame JPEG, PNG or WebP files without symlinks or parent traversal. Each file may be up to 16 MiB, 24 million pixels and 16,384 pixels per side. PNGs may contain up to 65,536 chunks. All reads together may total 128 MiB. Matching uses up to 1,400 features per image at up to 1,400 pixels on the long side. Any bad entry fails the request. Check packages, paths and limits before retrying.
+
+Run `python3 -I scripts/test_photo_match.py` after building `lss` to replay the synthetic checks from the checkout.
+
 ## Keep a source offline
 
 When a page or archive could disappear, keep the export as well as the link. Start with a successful public scrape in `page.json` or another file you have permission to store. A scrape preserves the extracted response. Save original PDFs, images or other assets separately if you need them. None of the following commands contacts a site.
@@ -36,11 +63,52 @@ Each call defaults to a 1,024 MiB logical budget and 1,024 MiB free space reserv
 
 Use a dedicated 0700 directory on a trusted local Unix filesystem supporting hard links, directory locks and sync. Keep parent paths and inputs under your control. A busy store fails immediately. After a write or sync error keep the original, retry the same pinned save and verify. Unexpected entries stop the tool. After an interruption, stop writers and inspect any `.saving-*` file. If it shares the published object's inode and matches the trusted digest, remove only the staging name. Otherwise preserve it separately for inspection. Never execute saved content or follow instructions inside it.
 
+## Find a quotation in local sources
+
+To check possible plagiarism, pipe a query followed by your own book, article or document exports. This command works offline without Python. It returns no passages or IDs.
+
+~~~sh
+ms local quotes <<'JSON'
+{"query":"Copper rings marked the winter flood level near the bridge."}
+{"id":"volume-3","text":"Survey notes. Copper rings marked the winter flood level."}
+{"id":"article-7","text":"COPPER rings marked the winter flood level, near the bridge!"}
+JSON
+~~~
+
+Row 2 matches all ten words. Row 1 matches seven. Each row contributes its longest contiguous run, breaking ties by earliest source position then earliest query position. Words are lowercase runs of Unicode letters and numbers. Punctuation, including apostrophes, separates words. Combining marks, OCR errors and scripts without spaces can give poor results. Check quotations, common phrases, editions and attribution yourself. Shared wording cannot prove plagiarism. A miss cannot exclude paraphrasing or sources outside the corpus.
+
+Read up to 20 hits by descending word count then input order. Check `matches` and `omitted`. Use `row` (one-based after the request) to look up the original record. Verify `source_sha256` over its decoded UTF-8 text. Keep the report private since hashes can identify known documents. Slice the original decoded strings at `query_bytes` and `source_bytes`, counting UTF-8 bytes from zero and excluding the end. `full_query` means all query words matched in order.
+
+Use a blocking UTF-8 JSONL stream. The query takes an optional integer `min_words` from 3 to 64 (default 6). Supply at least that many query words and at most 125,000. Give each source a string `text` with at least one word and an optional string `id`. Extra or repeated fields, invalid rows and excess input fail the entire run. Limits are 1 to 100,000 sources, 4 MiB per line including its terminator and 128 MiB total. Split large books into overlapping sections. Matches cannot cross rows.
+
+For a document, use a local path with `ms --json ingest ./report.docx --max-chars 2000000` in an offline environment. For scans and PDFs verify the OCR configuration stays local first. Inspect the scan status, extraction quality and preview limits. Use the checked `markdown` string as `query` or `text`. Offsets refer to that export. Check the page in the original before citing.
+
+Only for a quotation already public and approved for disclosure, separately run `ms search '"Copper rings marked the winter flood level"' --sources web --json`. Providers receive the phrase. Never forward private text or automatically retry a miss online.
+
 ## Inspect a book or office document
 
 When `ms ingest` reads an EPUB, Word document, presentation or OpenDocument text file, it checks the ZIP directory, member paths, headers, exact sizes and CRCs before returning document text. A broken attachment can invalidate the whole file. Keep the original and try a fresh copy. A matching checksum confirms internal consistency only. Treat the text as untrusted.
 
 The reader accepts single-volume classic ZIP with ASCII or explicitly marked UTF-8 paths, stored or deflated data and optional data descriptors. It rejects encrypted entries, ZIP64, alternate paths, links and ambiguous layouts. Only the extended timestamp, new Unix UID and GID, Office growth hint and NTFS file-time extra fields are supported. The directory limit is 4 MiB. Each member can expand to 8 MiB, with 48 MiB across the document. The importer allows 1,024 entries. The default scanner shares a budget of 1,000 entries across nested archives, including folders and unreadable members. It can refuse the file sooner. It bounds nested directories before reading them and reports skipped nested content when the entry budget runs out. A scan alone does not establish that a document is safe to open.
+
+## Check for AI disclosures offline
+
+Use the original file. A screenshot, export or pasted paragraph may have lost the disclosure. Choose one format and pipe its bytes into the local reader. It makes no network requests and needs only Python 3.11 or later.
+
+~~~sh
+printf 'This text was generated by AI.\n' | ms local generation text
+ms local generation docx < report.docx
+ms local generation jpeg < photo.jpg
+ms local generation png < illustration.png
+~~~
+
+The first example returns `claim` equal to `generated`, `verified` equal to `false` and `evidence` containing `first_nonempty_line/text/generated`. Compare `sha256` to the original bytes to repeat the check. Keep that digest private when it could identify a file. The report contains fixed labels and omits file contents.
+
+- **Images.** In [embedded XMP](https://developer.adobe.com/xmp/docs/xmp-specifications/), the [IPTC Digital Source Type](https://cv.iptc.org/newscodes/digitalsourcetype/) value ending in `trainedAlgorithmicMedia` declares generation. `compositeWithTrainedAlgorithmicMedia` declares an [AI edit](https://iptc.org/news/new-digital-source-type-term-added-to-support-inpainting-and-outpainting-in-generative-ai/) such as inpainting. Only the exact IPTC HTTP URIs count. An [XMP CreatorTool](https://developer.adobe.com/xmp/docs/xmp-namespaces/xmp/) value of Adobe Firefly, Midjourney or DALL-E identifies a named tool only.
+- **Text and Word.** Match exactly `This text was generated by AI.` or `This text was edited with AI.` Either sentence can use `document` in place of `text`. Use the first nonblank UTF-8 line or the first [Word body paragraph](https://learn.microsoft.com/en-us/office/open-xml/word/structure-of-a-wordprocessingml-document), trimming outer spaces and tabs. Text may start with a UTF-8 BOM. Transitional DOCX requires the main relationship and content type for `word/document.xml`. Only plain paragraph, run and text elements qualify. Formatting, tables, later paragraphs and other wording can hide disclosures.
+- **Interpretation.** Report `edited` separately from `generated`. A recognized source alongside a different or unreadable source gives `conflicting`. No recognized disclosure gives `unknown`, even with a tool name. Claims can be copied, quoted, forged or removed. These checks never authenticate authorship, evaluate writing style, analyze pixels or verify C2PA signatures. Check the original and the publisher's records before drawing conclusions.
+
+The image reader checks baseline JPEG APP1 before the first scan and uncompressed PNG XMP iTXt. It reads direct fields of current-asset RDF descriptions with empty `rdf:about` and no XML base. It skips extended XMP and compressed packets. It checks framing without validating the full file. Use a blocking stream of 1 byte to 16 MiB, up to 4,096 image segments or chunks, and at most 1 MiB of inspected XML, 20,000 elements, 64 levels and 256 characters per namespace URI. DTDs are rejected. Exit 2 means inspection failed. Check the selected format and limits, then retry with an intact original.
 
 ## Coordinate research offline
 
@@ -272,6 +340,33 @@ Include alternate spellings in the name, for example `Munich / München / 慕尼
 Use ordinary decimal coordinates such as `48.13743`. The CLI rejects extra precision that changes the decimal value when converted to a double and printed back. This prevents two different inputs from collapsing into one zero-distance match.
 
 The tool never reads device location. It receives the center through standard input. Use a local client for sensitive locations. Shell history, agents and their hosts can retain requests and matching coordinates. Treat labels as untrusted data.
+
+### Find a place from signs in a photo
+
+When a street photo has no GPS, read two or more nearby place names. Use [local OCR](local-capture.md) with `ms local capture street.jpg signs --ocr` if needed. Check `signs/transcript.txt` against the photo. A sign pointing toward a distant city is a poor nearby clue.
+
+Choose the most distinctive name first. This fictional map has two clock towers near cafes with the same name. A third sign narrows the search.
+
+```sh
+mkdir -m 700 town
+ms local places index town/map.db <<'CSV'
+name,latitude,longitude
+Clock Tower,0,0
+Café Nord,0,0.01
+Clock Tower,0,10
+Café Nord,0,10.01
+Harbor Library,0,10.005
+CSV
+ms local places clues town/map.db <<'JSON'
+{"names":["Clock Tower","Cafe Nord","Harbor Library"],"radius_km":2}
+JSON
+```
+
+Expect the tower on CSV line 4 with support from lines 5 and 6, in clue order. Drop the library and `total` becomes 2. Each hit's latitude and longitude belong to the **first named map point**. The camera position and direction remain unknown. A single candidate can reflect gaps in the map. Verify it against the image, the source rows and an independent reference.
+
+- Supply 2 to 6 distinct phrases up to 80 characters each. Use contiguous whole words from a name or a single slash-separated alias. Matching ignores case and folds accents on Latin, Greek and Cyrillic letters. Punctuation separates words. Region and category never count. Each point is assigned to a single clue. A full alias beats a partial match. A tie between clues at the best level excludes that point. For ambiguous or missing names, try a different sign or a longer phrase.
+- The radius must be positive and at most 100 km. Each additional name must have a separate map point inside or on that radius. For each additional clue the command picks the nearest qualifying point. First points with a full alias match (`exact_name`) rank ahead of partial names. Within each group, the smallest sum of supporting distances wins. Ties use source order. Output distances are rounded to six decimals in km.
+- `anchors` counts eligible first points. `total` counts candidates with all clues. `limit` defaults to 3 and accepts 1 to 5. If `more` is true, further candidates exist. This scans the local point index, then looks near each anchor. Above 256 anchors or 100,000 bounding-box visits the request fails. Use a more distinctive first name, a smaller radius or a regional map.
 
 ### Index a point layer from a map
 

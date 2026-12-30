@@ -1087,6 +1087,76 @@ fn key_help_is_explicit_local_and_does_not_echo_inputs() {
 }
 
 #[test]
+fn quotes_find_original_bytes_and_keep_sources_private() {
+    use sha2::{Digest, Sha256};
+    let phrase = "Écho’s brass bell rang twice";
+    let source = "📝 éCHO'S—brass, bell\nrang twice!";
+    let input = format!(
+        "{}\n{}\n{}\n{}",
+        json!({"query":format!("«{phrase}»"),"min_words":3}),
+        json!({"text":"PRIVATE brass bell rang"}),
+        json!({"text":source,"id":"PRIVATE"}),
+        json!({"text":"brass bell nonsense rang twice"})
+    );
+    let out = same_json(&["local", "quotes"], input.as_bytes(), 0);
+    assert_eq!(out["sources"], 3);
+    assert_eq!(out["matches"], 2);
+    assert_eq!(
+        out["hits"][0],
+        json!({"row":2,"words":6,"full_query":true,
+        "query_bytes":[2,2+phrase.len()],"source_bytes":[5,source.len()-1],
+        "source_sha256":hex::encode(Sha256::digest(source))})
+    );
+    assert_eq!(out["hits"][1]["full_query"], false);
+    assert_eq!(out["hits"][1]["words"], 3);
+    for hidden in ["PRIVATE", "brass", "éCHO", "Écho"] {
+        assert!(!out.to_string().contains(hidden));
+    }
+}
+
+#[test]
+fn quotes_check_every_row_even_after_twenty_full_hits() {
+    let args = ["local", "quotes"];
+    let query = "{\"query\":\"one two three four five six\"}\n";
+    let split = "{\"text\":\"one two three\"}\n{\"text\":\"four five six\"}\n";
+    assert_eq!(
+        same_json(&args, format!("{query}{split}").as_bytes(), 0)["matches"],
+        0
+    );
+    let data = format!(
+        "{query}{}",
+        "{\"text\":\"one two three four five six\"}\n".repeat(23)
+    );
+    let out = same_json(&args, data.as_bytes(), 0);
+    assert_eq!(out["omitted"], 3);
+    assert_eq!(out["hits"][19]["row"], 20);
+    for bad in [
+        "PRIVATE",
+        r#"{"text":"x","text":"y"}"#,
+        r#"{"text":"..."}"#,
+        r#"{"text":"x","id":null}"#,
+        r#"["words"]"#,
+        r#"{"text":"x","more":true}"#,
+        &json!({"text":"x".repeat(4<<20)}).to_string(),
+    ] {
+        let err = same_json(&args, format!("{data}{bad}").as_bytes(), 2);
+        assert_eq!(err.as_object().unwrap().len(), 1);
+        assert!(!err["error"].as_str().unwrap().contains("PRIVATE"));
+    }
+    same_json(&args, query.as_bytes(), 2);
+    same_json(&["local", "quotes", "PRIVATE"], data.as_bytes(), 2);
+    for bad in [
+        "",
+        r#"{"query":"too short"}"#,
+        r#"{"query":"a b c","min_words":2}"#,
+        r#"{"query":"a b c","min_words":null}"#,
+        &json!({"query":"x ".repeat(125001)}).to_string(),
+    ] {
+        same_json(&args, format!("{bad}\n{split}").as_bytes(), 2);
+    }
+}
+
+#[test]
 fn similar_matches_exhaustive_intersections_and_ties() {
     use std::{cmp::Reverse, collections::HashSet};
     let mut texts = vec![
@@ -1266,4 +1336,51 @@ os.execv(sys.argv[1],[sys.argv[1],"local","similar"])
         let err: Value = serde_json::from_slice(&out.stdout).unwrap();
         assert!(err["error"].is_string() && err.get("hits").is_none());
     }
+}
+
+#[test]
+fn saved_evidence_is_searchable_outside_the_checkout() {
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("snapshot.db"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("evidence-index-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let _cleanup = Fixture(dir.clone());
+    let run = |bin: &str, args: &[&str], input: &[u8]| {
+        let mut cmd = Command::new(bin);
+        #[cfg(windows)]
+        cmd.env("LSS_LOCAL_PYTHON", "python");
+        let mut child = cmd
+            .current_dir(&dir)
+            .args(["local", "evidence", "--db", "snapshot.db"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let doc = br#"{"citations":[{"origin":"page","title":"Manual","url":"https://example.org/page","passage":"flanged collar"}]}"#;
+    let saved = run(MS, &["add", "manual"], doc);
+    let failed = run(LSS, &["add", "manual"], b"private-marker");
+    let found = run(LSS, &["search-many", "--phrase"], br#"["flanged collar"]"#);
+    assert!(saved.status.success(), "{saved:?}");
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("private-marker"));
+    assert!(found.status.success(), "{found:?}");
+    let receipt: Value = serde_json::from_slice(&saved.stdout).unwrap();
+    let response: Value = serde_json::from_slice(&found.stdout).unwrap();
+    let hit = &response["hits"][0];
+    assert_eq!(hit["locator"], "/citations/0");
+    assert_eq!(hit["origin"], "page");
+    use sha2::{Digest, Sha256};
+    let expected = hex::encode(Sha256::digest(doc));
+    assert_eq!(hit["input_sha256"], expected);
+    assert_eq!(receipt["input_sha256"], expected);
 }
