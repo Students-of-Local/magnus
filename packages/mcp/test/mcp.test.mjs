@@ -2923,14 +2923,21 @@ test("private offline preservation survives source loss and storage failures", {
 });
 
 test("pinned local history distinguishes observations, claims and people", async t => {
-  const sync = childProcess.spawnSync;
-  t.mock.method(childProcess, "spawnSync", (command, args, options) => {
-    if (options?.input && Buffer.byteLength(options.input) > 128 * 1024) {
-      throw new Error("large history input requires asynchronous delivery");
-    }
-    return sync(command, args, options);
-  });
   const assert = fixtureAssertions("history");
+  const sync = childProcess.spawnSync;
+  const oversized = (args, options) => {
+    const { input } = (Array.isArray(args) ? options : args) ?? {};
+    return input != null && Buffer.byteLength(input) > 128 * 1024;
+  };
+  // spawnSync accepts both (command, options) and (command, args, options).
+  for (const args of [[], [[]]]) {
+    assert.equal(oversized(...args, { input: Buffer.alloc(128 * 1024) }), false);
+    assert.equal(oversized(...args, { input: Buffer.alloc(128 * 1024 + 1) }), true);
+  }
+  t.mock.method(childProcess, "spawnSync", (...call) => {
+    if (oversized(call[1], call[2])) throw new Error("large history input requires asynchronous delivery");
+    return sync(...call);
+  });
   const {createHash} = await import("node:crypto");
   const sha = input => createHash("sha256").update(input).digest("hex");
   const run = (input, ok = true, pin = sha(input)) => {
