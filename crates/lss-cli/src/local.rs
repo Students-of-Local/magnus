@@ -1,4 +1,5 @@
 mod attention;
+mod quotes;
 mod similar;
 use std::ffi::OsString;
 use std::process::{Command, Stdio};
@@ -21,6 +22,8 @@ pub enum Tool {
     Dataset,
     /// Check piped dataset rows for gaps, duplicates and train/test overlap.
     Coverage,
+    /// Save and search public responses or local files offline. Requires Python 3.11+ and SQLite FTS5.
+    Evidence,
     /// Index, find and extract audio or video. See events models for pinned weights.
     Events,
     /// Count recurring phrases in approved public feedback. Pipe a group definition then JSONL.
@@ -42,11 +45,14 @@ pub enum Tool {
     /// Reverse match a photo against local references on JSON stdin. Needs Pillow, NumPy and OpenCV.
     Photo,
     /// Offline GPS. Use index, index-geojson, index-gpx or index-kml, then find or stream. Also roads/route and trails/trail.
+    /// Use clues on Unix to look up nearby names without a starting position.
     Places,
     /// Keep private offline copies on Unix. Use DIR status, plan FILE, save FILE or verify SHA256.
     Preserve,
     /// Compare site claims, inspect --history SHA256 or verify and --copy SHA256 DEST from stdin.
     Provenance,
+    /// Find shared words offline. Pipe {"query":"...","min_words":6} then {"text":"..."} per source.
+    Quotes,
     /// Search alternate handwriting readings of the same scan on stdin.
     Readings,
     /// Find similar passages in offline JSONL. Pipe a text pointer and threshold (50 to 100, default 80), then records.
@@ -75,12 +81,14 @@ sys.argv[0] = 'lss local ' + sys.argv.pop(1)
 try:
     exec(compile(program, '<local>', 'exec'))
 except SystemExit as e:
-    if not e.code or (isinstance(e.code, int) and sys.argv[0] != 'lss local book'):
+    if sys.argv[0] == 'lss local evidence' or not e.code or (isinstance(e.code, int) and sys.argv[0] != 'lss local book'):
         raise
 except Exception:
     pass
 else:
     sys.exit(0)
+if sys.argv[0] == 'lss local evidence':
+    sys.exit('Check local inputs and Python 3.11+ with SQLite FTS5.')
 print('{"error":"Check local inputs, optional packages and docs/local.md"}')
 sys.exit(2)
 "#;
@@ -96,6 +104,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     let import;
     let program = match tool {
         Tool::Attention => return attention::run(args),
+        Tool::Quotes => return quotes::run(args),
         Tool::Similar => return similar::run(args),
         Tool::Semantic => include_str!("local/semantic.py"),
         Tool::Board => include_str!("../../../scripts/lss-board"),
@@ -133,6 +142,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
             "\n",
             include_str!("local/dataset.py")
         ),
+        Tool::Evidence => include_str!("../../../scripts/lss-evidence"),
         Tool::Events => include_str!("local/events.py"),
         Tool::Feedback => include_str!("local/feedback.py"),
         Tool::Genealogy => include_str!("local/genealogy.py"),
@@ -160,6 +170,13 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
             import = format!("{TREE}\n{PLACES}");
             &import
         }
+        #[cfg(unix)]
+        Tool::Places if args.first().is_some_and(|op| op == "clues") => {
+            concat!(
+                include_str!("local/place_clues.py"),
+                include_str!("local/places.py")
+            )
+        }
         Tool::Places => PLACES,
         Tool::Archive => concat!(
             include_str!("local/zip_input.py"),
@@ -177,7 +194,20 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         args => args,
     };
     let mut cmd = Command::new(runtime);
-    if matches!(tool, Tool::Coverage | Tool::Feedback | Tool::Semantic) {
+    // The embedded indexer exceeds Windows' command-line limit. Keep stdin for
+    // the response and supply the fixed source in two child-only variables.
+    #[cfg(windows)]
+    let program = if matches!(tool, Tool::Evidence) {
+        let (first, last) = program.split_at(program.floor_char_boundary(program.len() / 2));
+        cmd.env("LSS_INDEX_A", first).env("LSS_INDEX_B", last);
+        "import os; exec(os.environ.pop('LSS_INDEX_A') + os.environ.pop('LSS_INDEX_B'))"
+    } else {
+        program
+    };
+    if matches!(
+        tool,
+        Tool::Coverage | Tool::Feedback | Tool::Evidence | Tool::Semantic
+    ) {
         cmd.arg("-B");
     }
     cmd.args([
@@ -216,8 +246,8 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         },
     )
     .stderr(Stdio::null());
-    // Board stdout can be a dataset. Keep its sanitized diagnostics separate.
-    if matches!(tool, Tool::Board) {
+    // Board and evidence stdout can be datasets. Keep its sanitized diagnostics separate.
+    if matches!(tool, Tool::Board | Tool::Evidence) {
         cmd.stdin(Stdio::inherit()).stderr(Stdio::inherit());
     }
     // Keep one PID so the client deadline also stops the interpreter.
@@ -230,9 +260,27 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     if let Ok(status) = cmd.status() {
         return status.code().unwrap_or(2);
     }
-    if matches!(tool, Tool::Board) {
+    if matches!(tool, Tool::Board | Tool::Evidence) {
         eprintln!("Check LSS_LOCAL_PYTHON and Python 3.11+.");
         return 2;
     }
     error()
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn evidence_startup_error_stays_off_stdout() {
+    let result = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            START,
+            "import sys; sys.modules['sqlite3'] = None; import sqlite3",
+            "evidence",
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("SQLite FTS5"));
 }
