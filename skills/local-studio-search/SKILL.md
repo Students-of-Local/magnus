@@ -36,6 +36,8 @@ For a [photo without EXIF](../../docs/local.md#reverse-search-a-photo-offline), 
 
 For private [map exports](../../docs/local.md#index-a-point-layer-from-a-map), use `ms local places index-geojson`, `index-gpx` or `index-kml` with a new private database and stdin. Use `find` for a radius or `stream` for repeated queries. Check the source point by ordinal. Keep exact locations local.
 
+Without GPS, read two or more nearby signs and use [places clues](../../docs/local.md#find-a-place-from-signs-in-a-photo) on the private point index. Check `total` for alternatives. Coordinates identify a candidate map point only.
+
 For an authorized family CSV use [local genealogy](../../docs/local.md#find-family-and-household-leads). Pipe a request line such as `{"name":"Example","year":1920}` then the CSV to `ms local genealogy`. Continue with `cursor` from `next` on the identical export. Use `focus` on a named row before following its household. Treat spelling patterns as leads. Keep namesakes separate and verify relationships in the originals. Never send private records to public search.
 
 No MCP connection? Use the trusted CLI supplied by the host. In a Linux release folder use `./lss`. In a source checkout use `./target/release/lss` after `cargo build --locked --release --bin lss`. Use the repository README’s `--compact --print-config` command for bundles and source builds. The older `lss setup --mcp` expects a global entry point.
