@@ -47,20 +47,18 @@ fn enabled(el: ElementRef<'_>) -> bool {
         .all(|n| {
             !matches!(
                 n.value().name(),
-                "template" | "noscript" | "script" | "style"
+                "template" | "noscript" | "script" | "style" | "datalist"
             ) && n.attr("disabled").is_none()
                 && n.attr("hidden").is_none()
                 && n.attr("inert").is_none()
-                && n.attr("aria-hidden") != Some("true")
+                && !n
+                    .attr("aria-hidden")
+                    .is_some_and(|a| a.trim().eq_ignore_ascii_case("true"))
         })
 }
 
 fn search(doc: &Html, base: &Url, id: &str, fields: &[(String, String)]) -> Option<Url> {
-    if id.trim().is_empty()
-        || fields.is_empty()
-        || fields.len() > 32
-        || doc.select(&selector("[form]")).next().is_some()
-    {
+    if doc.select(&selector("[form]")).next().is_some() {
         return None;
     }
     let form = unique(
@@ -143,19 +141,20 @@ fn next(html: &str, base: &Url, step: &Step) -> Option<Url> {
             if link.trim().is_empty() {
                 return None;
             }
-            let excluded =
-                selector("script,style,noscript,template,[hidden],[inert],[aria-hidden=true]");
-            let node = unique(doc.select(&selector("a[href]")).filter(|node| {
-                enabled(*node)
-                    && node.select(&excluded).next().is_none()
-                    && node
-                        .text()
-                        .collect::<String>()
-                        .split_whitespace()
-                        .eq(link.split_whitespace())
-            }))?;
-            let href = node.attr("href")?.trim();
-            if href.is_empty() || href.starts_with('#') || node.attr("download").is_some() {
+            let mut found = None;
+            for node in doc.select(&selector("a[href]")).filter(|n| enabled(*n)) {
+                let label = blocks(&node.html())?.join(" ");
+                if label.split_whitespace().eq(link.split_whitespace())
+                    && found.replace(node).is_some()
+                {
+                    return None;
+                }
+            }
+            let node = found?;
+            let href = node.attr("href")?;
+            let reference = href.trim_matches(|c: char| c <= ' ');
+            if reference.is_empty() || reference.starts_with('#') || node.attr("download").is_some()
+            {
                 return None;
             }
             base.join(href).ok()?
@@ -221,6 +220,47 @@ async fn walk<F: Future<Output = Result<FetchedBody>>>(
     unreachable!()
 }
 
+fn parse(data: &[u8]) -> Result<Plan> {
+    // Serde structs may also decode positional sequences. Check shape separately,
+    // then decode the original bytes so duplicate keys still fail.
+    let invalid = || error("invalid JSON plan");
+    let shape: Value = serde_json::from_slice(data).map_err(|_| invalid())?;
+    if !shape
+        .get("steps")
+        .and_then(Value::as_array)
+        .is_some_and(|v| v.iter().all(Value::is_object))
+    {
+        return Err(invalid());
+    }
+    let plan: Plan = serde_json::from_slice(data).map_err(|_| invalid())?;
+    for step in &plan.steps {
+        match step {
+            Step::Link { link } if link.trim().is_empty() => return Err(invalid()),
+            Step::Form { form, fields } => {
+                let mut seen = HashSet::new();
+                if form.trim().is_empty()
+                    || !(1..=32).contains(&fields.len())
+                    || fields
+                        .iter()
+                        .any(|(name, _)| name.trim().is_empty() || !seen.insert(name))
+                {
+                    return Err(invalid());
+                }
+            }
+            _ => (),
+        }
+    }
+    Ok(plan)
+}
+
+fn navigation_network(network: &NetworkConfig) -> NetworkConfig {
+    let mut net = network.clone();
+    net.allow_private_urls = false;
+    net.max_redirects = 0;
+    net.max_body_bytes = net.max_body_bytes.min(MAX_BYTES);
+    net
+}
+
 pub async fn run(network: &NetworkConfig, input: impl Read) -> Result<Value> {
     if network.private_mode {
         return Err(error("public mode only"));
@@ -233,11 +273,8 @@ pub async fn run(network: &NetworkConfig, input: impl Read) -> Result<Value> {
     if data.len() > 16384 {
         return Err(error("plan exceeds 16 KiB"));
     }
-    let plan = serde_json::from_slice(&data).map_err(|_| error("invalid JSON plan"))?;
-    let mut net = network.clone();
-    net.allow_private_urls = false;
-    net.max_redirects = 0;
-    net.max_body_bytes = net.max_body_bytes.min(MAX_BYTES);
+    let plan = parse(&data)?;
+    let net = navigation_network(network);
     let client = build_client(&net, None)?;
     let (client, net) = (&client, &net);
     tokio::time::timeout(
@@ -260,7 +297,7 @@ mod tests {
     const START: &str = "https://catalog.example/";
     const FORM: &str = r#"<form id="find" action="/results"><input name=q type=search><select name=period><option value=d>Daily</option></select><button>Search</button></form>"#;
     fn plan() -> Plan {
-        serde_json::from_value(json!({"url":START,"steps":[{"link":"Data catalog"},{"form":"find","fields":[["q","café & wind"],["period","d"]]},{"link":"Record"}]})).unwrap()
+        serde_json::from_value(json!({"url":START,"steps":[{"link":"Data catalog"},{"form":"find","fields":[["period","d"],["q","café & wind"]]},{"link":"Record"}]})).unwrap()
     }
 
     #[tokio::test]
@@ -289,13 +326,38 @@ mod tests {
             [
                 START,
                 "https://catalog.example/search",
-                "https://catalog.example/results?q=caf%C3%A9+%26+wind&period=d",
+                "https://catalog.example/results?period=d&q=caf%C3%A9+%26+wind",
                 "https://catalog.example/42"
             ]
         );
         assert_eq!(result["urls"], json!(calls));
         assert_eq!(result["text"], "Wind readings");
         assert_eq!(result["clipped"], false);
+    }
+
+    #[tokio::test]
+    async fn transport_stops_at_the_first_redirect() {
+        use axum::{Router, response::Redirect, routing::get};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let app = Router::new().fallback(get(move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+            async { Redirect::temporary("/target") }
+        }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut net = navigation_network(&NetworkConfig::default());
+        assert!(!net.allow_private_urls);
+        net.allow_private_urls = true; // only the loopback test server
+        let client = build_client(&net, None).unwrap();
+        assert!(fetch_bounded(&client, &url, &net, None).await.is_err());
+        server.abort();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -339,6 +401,12 @@ mod tests {
             format!("{FORM}<input type=hidden form=find>"),
             format!("<base href='/bad'>{FORM}"),
             FORM.replace("name=q", "name=period"),
+            FORM.replace(
+                "<input name=q type=search>",
+                "<datalist><input name=q></datalist>",
+            ),
+            FORM.replace("<select", "<datalist><select")
+                .replace("</select>", "</select></datalist>"),
         ] {
             assert!(
                 next(&altered, &base, &plan().steps[1]).is_none(),
@@ -347,11 +415,36 @@ mod tests {
         }
     }
 
+    #[test]
+    fn labels_and_url_whitespace() {
+        let base = Url::parse("https://catalog.example/menu/").unwrap();
+        let resolve = |html: &str, link: &str| {
+            next(html, &base, &Step::Link { link: link.into() }).map(|u| u.path().to_owned())
+        };
+        let menu = "<a href='/a'>Data<br>catalog</a><a href='/b'>Data<b>catalog</b></a>";
+        assert_eq!(resolve(menu, "Data catalog").unwrap(), "/a");
+        assert_eq!(resolve(menu, "Datacatalog").unwrap(), "/b");
+        let hidden = "<a href='&#160;/results'>Catalog<span hidden>old</span><b inert>new</b></a>";
+        assert_eq!(resolve(hidden, "Catalog").unwrap(), "/menu/%C2%A0/results");
+        assert!(resolve(&format!("{hidden}<a href='/b'>Catalog</a>"), "Catalog").is_none());
+    }
+
+    #[test]
+    fn plans_require_objects_and_unique_fields() {
+        for raw in [
+            r#"["https://catalog.example/",[{"link":"Catalog"}]]"#,
+            r#"{"url":"https://catalog.example/","steps":[["Catalog"]]}"#,
+            r#"{"url":"https://catalog.example/","steps":[{"form":"find","fields":[["q","a"],["q","b"]]}]}"#,
+            r#"{"url":"a","url":"b","steps":[]}"#,
+        ] {
+            assert!(parse(raw.as_bytes()).is_err(), "{raw}");
+        }
+    }
+
     #[tokio::test]
     async fn rejects_before_navigation() {
         let mut net = NetworkConfig::default();
         for bad in [
-            vec![b' '; 16385],
             b"secret".to_vec(),
             br#"{"url":"https://catalog.example","steps":[{"link":"go","extra":1}]}"#.to_vec(),
         ] {
@@ -363,6 +456,15 @@ mod tests {
                     .contains("secret")
             );
         }
+        let mut large = br#"{"url":"https://catalog.example","steps":[{"link":"go"}]}"#.to_vec();
+        large.resize(16385, b' ');
+        assert!(
+            run(&net, &large[..])
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("16 KiB")
+        );
         net.private_mode = true;
         assert!(
             run(
