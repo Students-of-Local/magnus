@@ -22,7 +22,15 @@ def write(args, out):
     seen = set()
     count = written = size = 0
     meta = dict(source=args.source, license_claim=args.license, untrusted_source=True, safety_notice=NOTICE)
-    for count, record in enumerate(source.records(args), 1):
+    extra = {}
+    if getattr(args, "links", False):
+        records, accepted, skipped = inventory(source, args)
+        extra = dict(skipped=sum(skipped.values()), skipped_by_reason=skipped)
+    else:
+        require(args.format != "text" and not getattr(args, "include_query", False),
+                "Use --links for text or --include-query.")
+        records = source.records(args)
+    for count, record in enumerate(records, 1):
         require(count <= 1_000_000, "Split the input into smaller batches.")
         data = projection(record, args.field)
         key = hashlib.sha256(data).digest()
@@ -38,7 +46,9 @@ def write(args, out):
         digest.update(line)
         written += 1
     require(count and args.expect in (None, count), "Empty input or unexpected record count.")
-    return dict(read=count, written=written, duplicates_removed=count - written, partial=source.partial,
+    if extra:
+        count = accepted
+    return dict(**extra, read=count, written=written, duplicates_removed=count - written, partial=source.partial,
                 input_sha256=source.digest.hexdigest(), output_sha256=digest.hexdigest(), safety_notice=NOTICE)
 
 

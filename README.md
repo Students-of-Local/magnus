@@ -75,7 +75,7 @@ Check the exit status and the printed receipt before using the file. A failed pr
 | Find components | [CAD files](#find-a-cad-part-by-number) · [Standards](#check-standards-and-review-agent-resources) |
 | Investigate software | [API definitions](#find-the-definition-of-an-api-symbol) · [Pull requests and tests](#find-pull-requests-and-tests-in-a-public-github-repository) · [Models and datasets](#trace-a-hugging-face-repository-to-a-paper-and-back) |
 | Find practical help | [Public services](#find-public-services-in-english-or-spanish) · [Funding and jobs](#find-funding-jobs-and-free-courses) · [Public records](#look-up-a-public-record) · [Prices](#look-up-us-monthly-prices-and-indicators) |
-| Search your own material | [CSV and TSV](docs/datasets.md#search-an-export-without-an-index) · [Files](#find-files-on-this-machine) · [Notes and family trees](#build-a-private-file-from-notes-tables-and-family-trees) · [Sessions and traces](docs/local.md#search-sessions-and-compare-experiment-runs) |
+| Search your own material | [AI disclosures in images, documents and text](docs/local.md#check-for-ai-disclosures-offline) · [CSV and TSV](docs/datasets.md#search-an-export-without-an-index) · [Files](#find-files-on-this-machine) · [Notes and family trees](#build-a-private-file-from-notes-tables-and-family-trees) · [Sessions and traces](docs/local.md#search-sessions-and-compare-experiment-runs) |
 | Reuse a result | [Build a dataset](docs/datasets.md) · [Compare recurring issues in public feedback](docs/feedback.md) · [Check gaps and split overlap](docs/datasets.md#check-dataset-gaps-offline) · [Footage and rights](#find-footage-and-check-reuse-claims) · [Book figures](#find-a-picture-or-a-detail-in-a-book) · [Scans and clips](docs/local.md#give-an-agent-a-file-to-hand-back) |
 | Control disclosure | [Private search](#private-search-for-people-and-agents) · [Offline evidence](#search-saved-evidence-offline) · [Check a link](#check-a-suspicious-link-offline) |
 
@@ -414,6 +414,16 @@ When you want an official access guide, run `ms key-help reddit` or substitute `
 Run `lss proxy routes --json` for an offline summary. It counts configured and cached candidates without printing endpoints, querying providers or probing Tor. Positive recorded latencies are historical. The median averages both middle values for an even sample. A healthy label can come from configuration alone. It cannot establish speed, confidentiality, uptime or access.
 
 For private web or official X keyword search, use `--private`. LSS stops if it cannot select a route. Ordinary web `--proxy` can fall back to direct access. Built-in YouTube metadata requires direct access and refuses proxy or private requests. Keep the privacy requirement and skip that source if necessary. The command cannot determine whether a system VPN or tunnel carries the traffic. Use a service you trust and are authorized to use. A free endpoint can observe traffic metadata. Never use a route to bypass a provider block.
+
+Before sending a query, check `possible_recipients` in the route report. It lists possible destinations by operation, including fallbacks. It cannot tell which service will answer. A proxy changes the network path. Each service contacted still sees the input sent to it.
+
+| Operation | Who can see the input |
+| --- | --- |
+| X post lookup | The official API when configured, public X services, configured embed services (FxTwitter and VxTwitter by default), and Wayback can receive a post ID. A supplied handle can travel with it. |
+| Reddit search | Reddit via configured OAuth or public RSS, the configured archive for subreddit searches, and DuckDuckGo for web results can receive search terms. |
+| YouTube media search | The local yt-dlp process and YouTube receive the terms. This is separate from direct-only YouTube metadata. |
+
+If a possible recipient is unacceptable, skip that operation. For private material, search an authorized local export offline.
 
 ## Find the page that mentions a name
 
@@ -932,6 +942,8 @@ Each raster member or query is limited to 16 MiB and 24 megapixels. PDF pages re
 1,400 pixels on the long side using the PDF crop box. Run `python3 -I scripts/check-figures.py` with Pillow to test locally.
 
 ### Search local photos by time, place and relationships
+
+For a crop or copy without EXIF, [reverse search a local reference catalog](docs/local.md#reverse-search-a-photo-offline) with `ms local photo`. Any coordinates belong to the reference.
 
 Use Python 3.11+ on Unix with SQLite FTS5 and a current Pillow for import. Only the listed
 files are read. Pick a private directory and use paths without symlinks or parent traversal.

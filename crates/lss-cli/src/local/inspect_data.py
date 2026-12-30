@@ -187,8 +187,13 @@ def find_bytes(data, encoding, query):
 
 
 def lines(data):
+    # BytesIO counts only LF as a separator, plus any unterminated tail.
+    # Every record uses at least one byte, so small files need no extra scan.
+    limit = 2_000_000
+    if len(data) > limit:
+        require(data.count(b"\n") + (not data.endswith(b"\n")) <= limit)
     for n, line in enumerate(io.BytesIO(data), 1):
-        require(n <= 2_000_000 and len(line) <= 1 << 20 and b"\0" not in line)
+        require(len(line) <= 1 << 20 and b"\0" not in line)
         yield n, line.decode("utf-8").strip()
 
 
