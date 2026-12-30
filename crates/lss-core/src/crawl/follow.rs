@@ -129,9 +129,6 @@ fn search(doc: &Html, base: &Url, id: &str, fields: &[(String, String)]) -> Opti
 }
 
 fn next(html: &str, base: &Url, step: &Step) -> Option<Url> {
-    if html.matches('<').count() > 8192 {
-        return None;
-    }
     let doc = Html::parse_document(html);
     if doc.select(&selector("base")).next().is_some() {
         return None;
@@ -421,6 +418,11 @@ mod tests {
         let resolve = |html: &str, link: &str| {
             next(html, &base, &Step::Link { link: link.into() }).map(|u| u.path().to_owned())
         };
+        let big = format!(
+            "<table>{}<tr><td><a href='/record'>Record</a></td></tr></table>",
+            "<tr><td>Other</td></tr>".repeat(13000)
+        );
+        assert_eq!(resolve(&big, "Record").unwrap(), "/record");
         let menu = "<a href='/a'>Data<br>catalog</a><a href='/b'>Data<b>catalog</b></a>";
         assert_eq!(resolve(menu, "Data catalog").unwrap(), "/a");
         assert_eq!(resolve(menu, "Datacatalog").unwrap(), "/b");
