@@ -41,19 +41,28 @@ fn selector(css: &str) -> Selector {
     Selector::parse(css).expect("static CSS")
 }
 
-fn enabled(el: ElementRef<'_>) -> bool {
+fn visible(el: ElementRef<'_>) -> bool {
     std::iter::once(el)
         .chain(el.ancestors().filter_map(ElementRef::wrap))
         .all(|n| {
             !matches!(
                 n.value().name(),
                 "template" | "noscript" | "script" | "style" | "datalist"
-            ) && n.attr("disabled").is_none()
-                && n.attr("hidden").is_none()
+            ) && n.attr("hidden").is_none()
                 && n.attr("inert").is_none()
                 && !n
                     .attr("aria-hidden")
                     .is_some_and(|a| a.trim().eq_ignore_ascii_case("true"))
+        })
+}
+
+// Disabled controls do not submit values. A link remains navigable even in a disabled fieldset.
+fn enabled(el: ElementRef<'_>) -> bool {
+    visible(el)
+        && el.attr("disabled").is_none()
+        && !el.ancestors().filter_map(ElementRef::wrap).any(|n| {
+            matches!(n.value().name(), "optgroup" | "fieldset" | "select")
+                && n.attr("disabled").is_some()
         })
 }
 
@@ -66,7 +75,7 @@ fn search(doc: &Html, base: &Url, id: &str, fields: &[(String, String)]) -> Opti
             .filter(|n| n.attr("id") == Some(id)),
     )?;
     if form.value().name() != "form"
-        || !enabled(form)
+        || !visible(form)
         || !form
             .attr("method")
             .unwrap_or("get")
@@ -139,7 +148,7 @@ fn next(html: &str, base: &Url, step: &Step) -> Option<Url> {
                 return None;
             }
             let mut found = None;
-            for node in doc.select(&selector("a[href]")).filter(|n| enabled(*n)) {
+            for node in doc.select(&selector("a[href]")).filter(|n| visible(*n)) {
                 let label = blocks(&node.html())?.join(" ");
                 if label.split_whitespace().eq(link.split_whitespace())
                     && found.replace(node).is_some()
@@ -361,6 +370,18 @@ mod tests {
     async fn stops_before_second_request() {
         for (status, html) in [
             (302, "redirect"),
+            (
+                200,
+                "<a disabled href='/a'>Data catalog</a><a href='/b'>Data catalog</a>",
+            ),
+            (
+                200,
+                "<div disabled><a href='/a'>Data catalog</a></div><a href='/b'>Data catalog</a>",
+            ),
+            (
+                200,
+                "<fieldset disabled><a href='/a'>Data catalog</a></fieldset><a href='/b'>Data catalog</a>",
+            ),
             (200, "<a href='/'>Data catalog</a>"),
             (200, "<a href='//other.example'>Data catalog</a>"),
             (
@@ -385,6 +406,23 @@ mod tests {
     }
 
     #[test]
+    fn disabled_attributes_do_not_change_menu_link_targets() {
+        let base = Url::parse(START).unwrap();
+        let step = Step::Link {
+            link: "Catalog".into(),
+        };
+        for menu in [
+            "<a disabled href='/a'>Catalog</a>",
+            "<div disabled><a href='/a'>Catalog</a></div>",
+            "<fieldset disabled><a href='/a'>Catalog</a></fieldset>",
+        ] {
+            assert_eq!(next(menu, &base, &step).unwrap().path(), "/a");
+            let duplicate = format!("{menu}<a href='/b'>Catalog</a>");
+            assert!(next(&duplicate, &base, &step).is_none());
+        }
+    }
+
+    #[test]
     fn rejects_ambiguous_or_implicit_fields() {
         let base = Url::parse(START).unwrap();
         for altered in [
@@ -392,6 +430,11 @@ mod tests {
             FORM.replace("/results", "/results?mode=delete"),
             FORM.replace("/results", "//other.example"),
             FORM.replace("value=d", "value=x"),
+            FORM.replace("value=d", "disabled value=d"),
+            FORM.replace("<option", "<optgroup disabled><option")
+                .replace("</option>", "</option></optgroup>"),
+            FORM.replace("<input", "<fieldset disabled><input")
+                .replace("<select", "</fieldset><select"),
             FORM.replace("name=q", "form=elsewhere name=q"),
             FORM.replace("type=search", "type=password"),
             FORM.replace("<button>", "<input type=hidden name=t><button>"),
