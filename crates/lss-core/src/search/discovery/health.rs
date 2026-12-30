@@ -76,19 +76,21 @@ pub(super) fn request(source: &str, q: &str) -> Option<String> {
                     .append_pair("$top", "25");
                 return Some(url.into());
             }
-            // A numeric year still signals an observation when the country is mistyped.
-            // An acronym alone can be part of a topic such as "new HIV infections".
-            let looks_like_code = first.contains('_') || first.bytes().any(|c| c.is_ascii_digit());
-            let mut words = q.split_whitespace().skip(1);
-            let second = words.next().unwrap_or_default();
-            let looks_like_year = words
-                .next()
-                .unwrap_or(second)
-                .bytes()
-                .any(|c| c.is_ascii_digit());
-            if !plain
-                || (first != q && !q.starts_with("topic ") && (looks_like_code || looks_like_year))
-            {
+            // Scan the entire selector, including displaced or non-ASCII years.
+            // Ordinary acronym topics and vitamin names like D3 still work.
+            let selector = first.contains('_')
+                || first.chars().any(char::is_numeric)
+                || q.split_whitespace().skip(1).enumerate().any(|(i, word)| {
+                    let vitamin = i == 0
+                        && first.eq_ignore_ascii_case("vitamin")
+                        && word.starts_with(|c: char| c.is_ascii_alphabetic())
+                        && word.len() > 1
+                        && word[1..].bytes().all(|b| b.is_ascii_digit());
+                    !word.chars().any(char::is_alphanumeric)
+                        || word.eq_ignore_ascii_case("yyyy")
+                        || (!vitamin && word.chars().any(char::is_numeric))
+                });
+            if !plain || (first != q && !q.starts_with("topic ") && selector) {
                 return None;
             }
             Some(format!("{GHO}/Indicator"))
@@ -114,9 +116,11 @@ pub(super) fn request(source: &str, q: &str) -> Option<String> {
                 path.push("cid").push(&cid(q)?.to_string());
             } else if plain
                 && q.chars().any(char::is_alphabetic)
-                && !first.get(..3).is_some_and(|p| {
-                    p.eq_ignore_ascii_case("cid")
-                        && first[3..].starts_with(|c: char| !c.is_ascii_alphabetic())
+                && !q.split(|c: char| !c.is_alphanumeric()).any(|word| {
+                    word.get(..3).is_some_and(|prefix| {
+                        prefix.eq_ignore_ascii_case("cid")
+                            && !word[3..].starts_with(char::is_alphabetic)
+                    })
                 })
             {
                 path.push("name").push(q);
@@ -139,21 +143,28 @@ fn indicators(q: &str, rows: &[Value]) -> Option<Vec<SearchHit>> {
     let topic = q.strip_prefix("topic ");
     let q = topic.unwrap_or(q);
     let mut exact = None;
-    let terms: Vec<_> = q.split_whitespace().map(str::to_lowercase).collect();
+    let terms: Vec<_> = q
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase)
+        .collect();
+    let mut codes = std::collections::HashSet::new();
     let mut matches = Vec::new();
     for r in rows {
         let id = r["IndicatorCode"].as_str()?;
-        if !code(id) {
+        if !code(id) || !codes.insert(id.to_ascii_lowercase()) {
             return None;
         }
-        let title = r["IndicatorName"].as_str()?;
+        let title = text(r["IndicatorName"].as_str()?, 8192)?;
         if title.trim().is_empty() {
             return None;
         }
         let name = title.to_lowercase();
         let by_id = topic.is_none() && id.eq_ignore_ascii_case(q);
         if by_id
-            || ((topic.is_some() || !q.contains('_')) && terms.iter().all(|t| name.contains(t)))
+            || ((topic.is_some() || !q.contains('_'))
+                && !terms.is_empty()
+                && terms.iter().all(|t| super::super::contains_term(&name, t)))
         {
             let mut h = hit(
                 WHO,
@@ -163,6 +174,7 @@ fn indicators(q: &str, rows: &[Value]) -> Option<Vec<SearchHit>> {
                 &format!("WHO indicator {id}. Check the definition and reporting units."),
             )?;
             h.meta.insert("indicator".into(), json!(id));
+            h.meta.insert("indicator_name".into(), json!(title));
             if by_id {
                 if exact.replace(h).is_some() {
                     return None;
@@ -339,7 +351,11 @@ pub(super) fn parse(source: &str, q: &str, body: &[u8]) -> Option<Vec<SearchHit>
         WHO => {
             let rows = d["value"].as_array()?;
             if let Some((id, cc, yr)) = observation(q) {
-                let more = !d["@odata.nextLink"].is_null();
+                let more = match d.get("@odata.nextLink") {
+                    None => false,
+                    Some(Value::String(link)) if !link.trim().is_empty() => true,
+                    _ => return None,
+                };
                 if rows.len() > 25 || (more && rows.len() < 25) {
                     return None;
                 }
@@ -351,7 +367,7 @@ pub(super) fn parse(source: &str, q: &str, body: &[u8]) -> Option<Vec<SearchHit>
                 }
                 unique_hits(rows, |r| observed(r, id, cc, yr))
             } else {
-                if !d["@odata.nextLink"].is_null()
+                if d.get("@odata.nextLink").is_some()
                     || rows.len() > 10000
                     || d.get("@odata.count")
                         .is_some_and(|v| v.as_u64() != Some(rows.len() as u64))
@@ -399,6 +415,10 @@ mod tests {
             (WHO, "WHOSIS_000001 US 2020"),
             (WHO, "../CAN CAN 2019"),
             (CDC, "q&domains=evil"),
+            (CHEM, "water CID 2519"),
+            (CHEM, "water CID 0"),
+            (CHEM, "water CID 962 CID 2519"),
+            (CHEM, "water cid2519"),
             (CHEM, "CID 0"),
             (CHEM, "CID 02"),
             (CHEM, "CID 42,43"),
@@ -533,6 +553,41 @@ mod tests {
     }
 
     #[test]
+    fn indicator_words_are_not_substrings() {
+        let sample = json!({"IndicatorCode":"X", "IndicatorName":"Female mortality among women in Spain under 50"});
+        for q in [
+            "male mortality",
+            "men",
+            "pain",
+            "topic mortality under 5",
+            "topic ---",
+        ] {
+            assert!(
+                indicators(q, std::slice::from_ref(&sample))
+                    .unwrap()
+                    .is_empty(),
+                "{q}"
+            );
+        }
+        assert_eq!(indicators("WOMEN, mortality", &[sample]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn indicator_codes_are_unique_across_the_whole_page() {
+        let a = json!({"IndicatorCode":"TEST_1", "IndicatorName":"Life expectancy (years)"});
+        let b = json!({"IndicatorCode":"test_1", "IndicatorName":"Life expectancy (months)"});
+        assert!(indicators("topic years", &[a, b]).is_none());
+    }
+
+    #[test]
+    fn indicator_units_survive_display_truncation() {
+        let title = format!("{} (months)", "Life expectancy ".repeat(30));
+        let row = json!({"IndicatorCode":"TEST_1", "IndicatorName":title});
+        let hits = indicators("months", &[row]).unwrap();
+        assert_eq!(hits[0].meta["indicator_name"], title);
+    }
+
+    #[test]
     fn validate_complete_index_even_after_an_exact_code() {
         let a = json!({"IndicatorCode":"DTP3","IndicatorName":"DTP3 coverage"});
         let b = json!({"IndicatorCode":"DTP3_2","IndicatorName":"Regional DTP3 coverage"});
@@ -603,6 +658,10 @@ mod tests {
                 "{size}/{total}"
             );
         }
+        for link in [json!(false), json!({}), json!(""), json!("  ")] {
+            let page = json!({"value": (1..=25).map(row).collect::<Vec<_>>(), "@odata.count":26, "@odata.nextLink":link});
+            assert!(parse(WHO, "abc CAN 2019", page.to_string().as_bytes()).is_none());
+        }
         let mut other = row(77);
         other["Value"] = json!("84");
         assert!(lookup(vec![row(77), other], json!(2)).is_none());
@@ -646,6 +705,13 @@ mod tests {
             "abc CA 2019",
             "abc 2019",
             "abc CAN 201x",
+            "abc CAN ２０１９",
+            "abc CAN ----",
+            "abc CAN YYYY",
+            "abc CAN - 2019",
+            "abc 2019 CAN",
+            "abc C AN 2019",
+            "abc CAN USA 2019",
             "abc CAN -19",
             "abc CAN xx19",
             "abc CAN 2019 extra",
@@ -715,6 +781,10 @@ mod tests {
         other["MolecularFormula"] = json!("CO2");
         other["InChIKey"] = json!("CURLTUGMZLYLDI-UHFFFAOYSA-N");
         assert!(lookup("water", vec![row(962), other]).is_none());
+        assert_eq!(
+            lookup("water", vec![row(962)]).unwrap()[0].meta["candidate"],
+            true
+        );
         let hits = lookup("water", vec![row(962), row(963)]).unwrap();
         assert_eq!(hits.len(), 2);
         assert!(hits.iter().all(|h| h.meta["candidate"] == true));

@@ -2387,6 +2387,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn health_transport_does_not_follow_redirects() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let initial = Arc::new(AtomicUsize::new(0));
+        let followed = Arc::new(AtomicUsize::new(0));
+        let (a, b) = (initial.clone(), followed.clone());
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/start", server.local_addr().unwrap());
+        let app = axum::Router::new()
+            .route(
+                "/start",
+                axum::routing::get(move || async move {
+                    a.fetch_add(1, Ordering::SeqCst);
+                    axum::response::Redirect::temporary("/destination")
+                }),
+            )
+            .route(
+                "/destination",
+                axum::routing::get(move || async move {
+                    b.fetch_add(1, Ordering::SeqCst);
+                    "unexpected"
+                }),
+            );
+        let task = tokio::spawn(async move { axum::serve(server, app).await.unwrap() });
+        for source in ["builtin:who", "builtin:cdc", "builtin:pubchem"] {
+            let mut net = Config::default().network;
+            net.max_redirects = 5;
+            net.allow_private_urls = true;
+            reference_limits(source, &mut net);
+            assert!(!net.allow_private_urls);
+            // Permit only the test fixture to use loopback.
+            net.allow_private_urls = true;
+            let client = build_client_with_privacy(&net, None, false).unwrap();
+            let result = discovery::search_with_index(None, source, "water", 1, async |_| {
+                crate::http::fetch_bounded(&client, &url, &net, None).await
+            })
+            .await;
+            assert!(matches!(
+                result,
+                Err(crate::error::LssError::Upstream { .. })
+            ));
+            assert_eq!(initial.swap(0, Ordering::SeqCst), 1);
+            assert_eq!(followed.load(Ordering::SeqCst), 0);
+        }
+        task.abort();
+    }
+
+    #[tokio::test]
     async fn hub_files_require_a_single_bounded_request() {
         let mut cfg = Config::default();
         let source = discovery::hub::FILES;
