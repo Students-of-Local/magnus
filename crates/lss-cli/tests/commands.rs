@@ -1337,3 +1337,50 @@ os.execv(sys.argv[1],[sys.argv[1],"local","similar"])
         assert!(err["error"].is_string() && err.get("hits").is_none());
     }
 }
+
+#[test]
+fn saved_evidence_is_searchable_outside_the_checkout() {
+    struct Fixture(std::path::PathBuf);
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0.join("snapshot.db"));
+            let _ = std::fs::remove_dir(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("evidence-index-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    let _cleanup = Fixture(dir.clone());
+    let run = |bin: &str, args: &[&str], input: &[u8]| {
+        let mut cmd = Command::new(bin);
+        #[cfg(windows)]
+        cmd.env("LSS_LOCAL_PYTHON", "python");
+        let mut child = cmd
+            .current_dir(&dir)
+            .args(["local", "evidence", "--db", "snapshot.db"])
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let doc = br#"{"citations":[{"origin":"page","title":"Manual","url":"https://example.org/page","passage":"flanged collar"}]}"#;
+    let saved = run(MS, &["add", "manual"], doc);
+    let failed = run(LSS, &["add", "manual"], b"private-marker");
+    let found = run(LSS, &["search-many", "--phrase"], br#"["flanged collar"]"#);
+    assert!(saved.status.success(), "{saved:?}");
+    assert!(!failed.status.success() && failed.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&failed.stderr).contains("private-marker"));
+    assert!(found.status.success(), "{found:?}");
+    let receipt: Value = serde_json::from_slice(&saved.stdout).unwrap();
+    let response: Value = serde_json::from_slice(&found.stdout).unwrap();
+    let hit = &response["hits"][0];
+    assert_eq!(hit["locator"], "/citations/0");
+    assert_eq!(hit["origin"], "page");
+    use sha2::{Digest, Sha256};
+    let expected = hex::encode(Sha256::digest(doc));
+    assert_eq!(hit["input_sha256"], expected);
+    assert_eq!(receipt["input_sha256"], expected);
+}

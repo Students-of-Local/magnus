@@ -208,6 +208,30 @@ The first hit points to rows 1 and 2 with a score of 8,181 basis points (81.81%)
 - Allow 8 KiB for the request and 1 MiB per row including line endings, 256 MiB and 250,000 rows overall. Normalized UTF-8 text may use 64 KiB per passage and 48 MiB in total. The index allows 1.5 million unique sequences and 32 million set entries across representatives.
 - Dense collections can exceed 50 million posting visits or one billion set entries charged across scored pairs. Raise the threshold for a stricter search or narrow the input. Separate scans miss pairs across batches. No partial counts are returned on failure.
 
+### Search by meaning offline
+
+Use `ms local semantic` to find passages that answer a question using different words. Ask several questions together so each passage only needs one scan. Use `local similar` to compare wording between records.
+
+On Unix, use a trusted Python 3.11+ environment with NumPy, ONNX Runtime CPU and `tokenizers==0.22.2`. Set `LSS_MEDIA_PYTHON` to its absolute Python executable. Run `ms local semantic models` for the two pinned [MiniLM](https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/tree/1110a243fdf4706b3f48f1d95db1a4f5529b4d41) file URLs and SHA-256 values. Save both files under the listed names in a trusted directory and set `LSS_MODEL_DIR` to its absolute path. Use regular files. The command verifies their bytes before loading them. It never downloads a model or sends your questions and records to a service.
+
+```bash
+ms local semantic <<'ROWS'
+{"queries":["Who paid to fix the bridge?","When does the last weekend train leave?"],"text":"/data/description","limit":1}
+{"data":{"description":"The bridge inspector announced the repairs would take three weeks."}}
+{"data":{"description":"The municipality funded restoration of the damaged bridge."}}
+{"data":{"description":"The final train departs at midnight on weekends."}}
+ROWS
+```
+
+Expect row 2 for question 1 and row 3 for question 2. Keep the original JSONL in order. Both question and data row numbers start at 1. Each hit gives its strongest passage as a zero-based `start` (inclusive) and `end` (exclusive) in unpadded WordPiece tokens before adding special tokens. Read the indicated record before citing it. Scores are cosine similarities rounded to six decimals. Even unrelated data can have a highest score. This English model can miss negation, exact numbers and names.
+
+For harder questions, use the default five hits. Include both the question and a second phrasing that a record keeper might use. For example, pair "Where are old ship passenger lists kept?" with "archives of historical vessel manifests". Compare the two ranked lists and check the evidence in the original rows. A near match may say the opposite.
+
+- Pipe a request and JSONL objects through blocking stdin. Select a string with a JSON Pointer. Send 1 to 16 questions of 1 to 126 content tokens each. Avoid control characters in queries and pointers. Request 1 to 10 rows per question (default 5). Ties favor earlier rows, then earlier starts, then longer windows. Output omits text and vectors. No index is saved.
+- A scan covers the whole passage in windows of 126 tokens with 32 tokens of overlap. Add `"sentences":true` for facts buried in longer records. This also scores shorter spans of 5 to 126 tokens split at periods, question marks and exclamation marks. Each distinct sentence per row counts against the same window budget even if it matches a sliding window. Omit this option for larger collections. A row can appear only once per question.
+- Check `partial` even on exit 0. `skipped` counts missing, non-string and tokenless selections. `partial_rows` counts input records flagged `partial: true`. Exit 2 reports an error without results on malformed input, duplicate keys, no usable text, model failure or exceeded limits.
+- Allow 32 KiB for the request, 1 MiB per row including line endings, 16 KiB per selected UTF-8 string, 64 MiB of data, 50,000 rows and 50,000 scored windows. Split larger collections and preserve the source row offsets.
+
 ### Which items still need evidence?
 
 A collection can have 300 rows and still miss a model or year. Give `ms local coverage` a manifest of expected values. Each value goes on its own line before the data, encoded as a JSON string or integer. Use the exact type in the records. CSV and TSV cells are strings.

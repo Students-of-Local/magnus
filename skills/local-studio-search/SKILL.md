@@ -54,6 +54,8 @@ For a private [coverage check](../../docs/datasets.md#check-dataset-gaps-offline
 
 For [repeated examples](../../docs/datasets.md#find-repeated-examples-under-different-ids), pipe {"identity":"/id","content":["/question","/choices"],"label":"/answer","split":"/part"} and the rows to ms local coverage. Inspect content.duplicate_rows, cross_split and conflicting_labels before changing data. Unique IDs alone can miss repeated examples.
 
+For [offline meaning search](../../docs/datasets.md#search-by-meaning-offline), pipe `{"queries":["Who paid for the repairs?"],"text":"/passage"}` then JSONL to `ms local semantic` on Unix. Get the optional model pins with `ms local semantic models`. Batch up to 16 questions. Add `"sentences":true` to locate a short answer in long records at a higher window cost. For hard cases, add a query phrased like the source and inspect several hits from both lists. Check `partial` and verify each one-based source row before citing it. A top score alone cannot establish a match.
+
 For [light edits](../../docs/datasets.md#find-lightly-edited-passages), pipe `{"text":"/passage","threshold":80}` then the ordered JSONL to `ms local similar`. Check `partial` and `omitted` even on exit 0. Read the indicated rows before treating similar wording as a duplicate.
 
 To check [expected IDs or label quotas](../../docs/datasets.md#which-items-still-need-evidence), add `"manifest":{"rows":3,"field":"/data/model","minimum":2}` to the `ms local coverage` request. Pipe three distinct JSON strings or integers, one per line, before the records. Use missing and underfilled manifest line numbers to target follow-up searches. Keep the original list private.
@@ -109,7 +111,9 @@ For cached shards, pipe a JSON line like `{"kind":"snapshot","root":"./snapshot"
 
 For [public trial exports](../../README.md#search-public-drug-trial-records-by-lead-sponsor), use `scripts/lss-evidence --db records.db import snapshot1 --format trials` on stdin. In `search-stream` send `{"source":"trials","lead_sponsor":true,"query":"Novartis"}` for sponsor names only. Keep the NCT link, batch, input hash, field pointer and dates together. A registration is not a result. Never send a private link to an archive.
 
-Use `lss files ./docs "events" --limit 3 --json` for filenames. For indexed content use `python3 -I scripts/lss-evidence --db evidence.db search "terms" --limit 4` with an existing approved index. Check timestamps and scope. Never assume a local copy is current.
+For [saved research and answers](../../README.md#find-a-passage-and-keep-its-source), run `ms local evidence --db evidence.db add run1 < saved.json` only for approved non-sensitive inputs in a private directory. The index is unencrypted. Use `search "terms" --origin page` for direct passages. Check skipped pages, coverage, warnings and `more`. Match the input hash and JSON Pointer to the saved record before quoting. Keep snippets and archived copies distinct.
+
+Use `lss files ./docs "events" --limit 3 --json` for filenames. For indexed content use `ms local evidence --db evidence.db search "terms" --limit 4` with an existing approved index. Check timestamps and scope. Never assume a local copy is current.
 
 [Inspect public attention](../../docs/local.md#inspect-public-attention-offline) with `ms local attention`. Cite observations, distinguish counter snapshots from acts, and investigate low-attention results independently. Never turn link reciprocity or popularity into an identity or quality score.
 

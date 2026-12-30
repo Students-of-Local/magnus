@@ -1099,7 +1099,30 @@ An agent skill lives at [skills/local-studio-search/SKILL.md](skills/local-studi
 
 To [count mentions of a product or business](docs/mentions.md), pipe approved search pages, Reddit threads or scoped YouTube video and comment exports into `ms local mentions`. Check the sample warnings even when there are no matches. Text stays out of the report unless you request `--export`.
 
-The optional `scripts/lss-evidence` companion uses Python 3.11+ with SQLite FTS5 (3.35+). Give it an LSS JSON response on standard input. It never scans folders or calls a provider. Keep this private, unencrypted index in a directory only you control. Only import public, non-sensitive material. Common credential fields and inline links are stripped, but arbitrary secrets in prose cannot be detected reliably.
+Use `ms local evidence` or `lss local evidence` with Python 3.11+ and SQLite 3.35+ with FTS5. The same tool is available from a checkout as `scripts/lss-evidence`. It reads the file you pipe in and never contacts a provider. Keep the **unencrypted** database and source files in a private directory. Import only approved, non-sensitive material. The indexer removes common credential fields and inline links but cannot detect arbitrary secrets in prose.
+
+### Find a passage and keep its source
+
+Save the JSON from `ms research` or `ms answer` as you work. To try the entire offline path on Unix, start in a fresh directory with this small manual. Replace the sample with your saved response for a real search.
+
+```bash
+set -euo pipefail
+umask 077
+mkdir study
+cd ./study
+cat > manual.json <<'JSON'
+{"hits":[{"title":"Service manual","url":"https://example.org/manual","snippet":"Overview"}],"crawled_pages":[{"title":"Service manual","final_url":"https://example.org/manual","status":200,"used_archive_fallback":false,"markdown":"Appendix 14 covers the flanged collar."}]}
+JSON
+ms local evidence --db evidence.db add manual < manual.json
+ms local evidence --db evidence.db search "flanged collar" --phrase --origin page > found.json
+ms collect passages.jsonl --source manuals --rows /hits --expect 1 < found.json
+```
+
+The match points to `/crawled_pages/0`, the first page in `manual.json`. Keep the original file. Compare its SHA-256 with `input_sha256` and use the JSON Pointer in `locator` to check the exact record. The excerpt highlights search terms and may be shortened or cleaned. Check `more` before treating an export as complete. The [dataset receipt](docs/datasets.md) covers the search output, while each row retains its original file digest.
+
+Research indexes both snippets and nonempty successful pages. If present, a research hit’s `origin` must be `search_snippet`. A page’s `origin` must agree with `used_archive_fallback` (`archive` when true, `page` otherwise). A conflict rejects the entire update and preserves the previous batch. Check `skipped_pages` for empty pages and HTTP errors, then review the original coverage and diagnostics for failures. Answer searches match only passage text. Citation titles are for display, and the generated summary stays out of the index. Use `--origin page`, `archive`, `search_snippet` or `unknown` to filter these two formats before ranking. Review `injection_warning_count` and check the original even when the count is zero. Origin labels come from the input. Neither labels nor hashes establish accuracy or independence. For several queries in one process, pipe a JSON array to `search-many`.
+
+### Search other saved responses
 
 ```sh
 scripts/lss-evidence --db evidence.db add lesson < transcript.json
@@ -1108,7 +1131,7 @@ scripts/lss-evidence --db evidence.db search "motor noise" --phrase --limit 3
 scripts/lss-evidence --db evidence.db search "motor" --source reddit
 ```
 
-Supported inputs are search hits, YouTube transcript cues, Reddit threads with comments and successful web scrapes. The importer accepts common video and thread links and simple web paths. It rejects unsupported URLs, including general web queries and fragments. A batch name identifies the input you want to refresh. Importing a valid empty result clears that batch. A malformed input leaves the old batch searchable. Limits are 8 MiB and 20,000 rows per input. A query matches all literal words within one record or cue. Use `--phrase` for consecutive words. Results include a locator and a short excerpt. Check the original passage before citing it. Each search returns at most 16 KiB. Run `python3 -B scripts/check-evidence.py` for offline regression tests.
+Other inputs include search hits, YouTube transcript cues, Reddit threads with comments and successful web scrapes. The importer accepts common video and thread links and simple web paths. It rejects unsupported URLs, including general web queries and fragments. A batch name identifies the input you want to refresh. Importing a valid empty result, including a dossier with no hits and only skipped pages, clears that batch. Use a different batch name to retain each snapshot. A malformed input leaves the old batch searchable. Limits are 8 MiB and 20,000 rows per input. A query matches all literal words within one record or cue. Use `--phrase` for consecutive words. Results include a locator and a short excerpt. Check the original passage before citing it. Each search returns at most 16 KiB. Run `python3 -B scripts/check-evidence.py` for offline regression tests.
 
 ### Run several searches against one snapshot
 
