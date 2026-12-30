@@ -107,7 +107,9 @@ For a [CSV or TSV export](../../docs/datasets.md#search-an-export-without-an-ind
 
 For [public trial exports](../../README.md#search-public-drug-trial-records-by-lead-sponsor), use `scripts/lss-evidence --db records.db import snapshot1 --format trials` on stdin. In `search-stream` send `{"source":"trials","lead_sponsor":true,"query":"Novartis"}` for sponsor names only. Keep the NCT link, batch, input hash, field pointer and dates together. A registration is not a result. Never send a private link to an archive.
 
-Use `lss files ./docs "events" --limit 3 --json` for filenames. For indexed content use `python3 -I scripts/lss-evidence --db evidence.db search "terms" --limit 4` with an existing approved index. Check timestamps and scope. Never assume a local copy is current.
+For [saved research and answers](../../README.md#find-a-passage-and-keep-its-source), run `ms local evidence --db evidence.db add run1 < saved.json` only for approved non-sensitive inputs in a private directory. The index is unencrypted. Use `search "terms" --origin page` for direct passages. Check skipped pages, coverage, warnings and `more`. Match the input hash and JSON Pointer to the saved record before quoting. Keep snippets and archived copies distinct.
+
+Use `lss files ./docs "events" --limit 3 --json` for filenames. For indexed content use `ms local evidence --db evidence.db search "terms" --limit 4` with an existing approved index. Check timestamps and scope. Never assume a local copy is current.
 
 [Inspect public attention](../../docs/local.md#inspect-public-attention-offline) with `ms local attention`. Cite observations, distinguish counter snapshots from acts, and investigate low-attention results independently. Never turn link reciprocity or popularity into an identity or quality score.
 
