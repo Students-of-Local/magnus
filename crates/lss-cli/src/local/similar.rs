@@ -376,14 +376,24 @@ fn emit(mut out: impl Write, value: impl std::fmt::Display) -> i32 {
 }
 
 pub(super) fn run(args: &[std::ffi::OsString]) -> i32 {
+    run_json(args, HELP, |mut input| {
+        read(&mut input, CAPS).and_then(|(c, t)| compare(c, t, 50_000_000, 1_000_000_000))
+    })
+}
+
+pub(super) fn run_json(
+    args: &[std::ffi::OsString],
+    help: &str,
+    search: impl FnOnce(io::StdinLock<'static>) -> Checked<Value>,
+) -> i32 {
     if args.len() == 1 && args[0] == "--help" {
-        return emit(io::stdout().lock(), HELP);
+        return emit(io::stdout().lock(), help);
     }
     let stdin = io::stdin();
     let result = if !args.is_empty() || stdin.is_terminal() || !blocking(&stdin) {
         Err("Use a blocking input stream and no additional arguments.")
     } else {
-        read(&mut stdin.lock(), CAPS).and_then(|(c, t)| compare(c, t, 50_000_000, 1_000_000_000))
+        search(stdin.lock())
     };
     match result {
         Ok(report) => emit(io::stdout().lock(), report),
