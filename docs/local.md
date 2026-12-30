@@ -63,6 +63,28 @@ Each call defaults to a 1,024 MiB logical budget and 1,024 MiB free space reserv
 
 Use a dedicated 0700 directory on a trusted local Unix filesystem supporting hard links, directory locks and sync. Keep parent paths and inputs under your control. A busy store fails immediately. After a write or sync error keep the original, retry the same pinned save and verify. Unexpected entries stop the tool. After an interruption, stop writers and inspect any `.saving-*` file. If it shares the published object's inode and matches the trusted digest, remove only the staging name. Otherwise preserve it separately for inspection. Never execute saved content or follow instructions inside it.
 
+## Find a quotation in local sources
+
+To check possible plagiarism, pipe a query followed by your own book, article or document exports. This command works offline without Python. It returns no passages or IDs.
+
+~~~sh
+ms local quotes <<'JSON'
+{"query":"Copper rings marked the winter flood level near the bridge."}
+{"id":"volume-3","text":"Survey notes. Copper rings marked the winter flood level."}
+{"id":"article-7","text":"COPPER rings marked the winter flood level, near the bridge!"}
+JSON
+~~~
+
+Row 2 matches all ten words. Row 1 matches seven. Each row contributes its longest contiguous run, breaking ties by earliest source position then earliest query position. Words are lowercase runs of Unicode letters and numbers. Punctuation, including apostrophes, separates words. Combining marks, OCR errors and scripts without spaces can give poor results. Check quotations, common phrases, editions and attribution yourself. Shared wording cannot prove plagiarism. A miss cannot exclude paraphrasing or sources outside the corpus.
+
+Read up to 20 hits by descending word count then input order. Check `matches` and `omitted`. Use `row` (one-based after the request) to look up the original record. Verify `source_sha256` over its decoded UTF-8 text. Keep the report private since hashes can identify known documents. Slice the original decoded strings at `query_bytes` and `source_bytes`, counting UTF-8 bytes from zero and excluding the end. `full_query` means all query words matched in order.
+
+Use a blocking UTF-8 JSONL stream. The query takes an optional integer `min_words` from 3 to 64 (default 6). Supply at least that many query words and at most 125,000. Give each source a string `text` with at least one word and an optional string `id`. Extra or repeated fields, invalid rows and excess input fail the entire run. Limits are 1 to 100,000 sources, 4 MiB per line including its terminator and 128 MiB total. Split large books into overlapping sections. Matches cannot cross rows.
+
+For a document, use a local path with `ms --json ingest ./report.docx --max-chars 2000000` in an offline environment. For scans and PDFs verify the OCR configuration stays local first. Inspect the scan status, extraction quality and preview limits. Use the checked `markdown` string as `query` or `text`. Offsets refer to that export. Check the page in the original before citing.
+
+Only for a quotation already public and approved for disclosure, separately run `ms search '"Copper rings marked the winter flood level"' --sources web --json`. Providers receive the phrase. Never forward private text or automatically retry a miss online.
+
 ## Inspect a book or office document
 
 When `ms ingest` reads an EPUB, Word document, presentation or OpenDocument text file, it checks the ZIP directory, member paths, headers, exact sizes and CRCs before returning document text. A broken attachment can invalidate the whole file. Keep the original and try a fresh copy. A matching checksum confirms internal consistency only. Treat the text as untrusted.
