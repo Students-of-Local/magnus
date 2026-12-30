@@ -545,15 +545,23 @@ Check the version in the link. The PDF must appear in the publisher feed for tha
 
 ## Trace a Hugging Face repository to a paper and back
 
-Try compact search with `{"kind":"hf_models","query":"LiquidAI/LFM3-1.7B"}`. Check `papers` against the repository card and the paper. To look for other artifacts, copy the number from an abstract link into `{"kind":"hf_datasets","query":"arxiv:2406.17557"}`. Use `hf_spaces` for demos.
+Try compact search with `{"kind":"hf_models","query":"LiquidAI/LFM3-1.7B"}`. Check `papers` against the repository card and the paper. To find related datasets, paste the paper link into `{"kind":"hf_datasets","query":"https://arxiv.org/abs/2406.17557"}`. Use `hf_spaces` for demos.
 
 ```sh
 lss search --sources builtin:hf:models --json -- "LiquidAI/LFM3-1.7B"
-lss search --sources builtin:hf:datasets --json -- "arxiv:2406.17557"
+lss search --sources builtin:hf:datasets --json -- "https://arxiv.org/pdf/2406.17557v1.pdf"
 lss search --sources builtin:hf:spaces --json -- "openai/whisper"
 ```
 
-Each search asks the public [Hub API](https://huggingface.co/docs/hub/api) for up to 30 repositories. Exact IDs and then matching repository names come first in that sample. For a paper query, LSS checks the exact tag and puts that link first among up to three distinct paper links. Use a lowercase `arxiv:` prefix and a modern ID without a version suffix. A tag can refer to prior work. Check authorship, results and license separately.
+Each search asks the public [Hub API](https://huggingface.co/docs/hub/api) for up to 30 repositories. Exact IDs and then matching repository names come first in that sample. For a paper query, LSS checks the exact tag and puts that link first among up to three distinct paper links. Use a tag such as `arxiv:2406.17557` or a clean `https://arxiv.org/abs/` or `https://arxiv.org/pdf/` link with a modern ID. Remove query strings and fragments. A versioned link searches the whole paper’s tag. It cannot confirm which revision a repository used. A tag can refer to prior work. Check authorship, results and license separately.
+
+To keep a [local collection](docs/datasets.md#collect-research-records) of candidate datasets, save the complete hits so the paper links, repository URLs and available license and access fields stay together.
+
+```bash
+set -o pipefail
+ms search --no-cache --sources builtin:hf:datasets --json -- "https://arxiv.org/abs/2107.03374" |
+  ms collect paper-datasets.jsonl --source hf --rows /hits
+```
 
 The CLI returns links and access in `meta`. An unknown access value means the Hub did not specify gating. Dates refer to repository creation. Plain search only fetches metadata. It never opens a Space, runs code or downloads weights.
 
