@@ -57,6 +57,8 @@ pub enum Tool {
     Readings,
     /// Find similar passages in offline JSONL. Pipe a text pointer and threshold (50 to 100, default 80), then records.
     Similar,
+    /// Rank JSONL passages for piped questions offline on Unix. Use semantic models for pins.
+    Semantic,
     /// Filter CSV or TSV by column. Pipe a JSON request line followed by the table.
     Table,
     /// Offline session summaries. Pipe JSONL to index DB or one JSON search to find DB.
@@ -104,6 +106,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         Tool::Attention => return attention::run(args),
         Tool::Quotes => return quotes::run(args),
         Tool::Similar => return similar::run(args),
+        Tool::Semantic => include_str!("local/semantic.py"),
         Tool::Board => include_str!("../../../scripts/lss-board"),
         Tool::Book => include_str!("../../../scripts/lss-figures"),
         // Load the book tool as a module for its bounded file reader and SIFT features.
@@ -180,7 +183,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
             include_str!("local/archive.py")
         ),
     };
-    let runtime = matches!(tool, Tool::Events | Tool::Math)
+    let runtime = matches!(tool, Tool::Events | Tool::Math | Tool::Semantic)
         .then(|| std::env::var_os("LSS_MEDIA_PYTHON"))
         .flatten()
         .or_else(|| std::env::var_os("LSS_LOCAL_PYTHON"))
@@ -201,7 +204,10 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     } else {
         program
     };
-    if matches!(tool, Tool::Coverage | Tool::Feedback | Tool::Evidence) {
+    if matches!(
+        tool,
+        Tool::Coverage | Tool::Feedback | Tool::Evidence | Tool::Semantic
+    ) {
         cmd.arg("-B");
     }
     cmd.args([
@@ -231,6 +237,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
                 | Tool::Dataset
                 | Tool::Coverage
                 | Tool::Feedback
+                | Tool::Semantic
                 | Tool::Table
         ) {
             Stdio::inherit()

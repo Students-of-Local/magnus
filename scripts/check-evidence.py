@@ -1543,5 +1543,180 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
         self.cli("add", "long", doc={"hits": [dict(data[0], snippet="a-" * 500000)]})
 
 
+class Semantic(unittest.TestCase):
+    script = Path(__file__).resolve().parents[1]/"crates/lss-cli/src/local/semantic.py"
+    request = {"queries": ["repair", "night"], "text": "/a~1b/~0/0", "limit": 2}
+
+    class Fake:
+        def tokens(self, text):
+            return [1012 if t == "." else t for t in text.replace("x", "x ").split()]
+
+        def scorer(self, queries):
+            return lambda batch: [[float(q[0] in ids) for q in queries] for ids in batch]
+
+    @classmethod
+    def setUpClass(cls):
+        import runpy
+        cls.module = runpy.run_path(str(cls.script))
+
+    def scan(self, rows, req=None):
+        import io
+        stream = io.BytesIO(json.dumps(req or self.request).encode()+b"\n"+rows)
+        return self.module["search"](stream, self.Fake)
+
+    def test_sentence_ranges_and_overlap(self):
+        spans = self.module["spans"]
+        ids = list(range(126))+[1012, 55, 56, 57, 58, 999]
+        self.assertEqual(list(spans(ids, False)), [(0, ids[:126]), (94, ids[94:])])
+        self.assertEqual(list(spans(ids, True)), [(0, ids[:126]), (94, ids[94:]), (127, tuple(ids[127:]))])
+        self.assertEqual(list(spans(ids[:126], True)), [(0, ids[:126])])
+
+        # A distinct sentence is a separate budget unit even if it coincides with a full window.
+        self.assertEqual(len(list(spans([1]*125+[1012, 2], True))), 3)
+
+    def test_sentence_budget(self):
+        pair = b'{"a/b":{"~":["a b c d . a b c e ."]}}\n'
+        single = b'{"a/b":{"~":["a"]}}\n'
+        on = self.request | dict(sentences=True)
+        self.assertEqual(self.scan(pair*16667)["windows"], 16667)
+        self.assertEqual(self.scan(pair*16667, self.request | dict(sentences=False))["windows"], 16667)
+        self.assertEqual(self.scan(pair*16666+single*2, on)["windows"], 50000)
+        with self.assertRaises(self.module["Invalid"]):
+            self.scan(pair*16667, on)
+        self.assertEqual(self.scan(single*50000)["rows"], 50000)
+        with self.assertRaises(self.module["Invalid"]):
+            self.scan(single*50000+b'{}')
+
+    def test_input_bounds(self):
+        import io
+        req = json.dumps(self.request).encode()
+        valid = b'{"a/b":{"~":["'+b'a'*16384+b'"]}}'
+        padded = valid.ljust((1 << 20)-1)+b"\n"
+        search = self.module["search"]
+        self.assertEqual(search(io.BytesIO(req.ljust(32767)+b"\n"+padded), self.Fake)["rows"], 1)
+        with self.assertRaises(self.module["Invalid"]):
+            search(io.BytesIO(req.ljust(32768)+b"\n"+valid), self.Fake)
+        with self.assertRaises(self.module["Invalid"]):
+            self.scan(b" "+padded)
+        class Rows:
+            def __init__(self, extra):
+                self.lines = iter([req+b"\n"]+[padded]*64+extra)
+            def readline(self, _):
+                return next(self.lines, b"")
+        self.assertEqual(search(Rows([]), self.Fake)["rows"], 64)
+        with self.assertRaises(self.module["Invalid"]):
+            search(Rows([b"{}"]), self.Fake)
+
+    def test_rounded_ties(self):
+        import io
+        class Almost(self.Fake):
+            def scorer(self, queries):
+                return lambda batch: [[0.4512341 if ids[0] == "a" else 0.4512344] for ids in batch]
+        data = b'{"queries":["q"],"text":"/s"}\n{"s":"a '+b'x'*127+b'"}\n{"s":"b"}'
+        hits = self.module["search"](io.BytesIO(data), Almost)["results"][0]["hits"]
+        self.assertEqual([hit["row"] for hit in hits], [1, 2])
+        self.assertEqual(hits[0], dict(row=1, start=0, end=126, score=0.451234))
+
+    def test_stream_order_and_overlapping_tail(self):
+        # A row straddles two scoring blocks. A repeated hit must not crowd out another row.
+        docs = ["repair", "x"*12100+"night", "repair", "night"]
+        rows = b"".join(json.dumps({"a/b": {"~": [s]}}).encode()+b"\n" for s in docs)
+        r = self.scan(rows)
+        self.assertFalse(r["partial"])
+        self.assertGreater(r["windows"], 128)
+        first, second = r["results"]
+        self.assertEqual([[h["row"] for h in q["hits"]] for q in (first, second)], [[1, 3], [2, 4]])
+        self.assertEqual(second["hits"][0]["end"], 12101)
+        self.assertNotIn("repair", json.dumps(r))
+        self.assertEqual(self.scan(rows+b'{"partial":true}')["partial_rows"], 1)
+        skipped = self.scan(rows+b'{}\n{"a/b":{"~":[1]}}\n{"a/b":{"~":[" "]}}')
+        self.assertEqual(skipped["skipped"], 3)
+        self.assertTrue(skipped["partial"])
+
+    def test_private_invalid_input(self):
+        valid = b'{"a/b":{"~":["PRIVATE"]}}\n'
+        for tail in (b'{} garbage', b'{"a":1,"\\u0061":2}', b'\xff', b'{"n":1e999}',
+                     b'{"v":"'+b'x'*(1 << 20)+b'"}', b'{"a/b":{"~":["'+b'x'*16385+b'"]}}'):
+            with self.assertRaises((self.module["Invalid"], ValueError)):
+                self.scan(valid+tail)
+        for update in (dict(limit=True), dict(limit=11), dict(text="a"), dict(text="/~9"),
+                       dict(queries=[" "]), dict(queries=["x"]*17), dict(queries=["x "*127]),
+                       dict(extra="PRIVATE"), dict(text="/a~1b/~0/00")):
+            with self.assertRaises((self.module["Invalid"], ValueError)):
+                self.scan(valid, self.request | update)
+
+    def test_controls_before_loading(self):
+        import io
+        for update in (dict(sentences=1), dict(text="/~9"), dict(text="/a\x00"), dict(queries=["a\x00b"])):
+            data = json.dumps(self.request | update).encode()+b"\n{}"
+            with self.assertRaises(self.module["Invalid"]):
+                self.module["search"](io.BytesIO(data), lambda: self.fail("loaded model"))
+
+    def test_runtime_version(self):
+        from types import SimpleNamespace
+        module = SimpleNamespace(__version__="0.22.2", Tokenizer=SimpleNamespace(from_buffer=bytes))
+        load = self.module["load_tokenizer"]
+        self.assertEqual(load(module, b"test"), b"test")
+        module.__version__ = "0.22.1"
+        with self.assertRaises(self.module["Invalid"]):
+            load(module, b"test")
+
+    @unittest.skipUnless(os.name == "posix", "Unix model inputs")
+    def test_pinned_assets_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            env = dict(os.environ, LSS_MODEL_DIR=root)
+            cmd = [sys.executable, "-IB", self.script]
+            pins = json.loads(subprocess.check_output([*cmd, "models"], env=env))
+            name = "minilm-tokenizer.json"
+            target = Path(root)/name
+            import hashlib
+            self.module["MODELS"]["small"] = dict(bytes=4, sha256=hashlib.sha256(b"test").hexdigest())
+            small = Path(root)/"small"
+            small.write_bytes(b"test")
+            asset = self.module["asset"]
+            self.assertEqual(asset(Path(root), "small"), b"test")
+            small.write_bytes(b"best")
+            with self.assertRaises(self.module["Invalid"]):
+                asset(Path(root), "small")
+            small.unlink()
+            target.write_bytes(b"test")
+            small.symlink_to(target)
+            with self.assertRaises(OSError):
+                asset(Path(root), "small")
+            target.unlink()
+            for kind in ("corrupt", "fifo", "symlink"):
+                if kind == "corrupt":
+                    target.write_bytes(bytes(pins[name]["bytes"]))
+                elif kind == "fifo":
+                    os.mkfifo(target)
+                else:
+                    target.symlink_to(self.script)
+                p = subprocess.run(cmd, env=env, input=json.dumps(self.request).encode()+b'\n{"PRIVATE":1}',
+                                   capture_output=True, timeout=5)
+                self.assertEqual(p.returncode, 2)
+                self.assertEqual(list(json.loads(p.stdout)), ["error"])
+                self.assertNotIn(b"PRIVATE", p.stdout+p.stderr)
+                self.assertNotIn(os.fsencode(root), p.stdout+p.stderr)
+                target.unlink()
+
+
+    if os.getenv("LSS_TEST_SEMANTIC_BIN"):
+        def test_real_paraphrases_and_late_evidence(self):
+            queries = ["Who paid to fix the bridge?", "How do I extend a book loan online?"]
+            rows = ["The municipality funded restoration of the damaged bridge.",
+                    "The bridge inspector announced the repairs would take three weeks.",
+                    "A library card is valid for two years. "*80 +
+                    "Overdue books can be renewed on the website by signing into your account.",
+                    "Use your account online to reserve a seat in the reading room."]
+            data = [dict(queries=queries, text="/t", limit=1, sentences=True)] + [dict(t=t) for t in rows]
+            response = subprocess.check_output(
+                [os.environ["LSS_TEST_SEMANTIC_BIN"], "local", "semantic"],
+                input="\n".join(map(json.dumps, data)).encode(), timeout=45)
+            first, second = [r["hits"][0] for r in json.loads(response)["results"]]
+            self.assertEqual([first["row"], second["row"]], [1, 3])
+            self.assertEqual((second["start"], second["end"]), (720, 735))
+            self.assertNotIn(b"bridge", response)
+
+
 if __name__ == "__main__":
     unittest.main()

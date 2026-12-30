@@ -54,6 +54,8 @@ For a private [coverage check](../../docs/datasets.md#check-dataset-gaps-offline
 
 For [repeated examples](../../docs/datasets.md#find-repeated-examples-under-different-ids), pipe {"identity":"/id","content":["/question","/choices"],"label":"/answer","split":"/part"} and the rows to ms local coverage. Inspect content.duplicate_rows, cross_split and conflicting_labels before changing data. Unique IDs alone can miss repeated examples.
 
+For [offline meaning search](../../docs/datasets.md#search-by-meaning-offline), pipe `{"queries":["Who paid for the repairs?"],"text":"/passage"}` then JSONL to `ms local semantic` on Unix. Get the optional model pins with `ms local semantic models`. Batch up to 16 questions. Add `"sentences":true` to locate a short answer in long records at a higher window cost. For hard cases, add a query phrased like the source and inspect several hits from both lists. Check `partial` and verify each one-based source row before citing it. A top score alone cannot establish a match.
+
 For [light edits](../../docs/datasets.md#find-lightly-edited-passages), pipe `{"text":"/passage","threshold":80}` then the ordered JSONL to `ms local similar`. Check `partial` and `omitted` even on exit 0. Read the indicated rows before treating similar wording as a duplicate.
 
 To check [expected IDs or label quotas](../../docs/datasets.md#which-items-still-need-evidence), add `"manifest":{"rows":3,"field":"/data/model","minimum":2}` to the `ms local coverage` request. Pipe three distinct JSON strings or integers, one per line, before the records. Use missing and underfilled manifest line numbers to target follow-up searches. Keep the original list private.
