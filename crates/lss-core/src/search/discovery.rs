@@ -6,6 +6,7 @@ pub(super) mod datacite;
 pub(super) mod hub;
 pub(super) mod inventory;
 pub(super) mod licenses;
+mod media;
 pub(super) mod opportunities;
 pub(super) mod phase;
 pub(super) mod pinpoint;
@@ -90,7 +91,7 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         return Err(LssError::InvalidArgument {
             field: "query".into(),
             message:
-                "Use video, image or audio with up to 12 title words, or verify and one Archive ID."
+                "Use video, image or audio with up to 12 title words, verify ID, or files ID followed by image, audio, video, 3d or project."
                     .into(),
         });
     }

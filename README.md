@@ -224,6 +224,22 @@ Copy the identifier after `archive.org/details/` into `verify ID` to read that i
 
 A [Public Domain Mark](https://creativecommons.org/publicdomain/mark/1.0/) records a claim about copyright status. [CC0](https://creativecommons.org/publicdomain/zero/1.0/) is a dedication. Neither proves the uploader had authority or clears each clip, soundtrack, person or jurisdiction. Review the original record and component rights before reuse.
 
+### Find source files for a media dataset
+
+Use full search to inspect one public listing. Choose `image`, `video`, `audio`, `3d` or `project`. A project file can be an editable timeline, layered image, audio session or Blender scene. The filter checks the final extension. It cannot see assets packed inside a ZIP or Parquet shard.
+
+~~~sh
+ms search "image painting" --sources builtin:public_domain --json
+ms search "files clevelandart-1952.235-the-sacrifice-of-isa image" --sources builtin:public_domain --no-cache --json
+ms search "files gov.archives.arc.45017 video" --sources builtin:public_domain --no-cache --json
+ms search "3D models" --sources builtin:hf:datasets --json
+ms search "dataset Twincrate/factory-warehouse-3d-models | media:3d conveyor" --sources builtin:hf:files --json
+~~~
+
+Archive file search takes any public item ID. Run `verify ID` separately before selecting material. An item declaration does not establish rights to a recording, edit or individual file. Keep `meta.item_url` and `meta.reported_source` with the result. A derivative gets `meta.reported_original_url` only when it names a visible original with a recognized media extension in the same listing. This can cross formats. An upload marked original may itself be an edit.
+
+Both routes inspect metadata without downloading files. They reject listings over 10,000 entries and return up to 50 candidates before the search limit. Hidden paths and common archive thumbnails are excluded from media filters. Hugging Face file filters stay local. Use `media:project` to find formats such as PSD, KRA, BLEND, AUP3 and PRPROJ. BLEND also matches `media:3d`.
+
 ## Check standards and review agent resources
 
 Use one publisher catalog at a time. A compact agent can call `search` with `{"kind":"standards","query":"NASA 5001"}`. The other kinds are `skills`, `tools` and `workflows`.
