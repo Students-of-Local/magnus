@@ -1561,6 +1561,13 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             match, absent = send(check, dict(check, quote=quote.lower()))
             self.assertEqual(match["status"], "matched")
             self.assertEqual(match["source"], source)
+            self.assertEqual(set(match), set(absent) | {"start_byte", "end_byte"})
+            self.assertEqual(match["evidence_ref"], refs[0])
+            with closing(sqlite3.connect(self.db)) as db:
+                stored = db.execute("SELECT batch,locator FROM evidence WHERE rowid=?",
+                                    (int(refs[0].split(".")[1]),)).fetchone()
+            for reply in (match, absent):
+                self.assertEqual((reply["batch"], reply["locator"]), stored)
             self.assertEqual(match["end_byte"] - match["start_byte"], len(quote.encode()))
             self.assertEqual(absent["status"], "absent")
             self.assertEqual(set(absent), {"status", "source", "batch", "locator", "evidence_ref", "safety_notice"})
@@ -1573,6 +1580,12 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             self.assertEqual(bad, {"error": "invalid_request"})
         stale = dict(status="stale", safety_notice=match["safety_notice"])
         with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE evidence SET source='csv' WHERE batch='memo'")
+            db.commit()
+            self.assertEqual(send(memo), [stale])
+            db.execute("UPDATE evidence SET source='notes' WHERE batch='memo'")
+            db.commit()
+            self.assertEqual(send(memo)[0]["status"], "matched")
             for field in ("source", "url", "title", "body", "locator", "batch"):
                 original = db.execute(f"SELECT {field} FROM evidence WHERE batch='memo'").fetchone()[0]
                 db.execute(f"UPDATE evidence SET {field}=coalesce({field},'')||'x' WHERE batch='memo'")
