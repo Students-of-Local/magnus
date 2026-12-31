@@ -1535,6 +1535,67 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertEqual(len(self.cli("search", "Eva Oak")["hits"]), 1)
         self.assertFalse(self.cli("search", "Eva Oak", "--near", "50")["hits"])
 
+    def test_stream_refs(self):
+        self.load("notes", "été 🚲 Oak Oak".encode(), "memo")
+        self.load("csv", b"entry\nOak\n", "table")
+        self.load("gedcom", b"0 HEAD\n0 @I9666@ INDI\n1 NAME Oak\n0 TRLR", "tree")
+        self.load("pages", b"Oak", "book")
+        self.load("trials", self.study(), "trial")
+
+        def send(*requests):
+            raw = b"".join(json.dumps(q).encode() + b"\n" for q in requests)
+            proc = subprocess.run([sys.executable, "-I", tool, "--db", self.db, "search-stream"],
+                                  input=raw, capture_output=True, check=True, timeout=10)
+            lines = proc.stdout.splitlines(keepends=True)
+            self.assertEqual(len(lines), len(requests))
+            self.assertTrue(all(len(line) <= 16384 for line in lines))
+            return list(map(json.loads, lines))
+
+        for source in ("notes", "csv", "gedcom", "pages", "trials"):
+            quote = "Étoile" if source == "trials" else "Oak"
+            q = dict(query=quote, source=source)
+            plain, extra = send(q, dict(q, refs=True))
+            refs = [hit.pop("evidence_ref") for hit in extra["hits"]]
+            self.assertEqual(plain, extra)
+            check = dict(evidence_ref=refs[0], quote=quote)
+            match, absent = send(check, dict(check, quote=quote.lower()))
+            self.assertEqual(match["status"], "matched")
+            self.assertEqual(match["source"], source)
+            self.assertEqual(match["end_byte"] - match["start_byte"], len(quote.encode()))
+            self.assertEqual(absent["status"], "absent")
+            self.assertEqual(set(absent), {"status", "source", "batch", "locator", "evidence_ref", "safety_notice"})
+            if source == "notes":
+                self.assertEqual(match["start_byte"], len("été 🚲 ".encode()))
+                memo = check
+        for bad in send(*[dict(check, quote=v) for v in (" ", 3, "\ud800", "x"*481)],
+                        dict(check, query="Oak"), dict(q, refs=1), dict(q, refs=None),
+                        dict(check, evidence_ref="v1.9223372036854775808." + "f"*64)):
+            self.assertEqual(bad, {"error": "invalid_request"})
+        stale = dict(status="stale", safety_notice=match["safety_notice"])
+        with closing(sqlite3.connect(self.db)) as db:
+            for field in ("source", "url", "title", "body", "locator", "batch"):
+                original = db.execute(f"SELECT {field} FROM evidence WHERE batch='memo'").fetchone()[0]
+                db.execute(f"UPDATE evidence SET {field}=coalesce({field},'')||'x' WHERE batch='memo'")
+                db.commit()
+                self.assertEqual(send(memo), [stale])
+                db.execute(f"UPDATE evidence SET {field}=? WHERE batch LIKE 'memo%'", (original,))
+                db.commit()
+                self.assertEqual(send(memo)[0]["status"], "matched")
+            db.execute("DELETE FROM evidence WHERE batch='memo'")
+            db.commit()
+        self.assertEqual(send(memo), [stale])
+        self.load("notes", ("Oak " + "葉"*530 + "\n").encode()*25, "long")
+        q = dict(query="Oak", batch="long", refs=True, order="index", limit=20)
+        seen = []
+        while len(seen) < 25:
+            result, = send(q)
+            self.assertTrue(result["hits"])
+            seen.extend(h["locator"] for h in result["hits"])
+            if not result["more"]:
+                break
+            q["after"] = result["next_after"]
+        self.assertEqual(seen, [f"line {n}" for n in range(1, 26)])
+
     def test_stream_observes_refresh_and_rechecks_index(self):
         self.load("notes", b"Oak near Eva", "village")
         self.load("csv", b"entry\n\"Oak near\nEva\"\n", "register")
@@ -1572,15 +1633,20 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
                 with closing(sqlite3.connect(self.db, timeout=0)) as writer:
                     writer.execute("BEGIN EXCLUSIVE")
                     writer.rollback()
+                receipt = ask(dict(query, refs=True))["hits"][0]["evidence_ref"]
+                check = dict(evidence_ref=receipt, quote="Oak")
                 self.abort_on_fail()
                 self.load("notes", b"inserted\nfail", "village", ok=False)
                 self.assertEqual(len(ask(query)["hits"]), 1)
                 self.assertFalse(ask({"query":"inserted"})["hits"])
+                self.assertEqual(ask(check)["status"], "matched")
                 self.load("notes", b"Pine", "village")
+                self.assertEqual(ask(check)["status"], "stale")
                 self.assertEqual(ask(query)["hits"], [])
                 self.assertEqual(ask({"query":"Pine"}), self.cli("search", "--local", "Pine"))
                 if os.name == "posix":
                     self.db.chmod(0o644)
+                    self.assertEqual(ask(check), {"error":"index_unavailable"})
                     self.assertEqual(ask({"query":"Pine"}), {"error":"index_unavailable"})
                     self.assertEqual(ask({"page_ref": ref}), {"error":"index_unavailable"})
                     self.db.chmod(0o600)

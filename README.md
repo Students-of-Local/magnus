@@ -1193,14 +1193,23 @@ with subprocess.Popen(
     [sys.executable, "-I", "scripts/lss-evidence", "--db", "records.db", "search-stream"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
 ) as search:
-    for request in [{"query": "Oak Street", "phrase": True},
-                    {"query": "Vega Oak", "near": 3, "source": "csv", "limit": 2}]:
-        print(json.dumps(request), file=search.stdin, flush=True)
+    def ask(request):
+        print(json.dumps(request, ensure_ascii=False), file=search.stdin, flush=True)
         reply = json.loads(search.stdout.readline())
         if "error" in reply:
             raise RuntimeError(reply["error"])
-        print([(hit["batch"], hit["locator"]) for hit in reply["hits"]])
+        return reply
+
+    hits = ask({"query": "Oak Street", "phrase": True, "refs": True})["hits"]
+    for hit in hits:
+        check = ask({"evidence_ref": hit["evidence_ref"], "quote": "Oak Street"})
+        if check["status"] == "matched":
+            print(check["batch"], check["locator"], check["start_byte"], check["end_byte"])
 ```
+
+Set `refs` to `true` to check quotations in any local record type. Send the returned reference and a literal, case-sensitive `quote` of 1 to 480 characters with some non-whitespace text. A match gives the first UTF-8 byte range in the cleaned body, starting at zero and excluding the end. The locator comes from the stored row, including the full locator for trials. Search can match a title or ignore accents, so a quote can be `absent` even on a search hit.
+
+A `stale` result means the row disappeared or its contents no longer match the reference. Search again after refreshing the collection. References bind a row number to a digest of the stored fields. Identical rows at the same position can still match after a rebuild. This checks wording in the local copy. Check the original for OCR and cleanup errors, and corroborate claims independently. A reference provides no access control or proof of authenticity.
 
 Send one UTF-8 JSON object per line, up to 4096 bytes including the newline. For a search, only the string `query` is required. To reopen a page, send just its `page_ref` field. The same query and output limits apply as in `search-many`. Set `source` to `notes`, `csv`, `gedcom`, `pages` or `trials`, `batch` to an import name and `limit` to 1 through 20 (default 4). A malformed request returns `invalid_request`. An unreadable or wrong index returns `index_unavailable`. Both allow a new request. An oversized or unterminated line ends the process with an error. Close stdin to finish.
 
