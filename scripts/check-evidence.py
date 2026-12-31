@@ -194,6 +194,66 @@ class PlaceClues(unittest.TestCase):
 
 
 class Index(unittest.TestCase):
+    def test_gedcom_event_filters_before_paging(self):
+        decoys = [
+            "1 BIRT\n2 DATE 1880\n1 BURI\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1880\n1 BIRT\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1880\n2 SOUR @S@\n3 PLAC São Miguel",
+            "1 BIRT\n2 DATE 18\n3 CONC 80\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1879\n3 CONT 1880\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1880\n2 PLAC São Mi\n3 CONC guel",
+            "1 BIRT\n2 DATE 11880\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1880\n2 PLAC São Miguelito",
+            "1 BIRT\n2 DATE 1880\n2 PLAC São\n3 CONT Miguel",
+        ]
+        records = [f"0 @D{i}@ INDI\n1 NAME Ada Ada Ada\n{d}\n" for i, d in enumerate(decoys)]
+        records += [f"0 @I{i}@ INDI\n1 NAME Ada\n1 BIRT\n2 DATE ABT 1880\n2 PLAC São-Miguel, Island\n"
+                    for i in range(2)]
+        tree = "0 HEAD\n" + "".join(records) + "0 @F@ FAM\n1 MARR\n2 DATE 1880\n2 PLAC São Miguel\n0 TRLR"
+        self.load("gedcom", tree.encode())
+        flags = ["--local", "--source", "gedcom", "--event", "BIRT", "--year", "1880",
+                 "--place", "sao miguel", "--limit", "1"]
+        ranked = self.cli("search", "Ada", *flags)
+        self.assertEqual(ranked["hits"][0]["locator"], "@I0@")
+        first = self.cli("search", "Ada", *flags, "--order", "index")
+        last = self.cli("search", "Ada", *flags, "--order", "index", "--after", str(first["next_after"]))
+        self.assertEqual([page["hits"][0]["locator"] for page in (first, last)], ["@I0@", "@I1@"])
+        self.assertFalse(last["more"])
+        self.assertIn("ABT 1880", self.cli("show", "tree", last["hits"][0]["locator"])["record"])
+        many = self.cli("search-many", *flags, doc=["Ada", "missing"])
+        self.assertEqual(many[0]["hits"], ranked["hits"])
+        self.assertFalse(many[1]["hits"])
+        query = dict(query="Miguel", source="gedcom", event="MARR", year="1880")
+        def stream(**changes):
+            return self.cli("search-stream", doc=json.dumps({**query, **changes}).encode() + b"\n")
+        self.assertEqual(stream()["hits"][0]["locator"], "@F@")
+        for bad in [dict(source="csv"), dict(event=None), dict(place=None), dict(year=1880),
+                    dict(event="NAME"), dict(place="!!!"), dict(year="188"), dict(year=None),
+                    dict(year="１８８０"), dict(place="x" * 121)]:
+            self.assertEqual(stream(**bad), {"error": "invalid_request"})
+        self.cli("search", "Ada", "--local", "--source", "gedcom", "--year", "1880", ok=False)
+        self.cli("search", "Ada", "--event", "BIRT", ok=False)
+
+    def test_event_place_words_and_legacy_phrase(self):
+        self.load("gedcom", """0 HEAD
+0 @I@ INDI
+1 NAME Ada /Vale/
+1 BIRT
+2 PLAC कोटा
+0 @F@ FAM
+1 NOTE Ada
+1 BIRT
+2 PLAC कोटा
+0 TRLR""".encode())
+        flags = ["--local", "--source", "gedcom"]
+        self.assertEqual(self.cli("search", "Ada Vale", *flags, "--p"),
+                         self.cli("search-many", *flags, "--p", doc=["Ada Vale"])[0])
+        for place, ids in [("कोटा", ["@I@"]), ("काटा", []), ("क", [])]:
+            hits = self.cli("search", "Ada", *flags, "--event", "BIRT", "--place", place)["hits"]
+            self.assertEqual([h["locator"] for h in hits], ids)
+        self.cli("search", "Ada", *flags, "--place", "Oak", ok=False)
+        self.cli("search", "Ada", "--local", "--event", "BIRT", ok=False)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -870,6 +930,82 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             self.assertFalse(self.cli("search", "--local", "secretvalue")["hits"])
             self.assertNotIn(b"secretvalue", self.db.read_bytes())
 
+    def test_library_unicode_separators_never_start_a_new_field(self):
+        renderer = tool.with_name("lss-library")
+        for separator in ("\u2028", "\u2029", "\x85"):
+            record = f"0 @I@ INDI\n1 NOTE text{separator}1 NAME Not a name\n1 NAME Original"
+            reply = dict(batch="tree", locator="@I@", record=record, linked=[], more=False)
+            for flags in ([], ["--json"]):
+                out = subprocess.check_output([sys.executable, "-I", renderer, *flags],
+                                              input=json.dumps(reply).encode(), timeout=5)
+                self.assertIn(b"Original", out)
+                self.assertNotIn(b"Not a name", out)
+
+    def test_library_views(self):
+        renderer = tool.with_name("lss-library")
+
+        def render(data, *options, ok=True):
+            raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+            proc = subprocess.run([sys.executable, "-I", renderer, *options], input=raw,
+                                  capture_output=True, timeout=5)
+            if not ok:
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(proc.stdout, b"")
+                self.assertEqual(proc.stderr, b"Check the local evidence reply and title.\n")
+            else:
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn(b"private-sentinel", proc.stdout)
+            return proc.stdout
+
+        self.load("gedcom", b"""0 HEAD
+0 @I@ INDI
+1 NAME Ada /Example/
+2 CONT private-sentinel
+1 NAME private-sentinel
+1 NOTE private-sentinel
+1 FAMC @F@
+0 @F@ FAM
+1 HUSB @M@
+1 CHIL @I@
+0 TRLR
+""")
+        tree = self.cli("show", "tree", "@I@", "--relatives")
+        tree["more"] = True
+        model = json.loads(render(tree, "--json"))
+        self.assertTrue(model["more"])
+        self.assertEqual(model["items"][0]["name"], "Ada Example")
+        self.assertTrue(model["items"][2]["missing"])
+        self.assertEqual(model["items"][2]["parent"], "@F@")
+        page = render(tree)
+        for token in (b"Partial view", b"Ada Example", b"Unresolved link", b"FAMC", b"@M@"):
+            self.assertIn(token, page)
+        self.load("notes", b"Field <script>test</script>\n", "notes")
+        reply = self.cli("search", "Field", "--local")
+        page = render(reply, "--palette", "blue", "--title", "<img>")
+        self.assertIn(b"&lt;script&gt;", page)
+        self.assertIn(b"&lt;img&gt;", page)
+        self.assertNotIn(b"<script", page)
+        self.assertEqual(json.loads(render(reply, "--json"))["items"][0]["batch"], "notes")
+        family = self.cli("show", "tree", "@F@", "--relatives")
+        self.assertEqual(json.loads(render(family, "--json"))["items"][-1]["tag"], "CHIL")
+        full = json.dumps(reply).encode().ljust(262144)
+        for options in [(), ("--json",)]:
+            render(full, *options)
+            note = dict(tree, record=tree["record"] + "\n1 NOTE text\u20281 FAMS @nested@")
+            self.assertNotIn(b"@nested@", render(note, *options))
+            render(reply, *options, "--title", "x" * 120 + " ", ok=False)
+            for bad in [dict(tree, record="0 @I@ INDI\n1 NAME Ada"),
+                        full + b" ", dict(reply, hits=reply["hits"] * 21),
+                        dict(tree, record="0 @I@ INDI\n0 @J@ INDI\n1 FAMC @F@"),
+                        dict(tree, record="0 @I@ INDI\n1 NAME Ada\r1 NOTE private-sentinel\n1 FAMC @F@"),
+                        dict(tree, linked=[], record="0 @I@ INDI\n0 @J@ INDI\n1 NAME private-sentinel"),
+                        b"\xff", b'{"hits":[],"hits":[],"more":false}', b" " * 262145,
+                        dict(reply, hits=reply["hits"] + [{"title": "private-sentinel"}]),
+                        dict(tree, linked=tree["linked"] * 2),
+                        dict(tree, linked=[dict(tree["linked"][0], tag="CHIL")]),
+                        dict(tree, linked=list(reversed(tree["linked"])))]:
+                render(bad, *options, ok=False)
+
     def test_gedcom_redacts_continued_values_as_one_field(self):
         for value in [b"password:\n1 CONT secretvalue", b"pass\n1 CONC word: secretvalue",
                       b"token=abc\n1 CONC secretvalue", b"bearer\n1 CONT secretvalue"]:
@@ -926,6 +1062,11 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         def people(key):
             return self.cli("show", "tree", key, "--relatives")
         result = people("@I@")
+        for options in [(), ("--json",)]:
+            page = subprocess.check_output([sys.executable, "-I", tool.with_name("lss-library"), *options],
+                                           input=json.dumps(result).encode(), timeout=5)
+            self.assertNotIn(b"@nested@", page)
+            self.assertIn(b"First", page)
         self.assertTrue(result["more"])
         links = result["linked"]
         self.assertEqual([(r["from"], r["tag"], r["locator"]) for r in links],

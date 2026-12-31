@@ -636,6 +636,70 @@ def page_start(local, order, after):
     return after
 
 
+EVENTS = ("BIRT", "DEAT", "MARR", "BURI", "BAPM")
+
+
+def place_words(value):
+    folded = unicodedata.normalize("NFD", value.casefold())
+    # Keep attached vowel signs and other class-zero marks within a word.
+    words = []
+    current = []
+    for char in folded:
+        if char.isalnum():
+            current.append(char)
+        elif unicodedata.category(char).startswith("M"):
+            if current and not unicodedata.combining(char):
+                current.append(char)
+        elif current:
+            words.append("".join(current))
+            current = []
+    if current:
+        words.append("".join(current))
+    return " " + " ".join(words) + " "
+
+
+def event_filter(args):
+    event = getattr(args, "event", None)
+    year = getattr(args, "year", None)
+    place = getattr(args, "place", None)
+    if event is None:
+        require(year is None and place is None)
+        return None
+    require(args.local and args.source == "gedcom" and event in EVENTS)
+    date = None
+    if year is not None:
+        require(isinstance(year, str) and re.fullmatch("[0-9]{4}", year))
+        date = re.compile(r"\b" + year + r"\b")
+    if place is not None:
+        require(isinstance(place, str) and 1 <= len(place) <= 120)
+        place.encode("utf-8")
+        place = place_words(place)
+        require(place.strip())
+    kind = "FAM" if event == "MARR" else "INDI"
+
+    def accepts(body):
+        lines = iter(body.split("\n"))
+        if next(lines).split(" ")[2:] != [kind]:
+            return False
+        active = False
+        for line in lines:
+            level, _, field = line.partition(" ")
+            tag, _, value = field.partition(" ")
+            if level == "1":
+                active = tag == event
+                when, where = date is None, place is None
+            elif active and level == "2":
+                if tag == "DATE" and not when:
+                    when = bool(date.search(value))
+                if tag == "PLAC" and not where:
+                    where = place in place_words(value)
+            if active and when and where:
+                return True
+        return False
+
+    return accepts
+
+
 def matches(db, args, query):
     where = "FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?) AND (? IS NULL OR batch=?)"
     params = (query, args.source, args.source, args.batch, args.batch)
@@ -647,6 +711,8 @@ def matches(db, args, query):
         require(args.local and args.source == "trials")
         where += " AND locator GLOB ?"
         params = ("body : (" + query + ")", *params[1:], SPONSOR + " *")
+    if getattr(args, "event", None) is not None:
+        where += " AND recorded_event(body)"
     score = "bm25(evidence,0,0,3,1)"
     if args.local:
         if args.after is not None:
@@ -769,7 +835,10 @@ def replies(args, queries):
     # Each call closes the snapshot before writing any output. A repeated
     # expression within this one batch has identical filters and ranking.
     answers = {}
+    accepts = event_filter(args)
     with open_db(args.db, False, args.local) as db:
+        if accepts:
+            db.create_function("recorded_event", 1, accepts)
         for query in queries:
             if query not in answers:
                 line = encode(lookup(db, args, query))
@@ -780,7 +849,7 @@ def replies(args, queries):
 
 def stream_query(path, data):
     require(isinstance(data, dict) and "query" in data)
-    require(data.keys() <= {"query", "source", "batch", "phrase", "near", "limit", "order", "after", "lead_sponsor"})
+    require(data.keys() <= {"query", "source", "batch", "phrase", "near", "limit", "order", "after", "lead_sponsor", "event", "year", "place"})
     require("after" not in data or data["after"] is not None)
     after = page_start(True, data.get("order", "ranked"), data.get("after"))
     if "source" in data:
@@ -796,6 +865,11 @@ def stream_query(path, data):
     args = argparse.Namespace(db=path, local=True, source=data.get("source"), batch=data.get("batch"), limit=limit, after=after)
     args.lead_sponsor = data.get("lead_sponsor", False)
     require(type(args.lead_sponsor) is bool and (not args.lead_sponsor or args.source == "trials"))
+    for key in ("event", "year", "place"):
+        if key in data:
+            require(isinstance(data[key], str))
+            setattr(args, key, data[key])
+    event_filter(args)
     return args, query
 
 
@@ -862,7 +936,7 @@ def main():
         "search-stream", help="query private records over a pipe, one JSON object per line",
         description="Pipe one local query object per UTF-8 line (4096 bytes including newline). "
                     "Fields: query (required), batch, source, limit, phrase or near, order, after. "
-                    "Use lead_sponsor=true only with source=trials. "
+                    "Use event and optional year and place strings with source=gedcom. Use lead_sponsor=true only with source=trials. "
                     "Or send only page_ref to reopen a page. Each reply uses a fresh snapshot of the private index.",
         epilog='Example input: {"query":"Oak Street","source":"csv","near":1}',
     )
@@ -878,6 +952,9 @@ def main():
     )
     many.set_defaults(after=None)
     for find in (single, many):
+        find.add_argument("--event", choices=EVENTS, help="recorded event with --local --source gedcom")
+        find.add_argument("--year", help="four-digit year mentioned in a DATE under --event")
+        find.add_argument("--place", help="contiguous words in a PLAC under --event")
         find.add_argument("--order", "--o", "--or", choices=("ranked", "index"), default="ranked",
                           help="rank by relevance (default) or scan --local matches in index order")
         find.add_argument("--local", action="store_true")
@@ -886,7 +963,7 @@ def main():
         find.add_argument("--source", choices=PUBLIC + LOCAL)
         find.add_argument("--origin", choices=ORIGINS, help="only research or answer records of this origin")
         mode = find.add_mutually_exclusive_group()
-        mode.add_argument("--phrase", action="store_true")
+        mode.add_argument("--phrase", "--p", action="store_true")
         mode.add_argument("--near", type=int, help="FTS5 proximity in either order, 0 to 50 tokens")
         find.add_argument("--limit", "--l", type=int, default=4)
     a = parser.parse_args()
