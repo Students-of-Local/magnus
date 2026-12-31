@@ -284,3 +284,56 @@ fn collect_yara_sources(path: &Path, out: &mut Vec<(String, String)>) -> Result<
         message: "YARA rule path does not exist".to_string(),
     })
 }
+
+#[cfg(test)]
+mod runtime_tests {
+    use super::*;
+
+    // Wasmtime through 48.0.10 used MACH_RCV_INTERRUPT on the Mac exception
+    // thread and aborted on interrupted receives. Check every locked copy.
+    fn has_fixed_runtime(lock: &str) -> bool {
+        let lock = lock.parse::<toml::Table>().unwrap();
+        let mut runtimes = lock["package"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|pkg| pkg["name"].as_str() == Some("wasmtime"));
+        let Some(pkg) = runtimes.next() else {
+            return false;
+        };
+        runtimes.next().is_none()
+            && pkg["version"]
+                .as_str()
+                .and_then(|v| v.strip_prefix("48.0."))
+                .and_then(|n| n.parse::<u32>().ok())
+                .is_some_and(|n| n >= 11)
+    }
+
+    #[test]
+    fn locked_runtime_retries_interrupted_mach_receives() {
+        let old = "[[package]]\nname='wasmtime'\nversion='48.0.10'\n";
+        let fixed = "[[package]]\nname='wasmtime'\nversion='48.0.11'\n";
+        assert!(has_fixed_runtime(fixed));
+        assert!(!has_fixed_runtime(old));
+        assert!(!has_fixed_runtime(&format!("{fixed}{old}")));
+        assert!(has_fixed_runtime(include_str!("../../../../Cargo.lock")));
+    }
+
+    #[test]
+    fn compiled_rules_still_distinguish_matches_after_a_miss() {
+        let rules = YaraEngine::from_source(
+            r#"rule LocalFixture { strings: $a = "sample-789" condition: $a }"#,
+            false,
+        )
+        .unwrap();
+        let mut findings = Vec::new();
+        let mut seen = HashSet::new();
+        let mut scanner = yara_x::Scanner::new(&rules.rules);
+        let miss = scanner.scan(b"x sample-788").unwrap();
+        assert_eq!(miss.matching_rules().count(), 0);
+        rules.scan_buffer(b"x sample-789", None, &mut findings, &mut seen);
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "YARA.LocalFixture");
+        assert_eq!(findings[0].offset, Some(2));
+    }
+}

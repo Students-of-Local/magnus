@@ -26,6 +26,22 @@ pub enum OcrMode {
     Formula,
 }
 
+pub mod handwriting;
+
+/// The HTTP server and CLI share this closed list. A typo must never select another reader.
+pub fn parse_mode(mode: &str) -> Result<OcrMode> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "transcribe" => Ok(OcrMode::Transcribe),
+        "grounding" | "layout" | "bbox" => Ok(OcrMode::Grounding),
+        "table" | "tables" => Ok(OcrMode::Table),
+        "formula" | "math" => Ok(OcrMode::Formula),
+        _ => Err(LssError::InvalidArgument {
+            field: "mode".into(),
+            message: "Unsupported OCR mode".into(),
+        }),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OcrModelFamily {
     LightOnOcr3,
@@ -605,10 +621,16 @@ async fn rasterize_pdf_pages(pdf_bytes: &[u8], max_pages: usize) -> Result<Vec<V
     Ok(out)
 }
 
+pub(crate) fn tesseract_command() -> Command {
+    let mut cmd = Command::new("tesseract");
+    cmd.args(["stdin", "stdout", "--psm", "3", "-l", "eng"])
+        .kill_on_drop(true);
+    cmd
+}
+
 /// Fast local CPU OCR fallback via `tesseract` over stdin/stdout.
 pub async fn run_tesseract_stdin(image_bytes: &[u8]) -> Result<String> {
-    let mut child = Command::new("tesseract")
-        .args(["stdin", "stdout", "--psm", "3", "-l", "eng"])
+    let mut child = tesseract_command()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

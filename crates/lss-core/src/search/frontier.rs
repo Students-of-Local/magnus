@@ -22,6 +22,10 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
             message: "Use builtin:frontier alone with public search terms.".into(),
         });
     }
+    let paper = super::archives::papers::lookup(query);
+    if matches!(paper, Some((_, true))) {
+        return Ok(vec!["arxiv".into()]);
+    }
     let terms = words(query);
     let any = |words: &[&str]| words.iter().any(|word| terms.contains(*word));
     let pair = if any(&[
@@ -90,7 +94,8 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
     } else {
         ["openalex", "arxiv"]
     };
-    Ok(["ddg", "wikipedia", "hn", "archive", pair[0], pair[1]]
+    let last = if paper.is_some() { "arxiv" } else { pair[1] };
+    Ok(["ddg", "wikipedia", "hn", "archive", pair[0], last]
         .map(String::from)
         .into())
 }
@@ -98,6 +103,7 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
 // Count distinct whole terms once. Within a coverage band, give each host
 // one result before showing its next. Keep the original scores and provenance.
 pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
+    let paper = super::archives::papers::lookup(query);
     let mut terms = words(query);
     terms.retain(|w| {
         !is_stopword(w)
@@ -113,10 +119,14 @@ pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
         .drain(..)
         .filter_map(|hit| {
             let hay = format!("{} {}", hit.title, hit.snippet).to_lowercase();
-            let count = terms
-                .iter()
-                .filter(|term| super::contains_term(&hay, term))
-                .count();
+            let count = if paper.is_some_and(|(id, _)| super::archives::papers::exact(&hit, id)) {
+                terms.len() + 1
+            } else {
+                terms
+                    .iter()
+                    .filter(|term| super::contains_term(&hay, term))
+                    .count()
+            };
             // Word boundaries and Unicode composition differ between indexes.
             // Keep multilingual leads at the end if both sides need segmentation.
             if count == 0 && (query.is_ascii() || (hit.title.is_ascii() && hit.snippet.is_ascii()))
@@ -130,17 +140,23 @@ pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
                         .map(|s| s.trim_start_matches("www.").to_owned())
                 })
                 .unwrap_or_default();
-            Some((count, host, hit))
+            // A matching host label is a relevance hint, never proof of ownership.
+            let title = hit.title.to_lowercase();
+            let named = host.split(['.', '-']).any(|label| {
+                label.len() >= 3 && terms.contains(label) && super::contains_term(&title, label)
+            });
+            Some((count, host, hit, named))
         })
         .collect();
     rows.sort_by(|a, b| {
         b.0.cmp(&a.0)
+            .then_with(|| b.3.cmp(&a.3))
             .then_with(|| b.2.score.total_cmp(&a.2.score))
             .then_with(|| a.2.url.cmp(&b.2.url))
     });
     let mut counts = std::collections::HashMap::new();
     let mut ranked = Vec::with_capacity(rows.len());
-    for (n, host, hit) in rows {
+    for (n, host, hit, _) in rows {
         let rank = counts.entry((n, host)).or_insert(0usize);
         ranked.push((std::cmp::Reverse(n), *rank, hit));
         *rank += 1;

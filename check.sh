@@ -31,4 +31,12 @@ sqlite3.connect(":memory:").execute("CREATE VIRTUAL TABLE test USING fts5(body)"
   python3 -B scripts/check-local.py
 fi
 
+echo "==> Agent quickstart examples"
+LSS_BIN="$LSS_BIN_PATH" node --test packages/mcp/test/agent-docs.test.mjs
+
+if [[ "$OSTYPE" != msys* && "$OSTYPE" != cygwin* && "$OSTYPE" != win32* ]]; then
+  echo "==> Offline evidence imports and search"
+  python3 -I scripts/check-evidence.py
+fi
+
 echo "All Local Studio Search checks passed."

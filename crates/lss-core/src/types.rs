@@ -56,6 +56,8 @@ fn default_transport_label() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MediaEmbed {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
     pub kind: String,
     pub url: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -338,6 +340,9 @@ pub struct MediaItem {
     pub thumbnail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upload_date: Option<String>,
+    /// Approximate UTC day (YYYYMMDD) derived from a relative publication label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_upload_date: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -391,5 +396,31 @@ pub struct ResearchDossier {
     pub reranked_with_liquid: bool,
     pub hits: Vec<SearchHit>,
     pub crawled_pages: Vec<ScrapeResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage: Option<ResearchCoverage>,
     pub diagnostics: Vec<SourceDiagnostic>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResearchCoverage {
+    pub pivots_attempted: usize,
+    pub pivots_failed: usize,
+    pub crawls: Vec<CrawlAttempt>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CrawlAttempt {
+    /// One-based rank in hits. Page numbers are one-based in crawled_pages.
+    pub rank: usize,
+    #[serde(flatten)]
+    pub result: CrawlOutcome,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum CrawlOutcome {
+    Failed,
+    HttpError { page: usize },
+    Empty { page: usize },
+    Extracted { page: usize },
 }

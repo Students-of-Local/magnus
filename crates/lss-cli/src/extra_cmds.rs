@@ -2,7 +2,7 @@ use lss_core::config::Config;
 use lss_core::error::{LssError, Result};
 use lss_core::http::{build_client_with_privacy, fetch_bounded_with_transport, resolve_transport};
 use lss_core::ingest::IngestOptions;
-use lss_core::ocr::{self, OcrMode, OcrOptions};
+use lss_core::ocr::{self, OcrOptions};
 use lss_core::proxy::ProxyPool;
 use lss_core::security::wrap_untrusted_content;
 use lss_core::vector;
@@ -21,12 +21,29 @@ pub async fn run_ocr_cmd(
     cfg: &Config,
     proxies: &ProxyPool,
 ) -> Result<()> {
-    let mode = match mode_str.trim().to_ascii_lowercase().as_str() {
-        "grounding" | "layout" | "bbox" => OcrMode::Grounding,
-        "table" | "tables" => OcrMode::Table,
-        "formula" | "math" => OcrMode::Formula,
-        _ => OcrMode::Transcribe,
-    };
+    if mode_str.trim().eq_ignore_ascii_case("handwriting") {
+        if target != "-" || json_schema.is_some() || use_proxy || global_tor {
+            return Err(LssError::InvalidArgument {
+                field: "handwriting".into(),
+                message: "Use ocr - --mode handwriting with stdin, without a schema, Tor or proxy"
+                    .into(),
+            });
+        }
+        let page = ocr::handwriting::read(std::io::stdin(), &cfg.ocr).await?;
+        if emit_json {
+            println!("{page}");
+        } else {
+            println!(
+                "Unverified transcription. Check the original image.\n{}",
+                wrap_untrusted_content(
+                    "handwriting",
+                    page["markdown"].as_str().unwrap_or_default()
+                )
+            );
+        }
+        return Ok(());
+    }
+    let mode = ocr::parse_mode(mode_str)?;
 
     let (bytes, source_name) = if target.starts_with("http://") || target.starts_with("https://") {
         let transport = resolve_transport(
