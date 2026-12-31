@@ -12,6 +12,11 @@ fn valid_id(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
+fn file_query(query: &str) -> Option<(&str, super::media::Kind)> {
+    let (id, kind) = query.strip_prefix("files ")?.split_once(' ')?;
+    valid_id(id).then_some((id, super::media::Kind::parse(kind)?))
+}
+
 fn kind(s: &str) -> Option<&'static str> {
     Some(match s {
         "video" => "movies",
@@ -23,6 +28,10 @@ fn kind(s: &str) -> Option<&'static str> {
 
 pub(super) fn request(query: &str) -> Option<String> {
     let (mode, topic) = query.split_once(' ')?;
+    if mode == "files" {
+        let (id, _) = file_query(query)?;
+        return Some(format!("https://archive.org/metadata/{id}"));
+    }
     if mode == "verify" {
         return valid_id(topic).then(|| format!("https://archive.org/metadata/{topic}/metadata"));
     }
@@ -148,6 +157,10 @@ struct Page {
 }
 
 pub(super) fn decode(query: &str, bytes: &[u8]) -> Option<Vec<SearchHit>> {
+    if query.starts_with("files ") {
+        let (id, kind) = file_query(query)?;
+        return super::media::listing(id, kind, bytes);
+    }
     let envelope: Envelope = serde_json::from_slice(bytes).ok()?;
     match (envelope.result, envelope.response) {
         (Some(_), None) if query.starts_with("verify ") => {}

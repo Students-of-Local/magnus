@@ -1,4 +1,5 @@
 //! Look up a public repository once. File filters never go into the Hub request.
+use super::super::media::{Kind, safe_path};
 use super::{SearchHit, Url, Value, hit, json, repo_name};
 use serde::Deserialize;
 use std::collections::HashSet;
@@ -17,15 +18,24 @@ struct FileQuery<'a> {
     repo: &'a str,
     revision: Option<&'a str>,
     filter: &'a str,
+    media: Option<Kind>,
 }
 
 impl<'a> FileQuery<'a> {
     fn parse(q: &'a str) -> Option<Self> {
+        let mut media = None;
         let (input, filter) = match q.split_once('|') {
             None => (q, ""),
             Some((input, filter)) => {
                 let filter = filter.trim();
-                if filter.is_empty()
+                let filter = if let Some(rest) = filter.strip_prefix("media:") {
+                    let (kind, words) = rest.split_once(' ').unwrap_or((rest, ""));
+                    media = Some(Kind::parse(kind)?);
+                    words.trim_start()
+                } else {
+                    filter
+                };
+                if (filter.is_empty() && media.is_none())
                     || filter.len() > 180
                     || filter.split_whitespace().count() > 12
                     || !filter
@@ -53,6 +63,7 @@ impl<'a> FileQuery<'a> {
             kind,
             repo,
             revision,
+            media,
             filter,
         })
     }
@@ -83,21 +94,6 @@ fn licenses(value: &Value) -> Option<Vec<&str>> {
                     .all(|b| b.is_ascii_alphanumeric() || b"-._+".contains(&b))
         })
         .then_some(values)
-}
-
-fn safe_path(name: &str) -> bool {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c,
-        '\u{00ad}' | '\u{034f}' | '\u{061c}' | '\u{180e}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' |
-        '\u{2060}'..='\u{206f}' | '\u{feff}' | '\u{e0000}'..='\u{e007f}')
-    };
-    name.len() <= 384
-        && !name.contains(['\\', '%', '?', '#', ':'])
-        && !name.chars().any(hidden)
-        && name
-            .split('/')
-            .all(|s| s.trim() == s && !matches!(s, "" | "." | ".."))
 }
 
 // Limit relaxed matches to adjacent whole words within a dotted name component.
@@ -227,6 +223,9 @@ pub(in crate::search::discovery) fn decode(
         } else {
             None
         };
+        if plan.media.is_some_and(|kind| !kind.matches(name)) {
+            continue;
+        }
         let lower = name.to_lowercase();
         let rank = if name == plan.filter {
             0
@@ -294,6 +293,27 @@ mod tests {
     const SHA: &str = "0123456789012345678901234567890123456789";
     fn parse(source: &str, q: &str, data: &Value) -> Option<Vec<SearchHit>> {
         decode(source, q, &serde_json::to_vec(data).ok()?)
+    }
+
+    #[test]
+    fn local_media_filter_preserves_pin_and_validates_excluded_files() {
+        let plain = format!("dataset org/public@{SHA}");
+        let q = format!("{plain} | media:3d blue");
+        assert_eq!(request(&q), request(&plain));
+        assert!(request("dataset org/public | media:other").is_none());
+        let mut v = sample();
+        v["siblings"] = json!([{"rfilename":"blue.GLB","size":10},{"rfilename":"blue.glb.txt","size":12},{"rfilename":"red.obj","size":2}]);
+        let hits = parse(super::super::FILES, &q, &v).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].meta["path"], "blue.GLB");
+        assert_eq!(
+            parse(super::super::FILES, &format!("{plain} | media:3d"), &v)
+                .unwrap()
+                .len(),
+            2
+        );
+        v["siblings"][2]["rfilename"] = json!("../excluded.txt");
+        assert!(parse(super::super::FILES, &q, &v).is_none());
     }
 
     fn sample() -> Value {

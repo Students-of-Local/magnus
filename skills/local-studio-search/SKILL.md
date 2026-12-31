@@ -97,6 +97,10 @@ Check `failed`, `omitted` and source warnings when present. Retry a thin fast se
 
 For 1920 US census cards, `ms archive soundex PA T615 --json` sends the state series to Internet Archive and filters codes locally. Check every matching item. Use `ms archive frame ITEM COUNT` offline. Add exclusive `--after` and `--before` bounds only after reading all cards on a sorted image. Confirm names on the original schedule. Treat gaps as unknown.
 
+For publicly accessible media under any license, search `builtin:hf:datasets` by topic or use the CLI `--sources datasets`. Try a public web query such as `site:huggingface.co/datasets "field recordings"` for additional leads. If it returns no matches, try the catalog directly. Keep access and permission to reuse separate. Inspect the card and license. If a media filter finds nothing, remove it to check for containers such as Parquet or ZIP. A container match does not verify its contents.
+
+For media datasets use full `search`. Try `{"sources":["builtin:hf:files"],"query":"dataset Twincrate/factory-warehouse-3d-models | media:3d conveyor"}` or `{"sources":["builtin:public_domain"],"query":"files gov.archives.arc.45017 video","noCache":true}`. Choose image, audio, video, 3d or project. Inspect up to 50 candidates per listing. Keep the pinned Hub path or archive item URL and any reported original URL. Check `verify ID` separately. File extensions and provider labels do not prove provenance or reuse rights.
+
 For a file inside a public Hugging Face repo, use full `search` with `{"sources":["builtin:hf:files"],"query":"dataset ylecun/mnist | test parquet"}`. Replace `dataset` with `model` or `space` as needed. Cite the revision and file page. Check the byte size, license and any reported hash before using a file.
 
 ## Work offline
