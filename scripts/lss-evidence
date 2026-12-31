@@ -621,7 +621,8 @@ def match_query(text, exact, near=None):
     return phrase if exact else " AND ".join(f'"{w}"' for w in terms)
 
 
-EXCERPT = "source,CASE WHEN source='gedcom' THEN NULL ELSE url END AS url,substr(title,1,220),snippet(evidence,-1,char(1),char(2),'…',32),locator,batch"
+PUBLIC_URL = "CASE WHEN source='gedcom' THEN NULL ELSE url END"
+EXCERPT = f"source,{PUBLIC_URL} AS url,substr(title,1,220),snippet(evidence,-1,char(1),char(2),'…',32),locator,batch"
 
 
 def page_start(local, order, after):
@@ -646,20 +647,28 @@ def matches(db, args, query):
         require(args.local and args.source == "trials")
         where += " AND locator GLOB ?"
         params = ("body : (" + query + ")", *params[1:], SPONSOR + " *")
-    order = where + " ORDER BY bm25(evidence,0,0,3,1),url,locator,batch"
+    score = "bm25(evidence,0,0,3,1)"
     if args.local:
-        # FTS5 can seek directly to the next rowid. A filter may still
-        # require scanning forward to find enough matching records.
         if args.after is not None:
-            order = where + " AND rowid > ? ORDER BY rowid"
-            params += (args.after,)
-        yield from db.execute(f"SELECT rowid,{EXCERPT} {order} LIMIT ?", (*params, args.limit + 1))
+            # FTS5 can seek directly to the next rowid.
+            seek = where + " AND rowid > ? ORDER BY rowid LIMIT ?"
+            yield from db.execute(f"SELECT rowid,{EXCERPT} {seek}", (*params, args.after, args.limit + 1))
+            return
+
+        # Late winners can evict every earlier candidate. Finish ranking
+        # before generating snippets in the same open_db read transaction.
+        ranked = f"SELECT rowid {where} ORDER BY {score},{PUBLIC_URL},locator,batch,rowid LIMIT ?"
+        keys = db.execute(ranked, (*params, args.limit + 1)).fetchall()
+        excerpt = f"SELECT rowid,{EXCERPT} FROM evidence WHERE rowid=? AND evidence MATCH ?"
+        for key, in keys:
+            # params[0] includes the body-only filter for sponsor searches.
+            yield db.execute(excerpt, (key, params[0])).fetchone()
         return
 
     # Give SQLite a bounded top-k sort for ordinary saves. Many batches may
     # cite the same passage. Resume in the same snapshot if those exhaust
     # the first window. Rowid keeps exact ties stable across the two sorts.
-    sql = f"SELECT rowid,url,locator {order},rowid"
+    sql = f"SELECT rowid,url,locator {where} ORDER BY {score},url,locator,batch,rowid"
     window = max(64, 8 * args.limit)
     first = db.execute(sql + " LIMIT ?", (*params, window)).fetchall()
     yield from first
