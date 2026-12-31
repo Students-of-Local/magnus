@@ -137,9 +137,12 @@ fn work_link(value: &Value) -> Option<String> {
     if raw.len() > 4096 || raw.chars().any(char::is_control) {
         return None;
     }
-    let mut url = crate::security::validate_url_syntax(raw, false).ok()?;
-    url.set_fragment(None);
+    let url = crate::security::validate_url_syntax(raw, false).ok()?;
     Some(url.into())
+}
+
+fn file_key(link: &str) -> &str {
+    link.split_once('#').map_or(link, |(base, _)| base)
 }
 
 // A provider PDF field can be an extensionless repository endpoint.
@@ -157,16 +160,17 @@ fn open_copies(work: &Value) -> (Vec<String>, Option<String>) {
         .filter(|loc| loc["is_oa"] == false)
         .flat_map(|loc| [&loc["pdf_url"], &loc["landing_page_url"]])
         .filter_map(work_link)
+        .map(|link| file_key(&link).to_owned())
         .collect();
-    let allowed = |link: &String| !denied.contains(link);
-    let mut pdfs = Vec::new();
+    let allowed = |link: &String| !denied.contains(file_key(link));
+    let mut pdfs = Vec::<String>::new();
     let mut landing = None;
     let locations = std::iter::once(best)
         .filter(|loc| loc["is_oa"].is_null() || loc["is_oa"] == true)
         .chain(others.filter(|loc| loc["is_oa"] == true));
     for loc in locations {
         if let Some(pdf) = work_link(&loc["pdf_url"]).filter(allowed)
-            && !pdfs.contains(&pdf)
+            && !pdfs.iter().any(|prev| file_key(prev) == file_key(&pdf))
         {
             pdfs.push(pdf);
             if pdfs.len() == 4 {
@@ -178,7 +182,7 @@ fn open_copies(work: &Value) -> (Vec<String>, Option<String>) {
     if let Some(link) = work_link(&oa["oa_url"]).filter(allowed) {
         if url::Url::parse(&link).is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".pdf"))
         {
-            if pdfs.len() < 4 && !pdfs.contains(&link) {
+            if pdfs.len() < 4 && !pdfs.iter().any(|prev| file_key(prev) == file_key(&link)) {
                 pdfs.push(link);
             }
         } else {
@@ -1245,6 +1249,21 @@ mod tests {
                 assert!(!hits[i].meta.contains_key(key));
             }
         }
+    }
+
+    #[test]
+    fn openalex_file_links_preserve_routes_and_respect_denials() {
+        let works = json!({"results":[
+            {"title":"Reader","open_access":{"oa_url":"https://example.org/#/works/123"}},
+            {"title":"Closed","open_access":{"oa_status":"closed","oa_url":"https://example.org/file.pdf"}},
+            {"title":"Unknown","primary_location":{"pdf_url":"https://example.org/a.pdf"},
+                "locations":[{"pdf_url":"https://example.org/b.pdf"}]},
+            {"title":"Denied","best_oa_location":{"pdf_url":"https://example.org/x#page=1"},
+                "locations":[{"is_oa":false,"pdf_url":"https://example.org/x"}]}
+        ]});
+        let hits = parse_openalex_json(&works, 4, false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://example.org/#/works/123");
     }
 
     #[test]
