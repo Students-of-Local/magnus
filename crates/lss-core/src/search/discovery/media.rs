@@ -137,7 +137,10 @@ pub(super) fn listing(id: &str, kind: Kind, raw: &[u8]) -> Option<Vec<SearchHit>
     let mut rows = vec![];
     for file in &item.files {
         let name = file.name.as_str();
-        if !safe_path(name) || !names.insert(name) {
+        if !safe_path(name)
+            || file.original.as_deref().is_some_and(|p| !safe_path(p))
+            || !names.insert(name)
+        {
             return None;
         }
         if file.access.blocked()
@@ -249,7 +252,7 @@ mod tests {
             "missing.mov",
             "first.mp4",
             "unknown.mov",
-            "../x",
+            "another/missing.mov",
         ]
         .iter()
         .enumerate()
@@ -268,6 +271,19 @@ mod tests {
                 .all(|h| !h.meta.contains_key("reported_original_url"))
         );
         assert_eq!(hits.last().unwrap().meta["reported_source"], "unknown");
+    }
+
+    #[test]
+    fn reject_unsafe_original_paths_even_on_excluded_files() {
+        for parent in ["../x", "/x", "a/%2e%2e/b", "a//b"] {
+            for name in ["clip.mp4", "excluded.wav"] {
+                let listing = data(vec![
+                    json!({"name":"ok.mp4","source":"original"}),
+                    json!({"name":name,"source":"derivative","original":parent}),
+                ]);
+                assert!(parse(&listing).is_none(), "{name} referencing {parent}");
+            }
+        }
     }
 
     #[test]
