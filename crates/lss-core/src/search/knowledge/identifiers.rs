@@ -1,7 +1,7 @@
 use super::*;
 
 fn isbn(raw: &str) -> Option<String> {
-    if raw.len() > 40 {
+    if raw.len() > 40 || raw.starts_with('-') || raw.ends_with('-') {
         return None;
     }
     let code = raw.replace([' ', '-'], "").to_ascii_uppercase();
@@ -45,7 +45,7 @@ pub(crate) fn book(query: &str) -> Option<String> {
     let q = query.trim().to_ascii_lowercase();
     if let Some(raw) = q.strip_prefix("isbn:") {
         isbn(raw.trim())
-    } else if q.contains(' ') {
+    } else if !q.bytes().all(|b| b.is_ascii_digit() || b == b'x') {
         None
     } else {
         isbn(&q)
@@ -63,6 +63,7 @@ pub(crate) fn doi(query: &str) -> Option<String> {
     ((4..=9).contains(&prefix.len())
         && prefix.bytes().all(|b| b.is_ascii_digit())
         && (1..=200).contains(&suffix.len())
+        && !suffix.split('/').any(|part| matches!(part, "." | ".."))
         && suffix
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-._()/".contains(&b)))
@@ -77,17 +78,23 @@ pub(crate) fn source(query: &str) -> Result<Option<&'static str>> {
         return Ok(Some("openlibrary"));
     }
     let q = query.trim().to_ascii_lowercase();
-    if let Some(rest) = q
-        .strip_prefix("isbn:")
-        .or_else(|| q.strip_prefix("doi:"))
-        .or_else(|| q.strip_prefix("https://doi.org/"))
-    {
-        // A valid identifier followed by title words remains a general search.
-        if !q.match_indices(' ').take(42).any(|(end, _)| {
-            (book(&q[..end]).is_some() || doi(&q[..end]).is_some())
-                && q[end..].chars().any(char::is_alphabetic)
-        }) || rest.is_empty()
-        {
+    if q.starts_with("isbn:") || q.starts_with("doi:") || q.starts_with("https://doi.org/") {
+        // A malformed complete code must not be split into a shorter ID and a title.
+        let invalid_code = q.strip_prefix("isbn:").is_some_and(|raw| {
+            let code = raw.replace([' ', '-'], "");
+            matches!(code.len(), 10 | 13) && code.bytes().all(|b| b.is_ascii_digit() || b == b'x')
+        });
+        let mixed = q
+            .split_whitespace()
+            .scan(0, |offset, word| {
+                let start = q[*offset..].find(word)? + *offset;
+                *offset = start + word.len();
+                Some(start)
+            })
+            .skip(1)
+            .take_while(|&start| q[..start].trim_end().len() <= 230)
+            .any(|start| book(&q[..start]).is_some() || doi(&q[..start]).is_some());
+        if invalid_code || !mixed {
             return Err(LssError::InvalidArgument {
                 field: "query".into(),
                 message: "Check the ISBN checksum or DOI syntax.".into(),
@@ -139,7 +146,7 @@ pub(super) fn paper_url(id: &str) -> String {
 }
 
 pub(super) fn paper(mut data: Value, requested: &str, limit: usize) -> Vec<SearchHit> {
-    let Some(rows) = data["results"].as_array_mut() else {
+    let Some(rows) = data.get_mut("results").and_then(Value::as_array_mut) else {
         return vec![];
     };
     rows.retain(|row| row["doi"].as_str().and_then(doi).as_deref() == Some(requested));
@@ -166,7 +173,8 @@ mod tests {
             "ISBN: 0-306-40615-2",
             "9780306406157",
             "ISBN: 978 0 306 40615 7",
-            "0-8044-2957-X",
+            "ISBN: 0-8044-2957-X",
+            "9790306406156",
         ] {
             assert_eq!(plan(&raw, query).unwrap(), ["openlibrary"]);
         }
@@ -174,6 +182,10 @@ mod tests {
             "ISBN: 9780306406158",
             "ISBN: 0-306-40615-3",
             "ISBN: 1234",
+            "ISBN: 0306406152 12X",
+            "doi:10.1000/a/../b",
+            "doi:10.1000/a/.",
+            "ISBN: 4006381333931",
             "doi:10.12/x",
             "https://doi.org/10.1000/a?secret",
         ] {
@@ -187,6 +199,15 @@ mod tests {
             assert_eq!(plan(&raw, q).unwrap(), ["openalex"]);
         }
         assert!(source("ISBN: 9780306406157 optics").unwrap().is_none());
+        for q in [
+            "-0306406152",
+            "0-8044-2957-X",
+            "ISBN: 9780306406157 1984",
+            "doi:10.1000/ab 1984",
+            "ISBN: 0306406152\toptics",
+        ] {
+            assert!(source(q).unwrap().is_none(), "{q}");
+        }
         assert!(source("algebra books").unwrap().is_none());
         assert!(source("9780306406158").unwrap().is_none());
         assert_eq!(plan(&raw, "arXiv:1706.03762").unwrap(), ["arxiv"]);
@@ -202,6 +223,9 @@ mod tests {
         assert!(edition(&v, "9790306406156", 1).is_empty());
         assert!(edition(&v, id, 0).is_empty());
         assert!(edition(&v, "9780262033848", 1).is_empty());
+        let only = json!({"title":"Test","key":"/books/OL45M","isbn_13":["9790306406156","9780306406157"]});
+        assert_eq!(edition(&only, "9790306406156", 1).len(), 1);
+        assert_eq!(edition(&only, &book("0306406152").unwrap(), 1).len(), 1);
         v["key"] = json!("/books/OL123M/../x");
         assert!(edition(&v, id, 1).is_empty());
         assert_eq!(isbn("080442957X").as_deref(), Some("9780804429573"));
@@ -210,6 +234,7 @@ mod tests {
     #[test]
     fn exact_doi_rejects_an_unrelated_first_result() {
         let id = "10.1000/ab";
+        assert!(paper(json!([]), id, 1).is_empty());
         assert_eq!(
             paper_url(id).to_ascii_lowercase(),
             "https://api.openalex.org/works?filter=doi:10.1000%2fab&per-page=1"
