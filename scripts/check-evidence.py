@@ -234,6 +234,22 @@ class Index(unittest.TestCase):
         self.cli("search", "Ada", "--local", "--source", "gedcom", "--year", "1880", ok=False)
         self.cli("search", "Ada", "--event", "BIRT", ok=False)
 
+    def test_place_virama(self):
+        self.load("gedcom", """0 HEAD
+0 @I1@ INDI
+1 NAME Ada /Vale/
+1 BIRT
+2 PLAC क्ल ক্ত
+0 @I2@ INDI
+1 NAME Ada Rose /Vale/
+1 BIRT
+2 PLAC कल কত
+0 TRLR""".encode())
+        flags = ["--local", "--source", "gedcom"]
+        for place, key in [("क्ल", "@I1@"), ("कल", "@I2@"), ("ক্ত", "@I1@"), ("কত", "@I2@")]:
+            hits = self.cli("search", "Ada", *flags, "--event", "BIRT", "--place", place)["hits"]
+            self.assertEqual([h["locator"] for h in hits], [key])
+
     def test_event_place_words_and_legacy_phrase(self):
         self.load("gedcom", """0 HEAD
 0 @I@ INDI

@@ -641,14 +641,15 @@ EVENTS = ("BIRT", "DEAT", "MARR", "BURI", "BAPM")
 
 def place_words(value):
     folded = unicodedata.normalize("NFD", value.casefold())
-    # Keep attached vowel signs and other class-zero marks within a word.
+    # Keep attached class-zero marks and viramas (combining class 9).
+    # Dropping the virama would make क्ल match कल.
     words = []
     current = []
     for char in folded:
         if char.isalnum():
             current.append(char)
         elif unicodedata.category(char).startswith("M"):
-            if current and not unicodedata.combining(char):
+            if current and unicodedata.combining(char) in (0, 9):
                 current.append(char)
         elif current:
             words.append("".join(current))
