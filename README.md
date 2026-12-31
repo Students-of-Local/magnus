@@ -71,7 +71,7 @@ Check the exit status and the printed receipt before using the file. A failed pr
 
 | Goal | Guides |
 | --- | --- |
-| Find the original | [Institutions](#find-a-publisher-or-institution) · [Papers](#find-a-particular-arxiv-paper-or-pdf) · [Scans](#find-the-page-that-mentions-a-name) · [Archives](#find-an-internet-archive-record-or-an-earlier-page) · [Citations](#check-what-research-actually-read) |
+| Find the original | [Institutions](#find-a-publisher-or-institution) · [Papers and textbooks](#find-papers-textbooks-and-archive-files) · [Scans](#find-the-page-that-mentions-a-name) · [Archives](#find-an-internet-archive-record-or-an-earlier-page) · [Citations](#check-what-research-actually-read) |
 | Find components | [CAD files](#find-a-cad-part-by-number) · [Standards](#check-standards-and-review-agent-resources) |
 | Investigate software | [API definitions](#find-the-definition-of-an-api-symbol) · [Pull requests and tests](#find-pull-requests-and-tests-in-a-public-github-repository) · [Models and datasets](#trace-a-hugging-face-repository-to-a-paper-and-back) |
 | Find practical help | [Public services](#find-public-services-in-english-or-spanish) · [Funding and jobs](#find-funding-jobs-and-free-courses) · [Public records](#look-up-a-public-record) · [Prices](#look-up-us-monthly-prices-and-indicators) |
@@ -563,6 +563,29 @@ Run `lss search --sources builtin:goodreads --timeout-ms 10000 --json -- "Middle
 LSS sends the public title, author or ISBN to [Open Library](https://openlibrary.org/dev/docs/api/search). It checks up to 15 works in catalog order. The first usable edition with its own Goodreads ID gets `scope: edition`. Otherwise `scope: work` means the ID belongs to a related edition and the language or printing can differ. Check the Open Library record in `url` before using `goodreads_url`. Missing IDs can mean no hits. This search never opens Goodreads or collects reviews or ratings.
 
 Use this for occasional lookups. Each process spaces these requests at least one second apart. Coordinate separate processes and follow [Open Library's usage limits](https://openlibrary.org/developers/api). For a private shelf, import your own Goodreads CSV offline with `python3 -I scripts/lss-evidence --db shelf.db import shelf --format csv < books.csv`. Search it with `python3 -I scripts/lss-evidence --db shelf.db search --local --batch shelf "Middlemarch"`. The local database is unencrypted.
+
+## Find papers, textbooks and archive files
+
+```sh
+ms search --no-cache --sources openalex --json -- "solar cell efficiency filetype:pdf"
+ms search --no-cache --sources open_textbooks --json -- "linear algebra filetype:pdf"
+ms search --no-cache --sources archive --json -- "Pride Prejudice filetype:torrent"
+```
+
+Use `papers` for broader discovery, `open_textbooks` for OpenAlex open-access books, and `doab` for the Directory of Open Access Books. Open-access books include research monographs. Check the title, edition and table of contents before treating one as a textbook.
+
+For OpenAlex hits, check `meta.doi` or `meta.openalex_id` to identify the work. Look for `meta.pdf_url` and up to three other copies in `meta.alternative_pdf_urls`. A repository link can expire or contain a preface, abstract or earlier draft. Compare the downloaded pages with the publication record and check reuse terms. Drop `filetype:pdf` to include records without a known PDF.
+
+For a torrent hit, open `meta.metadata_url` and check the item's current `files` list for the exact name and **Archive BitTorrent** format. The conventional `meta.torrent_url_candidate` can be missing or outdated. Check the item and its rights before downloading. Saving the descriptor does not download the collection or contact peers. A separate torrent client can expose your IP to peers.
+
+To keep an authorized file, inspect the URL first, then [save it](#save-a-web-page-or-download-a-file) to a directory you control. For example, after setting `url` to the selected public link:
+
+```sh
+mkdir -p downloads
+printf '%s\n' "$url" | ms save --direct - -o downloads --name reference --json
+```
+
+Direct mode reveals your IP to the server. Inspect the receipt and actual file type before opening it. An HTML page can be saved as Markdown and an unrecognized descriptor can have a `.bin` suffix.
 
 ## Find a particular arXiv paper or PDF
 
