@@ -870,6 +870,17 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             self.assertFalse(self.cli("search", "--local", "secretvalue")["hits"])
             self.assertNotIn(b"secretvalue", self.db.read_bytes())
 
+    def test_library_unicode_separators_never_start_a_new_field(self):
+        renderer = tool.with_name("lss-library")
+        for separator in ("\u2028", "\u2029", "\x85"):
+            record = f"0 @I@ INDI\n1 NOTE text{separator}1 NAME Not a name\n1 NAME Original"
+            reply = dict(batch="tree", locator="@I@", record=record, linked=[], more=False)
+            for flags in ([], ["--json"]):
+                out = subprocess.check_output([sys.executable, "-I", renderer, *flags],
+                                              input=json.dumps(reply).encode(), timeout=5)
+                self.assertIn(b"Original", out)
+                self.assertNotIn(b"Not a name", out)
+
     def test_library_views(self):
         renderer = tool.with_name("lss-library")
 
@@ -920,8 +931,11 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         full = json.dumps(reply).encode().ljust(262144)
         for options in [(), ("--json",)]:
             render(full, *options)
+            note = dict(tree, record=tree["record"] + "\n1 NOTE text\u20281 FAMS @nested@")
+            self.assertNotIn(b"@nested@", render(note, *options))
             render(reply, *options, "--title", "x" * 120 + " ", ok=False)
-            for bad in [full + b" ", dict(reply, hits=reply["hits"] * 21),
+            for bad in [dict(tree, record="0 @I@ INDI\n1 NAME Ada"),
+                        full + b" ", dict(reply, hits=reply["hits"] * 21),
                         dict(tree, record="0 @I@ INDI\n0 @J@ INDI\n1 FAMC @F@"),
                         dict(tree, record="0 @I@ INDI\n1 NAME Ada\r1 NOTE private-sentinel\n1 FAMC @F@"),
                         dict(tree, linked=[], record="0 @I@ INDI\n0 @J@ INDI\n1 NAME private-sentinel"),
@@ -988,6 +1002,11 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         def people(key):
             return self.cli("show", "tree", key, "--relatives")
         result = people("@I@")
+        for options in [(), ("--json",)]:
+            page = subprocess.check_output([sys.executable, "-I", tool.with_name("lss-library"), *options],
+                                           input=json.dumps(result).encode(), timeout=5)
+            self.assertNotIn(b"@nested@", page)
+            self.assertIn(b"First", page)
         self.assertTrue(result["more"])
         links = result["linked"]
         self.assertEqual([(r["from"], r["tag"], r["locator"]) for r in links],

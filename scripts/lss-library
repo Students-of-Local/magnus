@@ -55,7 +55,7 @@ def family(data):
         if raw is not None:
             lines = text(raw).split("\n")
             require(lines[0] == f"0 {key} {kind}")
-            require(raw.splitlines() == lines and len(lines) > 1)
+            require("\r" not in raw and len(lines) > 1)
             previous = 0
             for line in lines[1:]:
                 field = re.fullmatch(r"([1-9][0-9]?) [A-Z_][A-Z0-9_]*(?: .*)?", line)
