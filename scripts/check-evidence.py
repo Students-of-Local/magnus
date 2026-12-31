@@ -1782,6 +1782,7 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
                 return result, reads
 
             fast, count = run()
+            self.assertTrue(any("JOIN main.evidence_content" in sql for sql in trace))
             self.assertEqual([r["locator"] for r in fast["hits"]], ["row 2", "@I0@", "@I1@"])
             self.assertTrue(fast["more"])
             self.assertLess(count, 20)
@@ -1790,6 +1791,17 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
             self.assertEqual(original, fast)
             if baseline:  # Some SQLite builds omit virtual table statements from tracing.
                 self.assertGreaterEqual(baseline, 500)
+            db.execute("DELETE FROM evidence")
+            db.executemany("INSERT INTO evidence VALUES('notes',?,'','atlas',?,?)", [
+                ("z", "first", "a"), ("a", "line", "b"), ("a", "line", "a"),
+                ("b", "first", "z"), ("a", "other", "a"),
+            ])
+            ties, _ = run()
+            self.assertEqual([(h["url"], h["locator"], h["batch"]) for h in ties["hits"]],
+                             [("a", "line", "a"), ("a", "line", "b"), ("a", "other", "a")])
+            with patch.dict(lookup.__globals__, standard_content=lambda _: False):
+                self.assertEqual(run()[0], ties)
+            db.rollback()
             for args.source, args.batch in [("notes", None), (None, "tree"), ("csv", "other")]:
                 filtered, _ = run()
                 with patch.dict(lookup.__globals__, standard_content=lambda _: False):
@@ -1801,6 +1813,11 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
 
         module = runpy.run_path(str(tool))
         args = SimpleNamespace(local=True, source=None, batch=None, limit=3, after=None)
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE VIRTUAL TABLE " + module["EVIDENCE_FTS"])
+            self.assertTrue(module["standard_content"](db))
+            db.execute("ALTER TABLE evidence_content ADD COLUMN unexpected")
+            self.assertFalse(module["standard_content"](db))
         with closing(sqlite3.connect(":memory:")) as db:
             db.executescript("""
                 CREATE TABLE records(source,url,title,body,locator,batch);
