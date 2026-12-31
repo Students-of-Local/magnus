@@ -2,6 +2,7 @@ mod bytes;
 mod doctor;
 mod extra_cmds;
 mod files;
+mod key_help;
 mod local;
 mod microfilm;
 mod page;
@@ -68,6 +69,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Show one provider's official access guide offline. Never supply a token.
+    KeyHelp { provider: String },
     /// Advertise private map and crawl support before receiving a site name.
     #[command(hide = true)]
     SiteRoute,
@@ -75,6 +78,8 @@ enum Commands {
     Bytes(bytes::Args),
     /// Read static UTF-8 HTML from stdin offline. No browser, scripts or network access.
     Page(page::Args),
+    /// Follow public HTML links and GET search forms from a JSON plan on stdin.
+    Follow,
     /// Collect JSON, JSONL, CSV or TSV from stdin into a private JSONL dataset. See docs/datasets.md.
     #[command(disable_help_flag = true)]
     Collect {
@@ -765,6 +770,20 @@ enum RedditAction {
 
 #[derive(Subcommand)]
 enum MediaAction {
+    /// Find text in a public YouTube description, up to 50 top-level comments or captions. Returns JSON.
+    YoutubeText {
+        #[arg(allow_hyphen_values = true)]
+        video_id: String,
+        query: String,
+        #[arg(long,default_value="description",value_parser=["description","comments","transcript"])]
+        field: String,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long, short, default_value_t = 5)]
+        limit: usize,
+        #[arg(long)]
+        proxy: bool,
+    },
     /// Search currently live Twitch channels. Direct public request with explicit authorization.
     Live {
         query: String,
@@ -796,7 +815,7 @@ enum MediaAction {
     },
     Search {
         query: String,
-        /// Platform: ytsearch (default), scsearch, ytsearchdate, rumble, twitch, odysee, podcasts
+        /// Platform: ytsearch (default), scsearch, rumble, twitch, odysee, podcasts, ytsearchdate (newest estimates first within 25 YouTube matches)
         #[arg(long, default_value = "ytsearch")]
         platform: String,
         #[arg(long, short, default_value_t = 8)]
@@ -1087,6 +1106,9 @@ pub fn start(name: &'static str) {
                 .and_then(|mut matches| Cli::from_arg_matches_mut(&mut matches));
             let cli = match parsed {
                 Ok(cli) => cli,
+                Err(e) if e.use_stderr() && is_command("key-help", std::env::args_os().skip(1)) => {
+                    return json_exit(Err(key_help::invalid()));
+                }
                 Err(e) if e.use_stderr() && is_command("page", std::env::args_os().skip(1)) => {
                     return json_exit(Err(page::invalid()));
                 }
@@ -1129,6 +1151,9 @@ pub fn start(name: &'static str) {
                 }
                 Err(e) => e.exit(),
             };
+            if let Commands::KeyHelp { provider } = &cli.command {
+                return json_exit(key_help::guide(provider));
+            }
             if let Commands::SiteRoute = cli.command {
                 return json_exit(Ok(json!({"private_sites": 1})));
             }
@@ -1267,7 +1292,12 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
+        Commands::Follow => {
+            let result = lss_core::crawl::follow::run(&cfg.network, std::io::stdin()).await?;
+            println!("{result}");
+        }
         Commands::CheckSource
+        | Commands::KeyHelp { .. }
         | Commands::SiteRoute
         | Commands::Page(_)
         | Commands::Bytes(_)
@@ -1929,6 +1959,31 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Media { action } => match action {
+            MediaAction::YoutubeText {
+                video_id,
+                query,
+                field,
+                lang,
+                limit,
+                proxy,
+            } => {
+                let search = media::youtube_text::Search::new(video_id, query, field, lang, limit)?;
+                let transport = resolve_transport(
+                    global_private,
+                    global_tor,
+                    proxy,
+                    None,
+                    &cfg,
+                    Some(&proxies),
+                )
+                .await?;
+                println!(
+                    "{}",
+                    search
+                        .run(transport.proxy_url.as_deref(), &cfg.media)
+                        .await?
+                );
+            }
             MediaAction::Live {
                 query,
                 twitch_stdin,

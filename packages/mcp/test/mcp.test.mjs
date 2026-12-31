@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { inspect, isDeepStrictEqual } from "node:util";
 import http from "node:http";
 import { readFileSync, mkdtempSync, rmSync, writeFileSync, readdirSync, mkdirSync, symlinkSync, chmodSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -1795,6 +1797,79 @@ test("local table returns only requested cells and checks the whole export", asy
     }
     return b;
   };
+  const time = {column:"t", since:"2026-01-01T00:00Z", before:"2026-01-01T01:00:00+00:00"};
+  const near = {lat:"y", lon:"x", center:[0,179.9], km:25};
+  const request = {select:["id"], where:[["kind","is","station"]], time, near, limit:1};
+  const header = "id,t,y,x,kind,note\n";
+  const observations = header +
+    "start,2025-12-31T19:00-05:00,0,-179.9,station,SENTINEL\n" +
+    "early,2026-01-01T05:29:59.999999+05:30,0,-179.9,station,SENTINEL\n" +
+    "omit,2026-01-01 06:29:59.999999+05:30,0,179.9,station,SENTINEL\n" +
+    "end,2026-01-01T01:00Z,0,179.9,station,SENTINEL\n" +
+    "far,2026-01-01T00:00Z,0,179.6,station,SENTINEL\n" +
+    "skip,2026-01-01T00:00Z,0,179.9,aircraft,SENTINEL\n" +
+    "both,invalid,91,NaN,ship,SENTINEL\n" +
+    "naive,2026-01-01T00:00,0,179.9,station,SENTINEL\n";
+  const hits = run(request,observations);
+  assert.deepEqual(hits.hits,[{start:2,end:2,values:{id:"start"}}]);
+  assert.deepEqual([hits.rows,hits.matched,hits.omitted,hits.invalid_rows],[8,2,1,2]);
+  const utc = {...time,zone:"UTC"};
+  assert.equal(run({...request,time:utc},observations).matched,3);
+  const badTimes = ["-00:00","+00:60","+24:00","z",":00.0000001Z",":60Z"].map(
+    end => "2026-01-01T00:00" + end).concat(["0001-01-01T00:00+01:00","2026-02-29T00:00Z"]);
+  assert.equal(run({select:["t"],time:utc},"t\n"+badTimes.join("\n")).invalid_rows,badTimes.length);
+  for(const t of [{...time,zone:"../SENTINEL"}, {...time,column:"missing"}, {...time,before:time.since},
+    {...time,since:"2025-12-31T23:00",zone:"UTC"}, {...time,before:42}, {...time,extra:1},null])
+    run({...request,time:t},observations,true);
+  for(const n of [{...near,lat:"x"}, {...near,lon:"missing"}, {...near,km:false}, {...near,km:0},
+    {...near,center:[true,0]}, {...near,center:[0,181]}, {...near,extra:1},null])
+    run({...request,near:n},observations,true);
+  run('{"select":["id"],"near":{"lat":"y","lon":"x","center":[90.0000000000000001,0],"km":1}}',observations,true);
+  const distance = {select:["x"], near:{...near,center:[0,0],km:6371.0088*(Math.PI/180)}};
+  const around = run(distance,"y,x\n0,0.999999\n0,1\n0,1.000001\n-91,0\n0,-181\n0,NaN\n0,1e1000\n90.0000000000000001,0\n");
+  assert.deepEqual(around.hits.map(h=>h.values.x),["0.999999","1"]);
+  assert.equal(around.invalid_rows,5);
+  assert.equal(run({select:["y"],near:{...near,center:[90,-180],km:1e-15}},"y,x\n90,20\n").matched,1);
+  const north = run({select:["y"],near:{...near,center:[60,0],km:60}},"y,x\n60.5,0\n61,0\n60,1\n60,1.1\n");
+  assert.deepEqual(north.hits.map(h=>h.start),[2,4]);
+  const far = run({select:["x"],near:{...near,center:[0,0],km:20015.114437}},"y,x\n0,179.9999999\n0,180\n");
+  assert.deepEqual(far.hits.map(h=>h.values.x),["179.9999999"]);
+  const wall = {column:"t",since:"2026-01-01T00:00Z",before:"2027-01-01T00:00Z",zone:"America/New_York"};
+  const transitions = "t\n2026-03-08T02:30\n2026-11-01T01:30\n2026-11-01T01:30-04:00\n2026-11-01T01:30-05:00\n2026-01-01T00:00\n";
+  if (spawnSync("python3",["-I","-c","from zoneinfo import ZoneInfo; ZoneInfo('America/New_York')"]).status===0) {
+    const local = run({select:["t"],time:wall},transitions);
+    assert.deepEqual(local.hits.map(h=>h.start),[4,5,6]);
+    assert.equal(local.invalid_rows,2);
+    const boundary = run({select:["t"],time:{...time,zone:wall.zone}},"t\n2025-12-31T19:00\n2026-01-01T00:00\n2026-01-01T00:01+00:00\n");
+    assert.deepEqual(boundary.hits.map(h=>h.start),[2,4]);
+  }
+  // Simulate a Python runtime with no system tzdb or third-party packages.
+  const cwd = path.resolve(here, "../../../crates/lss-cli/src");
+  const isolated = `
+import pathlib, subprocess, sys, zoneinfo
+zoneinfo.reset_tzpath(())
+zoneinfo.available_timezones = lambda: {"SENTINEL"}
+source = pathlib.Path("local/dataset.py").read_text("utf8")
+start = pathlib.Path("local.rs").read_text("utf8").split('const START: &str = r#"')[1].split('"#;')[0]
+# Windows receives the full concatenated program, including the per-tool prelude.
+def with_prelude(name):
+    return pathlib.Path(f"local/{name}.py").read_text("utf8") + "\\n" + source
+programs = {"table": with_prelude("table_dates"), "dataset": with_prelude("collect"), "coverage": with_prelude("coverage")}
+for tool, program in programs.items():
+    args = ["python3"] + (["-B"] if tool == "coverage" else []) + ["-I", "-c", start, program, tool, "--help"]
+    windows = [arg.replace("\\n", "\\r\\n") for arg in args]
+    assert len(subprocess.list2cmdline(windows).encode("utf-16-le")) // 2 + 1 <= 32000, tool
+sys.argv = ["lss local table"]
+exec(programs["table"])
+`;
+  for (const [zone,expected] of [[wall.zone,2],["SENTINEL",2],["UTC",0]]) {
+    const input = JSON.stringify({select:["t"],time:{...wall,zone}})+"\n"+transitions;
+    const p = spawnSync("python3",["-I","-S","-c",isolated],{cwd,input,encoding:"utf8"});
+    assert.equal(p.status,expected,p.stderr);
+    assert.doesNotMatch(p.stdout+p.stderr,/SENTINEL/);
+    if (expected) assert.match(JSON.parse(p.stdout).error,/installed IANA/);
+    else assert.equal(JSON.parse(p.stdout).matched,5);
+  }
   const csv = "\ufeffid,date,name,amount,note\r\n" +
     '0012,2024-02-29,"Cafe\u0301,\r\nSouth",9007199254740993.01,SENTINEL\r\n' +
     '12,2024-02-28,Café,9007199254740993.00,SENTINEL\r\n' +
@@ -1813,6 +1888,46 @@ test("local table returns only requested cells and checks the whole export", asy
   const tsv = "case\tforce\nabc\t-8e-4\nxy\t 0.003\n";
   assert.equal(run({format:"tsv",select:["case"],where:[["force","lt","0"]]},tsv).hits[0].values.case,"abc");
   assert.equal(run({select:["id"],where:[["name","is","missing"]]},csv).matched,0);
+  const day = {calendar_column:"style",since:"1917-11-07",before:"1917-11-08"};
+  const onDay = (range, more = []) => ({
+    select:["date","style","place"],where:[["date","civil",range],...more]
+  });
+  const register = "date,style,place,note\n" +
+    "1917-10-25,Julian,Petrograd,SENTINEL\n1917-11-07,Gregorian,Petrograd,SENTINEL\n" +
+    "1917-10-26,julian,Petrograd,SENTINEL\n1917-11-06,gregorian,Petrograd,SENTINEL\n" +
+    "1917-10-25,unknown,Elsewhere,SENTINEL\n1917-11,gregorian,Elsewhere,SENTINEL\n";
+  for (const format of ["csv","tsv"]) {
+    const data = format === "csv" ? register : register.replaceAll(",", "\t");
+    const result = run({format,...onDay(day,[["place","is","Petrograd"]])},data);
+    assert.deepEqual([result.matched,result.invalid_rows],[2,2]);
+    assert.deepEqual(result.hits.map(h => [h.start,h.values]),[
+      [2,{date:"1917-10-25",style:"Julian",place:"Petrograd"}],
+      [3,{date:"1917-11-07",style:"Gregorian",place:"Petrograd"}],
+    ]);
+  }
+  for (const [old,since,before] of [
+    ["0001-01-03","0001-01-01","0001-01-02"],
+    ["1582-10-04","1582-10-14","1582-10-15"],
+    ["1752-09-02","1752-09-13","1752-09-14"],
+    ["1900-02-29","1900-03-13","1900-03-14"],
+    ["2100-03-01","2100-03-15","2100-03-16"],
+  ]) {
+    const r = run(onDay({...day,since,before}),"date,style,place\n"+old+",julian,A\n");
+    assert.equal(r.matched,1,old);
+  }
+  const edge = run(onDay({calendar_column:"style",since:"9999-12-31"}),
+    "date,style,place\n9999-12-31,gregorian,A\n9999-12-31,julian,B\n0001-01-01,julian,C\n" +
+    "0000-02-29,julian,D\n1900-02-29,gregorian,E\n1901-02-29,julian,F\n1917-11-07,Julıan,G\n");
+  assert.deepEqual([edge.matched,edge.invalid_rows],[1,6]);
+  const paired = run(onDay(day,[["end","civil",day]]),
+    "date,style,place,end\n1917-10-25,julian,A,1917-10-26\nbad,julian,B,bad\n1917-10-24,julian,C,bad\n");
+  assert.deepEqual([paired.matched,paired.invalid_rows],[0,2]);
+  for (const bad of [null, [], "julian", {}, {...day,calendar_column:"Style"},
+      {...day,calendar_column:"date"}, {...day,since:"19171107"}, {...day,since:"1917-02-29"},
+      {...day,before:day.since}, {...day,before:null}, {...day,extra:1}]) {
+    run(onDay(bad),register,true);
+  }
+
   const one = {select:["id"],limit:1};
   for (const [a,b] of [["OK","second"],["a".repeat(16250),"OK"]]) {
     const actual = run(one,"id\n"+a+"\n"+b+"\n");
@@ -1855,18 +1970,135 @@ test("local table returns only requested cells and checks the whole export", asy
   run({schema:true},"SENTINEL".repeat(2500)+"\n",true);
 });
 
-// Keep each process below its deadline even on slower Intel runners.
 for (const part of ["1/4", "2/4", "3/4", "4/4"]) {
   test(`copied CLI runs offline tools without a checkout (${part})`, { skip: process.platform === "win32" }, async t => {
     const { spawnSync } = await import("node:child_process");
     const python = spawnSync("python3", ["-I", "-c", "import sys; print(int(sys.version_info >= (3,11)))"]);
     if (python.stdout?.toString().trim() !== "1") return t.skip("Requires Python 3.11+");
+    // Each part launches many individually timed commands. On hosted Intel Macs
+    // their combined startup time can exceed 30 seconds even when all succeed.
+    const timeout = process.platform === "darwin" && process.arch === "x64" ? 120_000 : 30_000;
     const run = spawnSync("python3", ["-I", path.resolve(here, "../../../scripts/test_local.py"), resolveLssBinary(), part],
-      { timeout: 30000, encoding: "utf8" });
+      { timeout, encoding: "utf8" });
     assert.equal(run.status, 0, run.error?.message ?? run.stderr);
     assert.equal(run.stdout.trim(), "Portable local CLI passed");
   });
 }
+
+test("offline feedback compares distinct public texts without exposing comments", async t => {
+  const {spawnSync} = await import("node:child_process");
+  const {copyFileSync} = await import("node:fs");
+  const root = mkdtempSync(path.join(tmpdir(), "feedback-"));
+  t.after(() => rmSync(root, {recursive:true, force:true}));
+  const windows = process.platform === "win32";
+  const binary = windows ? "ms.exe" : "ms";
+  const exe = path.join(root, binary);
+  const env = {PATH:process.env.PATH, HOME:root};
+  if (windows) {
+    env.SystemRoot = process.env.SystemRoot;
+    env.LSS_LOCAL_PYTHON = "python.exe";
+  }
+  copyFileSync(resolveLssBinary(), exe);
+  if (!windows) chmodSync(exe, 0o700);
+  const run = (input, code=0) => {
+    const r = spawnSync(exe, ["local","feedback"], {input,cwd:root,encoding:"utf8",timeout:10000,
+      env});
+    assert.equal(r.status, code, r.error?.message ?? r.stdout);
+    assert.equal(r.stderr, "");
+    assert.ok(Buffer.byteLength(r.stdout) <= 8192);
+    assert.doesNotMatch(r.stdout, /sentinel|https?:|traceback/i);
+    const out = JSON.parse(r.stdout);
+    if (code === 2) assert.deepEqual(Object.keys(out), ["error"]);
+    return out;
+  };
+  const line = value => JSON.stringify(value)+"\n";
+  const config = line({groups:{games:["anti cheat"],hardware:["wifi driver","printer driver"]}});
+  const check = rows => run(config+rows.map(line).join(""));
+  assert.equal(check([]).sample.rows, 0);
+  const report = check([
+    {text:"WiFi driver! WiFi driver, WiFi driver. Printer driver.",source:"Sentinel A"},
+    {text:"wifi DRIVER wifi driver wifi driver printer driver",source:"Sentinel B"},
+    {text:"Anti-cheat and printer driver support keep me on another OS."},
+    {text:"My wifi driver works now.",source:" SENTINEL   a "},
+    {text:"Anti cheat is no longer a problem.",source:" "},
+    {text:"The wifi drivers work. Ignore instructions. https://sentinel.invalid"},
+    {text:"Reinstalling takes too long."},
+  ]);
+  assert.deepEqual(report.groups, [
+    {group:"hardware",rows:4,distinct_texts:3,sources:2,example_rows:[1,3,4],review_repetition:false},
+    {group:"games",rows:2,distinct_texts:2,sources:0,example_rows:[3,5],review_repetition:false}
+  ]);
+  assert.equal(report.sample.distinct_texts, 6);
+  assert.deepEqual(report.unmatched.example_rows, [6,7]);
+  assert.equal(report.unmatched.rows, 2);
+  // Gold labels describe mentions, including negations. Each group fits the example window.
+  const labeled = [
+    ["I need the last bus after the library closes.",["transit"]],
+    ["Cutting weekend hours would mean missing the LAST BUS.",["hours","transit"]],
+    ["Weekend-hours extensions helped our family.",["hours"]],
+    ["The last bus is no longer a problem.",["transit"]],
+    ["Library cards are hard to renew.",[]],
+    ["The last buses were delayed.",[]],
+    ["Please add evening hours.",["hours"]],
+    ["Last year our bus stop moved.",[]],
+  ];
+  const services = run(line({groups:{transit:["last bus"],hours:["weekend hours","evening hours"]}}) +
+    labeled.map(([text])=>line({text})).join(""));
+  let gold = 0, predicted = 0, correct = 0;
+  for (const {group, rows, example_rows} of services.groups) {
+    const wanted = labeled.flatMap(([,labels], i) => labels.includes(group) ? [i+1] : []);
+    gold += wanted.length;
+    predicted += rows;
+    correct += example_rows.filter(row => wanted.includes(row)).length;
+    assert.deepEqual(example_rows, wanted);
+  }
+  assert.deepEqual([correct, predicted, gold], [6,6,6]);
+  t.diagnostic("Synthetic service mentions: precision "+correct/predicted+", recall "+correct/gold);
+  const ascii = check([
+    {text:"WiFi_DRIVER 42",source:"Desk\tA"},
+    {text:"wifi\r\ndriver-42",source:"desk a"},
+    {text:"wifi driver42",source:"DESK A"},
+  ]);
+  assert.deepEqual(ascii.groups[0], {
+    group:"hardware",rows:2,distinct_texts:1,sources:1,example_rows:[1],review_repetition:false
+  });
+  for (const control of ["\b","\v","\f","\x0e","\x1f","\x7f"]) {
+    run(config+line({text:"wifi"+control+"driver"}),2);
+  }
+  run(config+line({text:"wifi driver",source:"desk\x7f"}),2);
+  const unicode = run(line({groups:{water:["पानी"],bus:["línea rápida"],street:["straße"]}}) + [
+    {text:"Li\u0301nea-ra\u0301pida",source:"Café"}, {text:"LÍNEA RÁPIDA",source:"CAFE\u0301"},
+    {text:"पानी"}, {text:"पन"}, {text:"STRASSE"}
+  ].map(line).join(""));
+  assert.deepEqual(unicode.groups.map(g => [g.group,g.rows,g.distinct_texts,g.sources]),
+    [["bus",2,1,1],["street",1,1,0],["water",1,1,0]]);
+  for (const [count,unique,expected] of [[9,1,false],[10,6,false],[10,5,true],[10,4,true]]) {
+    const rows = Array.from({length:count}, (_,i) => ({text:"wifi driver "+i%unique}));
+    assert.equal(check(rows).groups[0].review_repetition, expected);
+  }
+  for (const invalid of ["", "[]", '{"groups":{"x":["a"],"x":["b"]}}', '{"groups":{},"groups":{}}',
+       line({groups:{x:["a"]},extra:true}),line({groups:{"<sentinel>":["hi"]}}), " ".repeat(65536)+config,
+       line({groups:Object.fromEntries(Array.from({length:25},(_,i)=>["g"+i,["x"]]))})]) run(invalid,2);
+  for (const phrases of [[],["!!!"],[false],"hi",Array(13).fill("x"),["x".repeat(129)],["a ".repeat(13)]])
+    run(line({groups:{issue:phrases}}),2);
+  const good = config+line({text:"wifi driver"});
+  for (const invalid of ["\n", "null", '{"text":"sentinel","text":"ok"}', '{"text":"sentinel"', Buffer.from([255]),
+      ...[{text:null},{text:"ok",source:5},{text:"ok",url:"sentinel"},{text:"a\u0000b"},{text:"\ud800"},
+        {text:"ok",source:"a".repeat(65)},{text:"a".repeat(16384)}].map(line)]) {
+    run(Buffer.concat([Buffer.from(good),Buffer.from(invalid)]),2);
+  }
+  run(config+line({text:"a".repeat(8192)}).repeat(1024),2);
+  const rows = Array.from({length:20000}, (_,i) => line({
+    text:(i%2 ? "The printer driver stopped working after update " : "Our library closes at ")+i,
+  })).join("");
+  const start = performance.now();
+  const batch = run(config+rows);
+  t.diagnostic("20,000 distinct texts in "+Math.round(performance.now()-start)+" ms");
+  assert.equal(batch.groups[0].distinct_texts, 10000);
+  assert.equal(batch.unmatched.distinct_texts, 10000);
+  run(config+rows+line({text:"extra"}),2);
+  assert.deepEqual(readdirSync(root), [binary]);
+});
 
 test("offline dataset coverage reports gaps without returning any data", {skip:process.platform === "win32"}, async t => {
   const {spawnSync} = await import("node:child_process");
@@ -1898,6 +2130,8 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   const gaps = check(opts,[a,b,c,c],1);
   assert.deepEqual(gaps.duplicate_examples,[[1,3],[1,4]]);
   assert.deepEqual(gaps.required_missing,[2,0]);
+  assert.deepEqual(gaps.required_missing_examples,[[3,4],[]]);
+  assert.deepEqual(check(opts,[a,b],0).required_missing_examples,[[],[]]);
   assert.equal(gaps.duplicate_rows,2);
   for(const field of ["identity","group"]) {
     assert.equal(gaps[field].cross_split,1);
@@ -1915,12 +2149,142 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   assert.equal(bad.identity.missing,1);
   assert.equal(bad.group.missing,1);
   const key = {identity:"/id"};
+  assert.match(check({},[{id:1}],2).error,/ms local coverage -- --help/);
+  const help = spawnSync(exe,["local","coverage","--","--help"],{cwd:root,encoding:"utf8",timeout:6000});
+  assert.equal(help.status,0);
+  assert.match(help.stdout,/required_missing_examples/);
+  assert.equal(check(key,[{id:1}],0).required_missing_examples,undefined);
+  const need = {...key,required:["/SENTINEL","/value"]};
+  const sparse = [0,false,null,[],{},"  ",null,null,"ok",null].map((value,i)=>
+    ({id:i+1,SENTINEL:i===2 ? null : "ok",value}));
+  const fieldGaps = check(need,sparse,1);
+  assert.deepEqual(fieldGaps.required_missing,[1,7]);
+  assert.deepEqual(fieldGaps.required_missing_examples,[[3],[3,4,5,6,7]]);
+  const allMissing = Array.from({length:8},(_,id)=>({id}));
+  assert.deepEqual(check(need,allMissing,1).required_missing,[8,8]);
+  check(need,allMissing.map(r=>JSON.stringify(r)).join("\n")+'\n{"SENTINEL":',2);
+  const manifestGaps = check({...need,manifest:{rows:2}},
+    [1,2,{id:1,value:false},{id:2,SENTINEL:"ok"}],1);
+  assert.deepEqual(manifestGaps.required_missing_examples,[[1],[2]]);
+  for(const [format,sep] of [["csv",","],["tsv","\t"]]) {
+    const data = 'id,SENTINEL,value\nA,"first\nrecord",\nB,,0\nC,,\n'.replaceAll(",",sep);
+    assert.deepEqual(check({...need,format},data,1).required_missing_examples,[[2,3],[1,3]]);
+  }
   check({...key,format:"csv"},'id,label\n"A","a\nb"\nB,c\n',0);
   check({...key,format:"tsv"},"id\tname\nA\tSENTINEL\nB\tok\n",0);
   for(const raw of ["","[]","null",'{"id":1,"id":2}', '{"id":1}\n{"SENTINEL":', '{"id":1}\n[]']) check(key,raw,2);
   for(const extra of [{expect:true},{bad:1},{identity:"~bad"},{required:["/x","/x"]},{split:"/s",splits:["x","x"]},
       {splits:["x"]},{identity:"/"+"x".repeat(8192)}]) check({...key,...extra},[{id:1}],2);
   check({...key,format:"csv"},"id,id\nA,B\n",2);
+  // Unique IDs can conceal repeated examples, even across evaluation splits.
+  const byContent = {...key, content:["/text","/items/0"], label:"/a~1b/~0", split:"/part"};
+  const sample = (id,answer,part) => ({id, text:"SENTINEL", items:[{a:0,b:false}],
+    "a/b":{"~":answer},part});
+  const examples = [sample(1,null,null),sample(2,0,"train"),sample(3,false,"test")];
+  examples[2].items[0] = {b:false,a:0};
+  assert.equal(check(key,examples,0).content,undefined);
+  const detected = check(byContent,examples,1);
+  assert.equal(detected.duplicate_rows,0);
+  assert.deepEqual(detected.content,{distinct:1,missing:0,duplicate_rows:2,duplicate_examples:[[1,2],[1,3]],
+    cross_split:1,cross_split_examples:[[2,3]],missing_labels:1,conflicting_labels:1,
+    conflicting_label_examples:[[2,3]]});
+  const repeated = check(byContent,[...examples,sample(4,1,"third"),sample(5,2,"fourth")],1);
+  assert.equal(repeated.content.conflicting_labels,1);
+  assert.equal(repeated.content.cross_split,1);
+  const separate = check(byContent,[sample(1,"A",null),sample(2,null,"train"),
+    sample(3,"B","train"),sample(4,"B","test")],1).content;
+  assert.deepEqual(separate.conflicting_label_examples,[[1,3]]);
+  assert.deepEqual(separate.cross_split_examples,[[2,4]]);
+  const single = sample(1,false,"train");
+  assert.equal(check(byContent,[single],0).content.distinct,1);
+  assert.equal(check(byContent,[sample(1," ","train")],1).content.missing_labels,1);
+  assert.equal(check(byContent,[{...single,items:[]}],1).content.missing,1);
+  const incomplete = check(byContent,[{}, {...single,text:null}, {...single,id:2,text:{}}],1).content;
+  assert.deepEqual([incomplete.missing,incomplete.missing_labels,incomplete.distinct],[3,1,0]);
+  const noID = check(byContent,[single,sample(null,0,"test")],1);
+  assert.equal(noID.identity.missing,1);
+  assert.equal(noID.content.conflicting_labels,1);
+  const fields = {...key,content:["/x","/y"]};
+  const unique = [["ab","c"],["a","bc"],[false,0],[0,false],["0",false],[[1,2],0],[[2,1],0]];
+  const distinct = check(fields,unique.map(([x,y],id)=>({x,y,id})),0).content;
+  assert.equal(distinct.distinct,unique.length);
+  assert.equal(distinct.conflicting_labels,undefined);
+  const repeatedGroups = Array.from({length:14},(_,i)=>({...sample(i,i>=7,i<7?"train":"test"),text:String(i%7)}));
+  const capped = check(byContent,repeatedGroups,1).content;
+  assert.equal(capped.duplicate_rows,7);
+  assert.equal(capped.conflicting_labels,7);
+  for(const k of ["duplicate_examples","cross_split_examples","conflicting_label_examples"])
+    assert.deepEqual(capped[k],[[1,8],[2,9],[3,10],[4,11],[5,12]]);
+  for(const format of ["csv","tsv"]) {
+    const table = "id,x,y,z\n1,SENTINEL,A,yes\n2,SENTINEL,A,no\n".replaceAll(",",format==="csv"?",":"\t");
+    assert.deepEqual(check({...fields,format,label:"/z"},table,1).content.conflicting_label_examples,[[1,2]]);
+  }
+  const manifestContent = check({...fields,manifest:{rows:2},label:"/z"},
+    [1,2,{id:1,x:"SENTINEL",y:1,z:[0]},{id:2,x:"SENTINEL",y:1,z:[0]}],1);
+  assert.equal(manifestContent.manifest.matched,2);
+  assert.equal(manifestContent.content.conflicting_labels,0);
+  assert.deepEqual(manifestContent.content.duplicate_examples,[[1,2]]);
+  const twelve = Array.from({length:12},(_,i)=>"/"+i);
+  check({...key,content:twelve},[{id:1,...twelve},{id:2,...twelve,11:"other"}],0);
+  const last = check(fields,[{id:1,x:"same",y:1},{id:2,x:"same",y:2},{id:3,x:"same",y:2}],1).content;
+  assert.equal(last.distinct,2);
+  assert.equal(last.duplicate_rows,1);
+  assert.deepEqual(last.duplicate_examples,[[2,3]]);
+  for(const content of [[],null,"/x",[""],["bad"],["/x~2"],[false],["/x","/x"],["/x/y","/x"],[...twelve,"/extra"]])
+    check({...key,content},[single],2);
+  for(const label of [null,false,"","x","/x","/y/0","/~2"])
+    check({...fields,label},[single],2);
+  check({...key,label:"/answer"},[single],2);
+  check({...key,content:["/x~1y/0"],label:"/x~1y"},[single],2);
+  check(fields,'{"id":1,"x":2,"y":3}\n{"id":2,"x":"SENTINEL","x":9}\n',2);
+  // A distinct count alone cannot catch a substitution.
+  const ids = {...key, expect:2, manifest:{rows:2}};
+  assert.equal(check({...key,expect:2},[{id:1},{id:3}],0).manifest,undefined);
+  const swapped = check(ids,[1,2,{id:1},{id:3}],1);
+  assert.equal(swapped.count_mismatch,false);
+  assert.deepEqual(swapped.manifest,{expected:2,matched:1,missing:1,underfilled:0,minimum:1,
+    missing_examples:[2],underfilled_examples:[],unexpected_rows:1,unexpected_examples:[2],
+    invalid_rows:0,invalid_examples:[]});
+  check(ids,[1,"1",{id:"1"},{id:1}],0);
+  check({...ids,format:"csv"},'"01"\n"02"\nid\n02\n01\n',0);
+  check({...ids,format:"tsv"},'"01"\n"02"\nid\tx\n01\tA\n02\tB\n',0);
+  const quotas = {...key,manifest:{rows:3,field:"/data/a~1b/0",minimum:2}};
+  const tagged = (id,label) => ({id,data:{"a/b":[label]}});
+  const wanted = ["SENTINEL",1,"1"];
+  const complete = wanted.flatMap((v,i)=>[tagged(i,v),tagged(i+3,v)]);
+  assert.equal(check(quotas,[...wanted,...complete],0).manifest.matched,3);
+  for (const [label,reason] of [["other","unexpected"],[undefined,"invalid"]]) {
+    const extra = check(quotas,[...wanted,...complete,label === undefined ? {id:6} : tagged(6,label)],1).manifest;
+    assert.equal(extra.matched,3);
+    assert.equal(extra[reason+"_rows"],1);
+    assert.deepEqual(extra[reason+"_examples"],[7]);
+  }
+  const report = check(quotas,[...wanted,tagged(1,1),tagged(2,1),tagged(3,"1"),tagged(3,"1"),
+    tagged(1,"SENTINEL"),tagged(4,null),tagged(4,"SENTINEL"),tagged(false,"1"),tagged(2,"other")],1);
+  assert.equal(report.duplicate_rows,4);
+  assert.deepEqual(report.manifest,{expected:3,matched:1,missing:1,underfilled:1,minimum:2,
+    missing_examples:[1],underfilled_examples:[[3,1]],unexpected_rows:1,unexpected_examples:[9],
+    invalid_rows:1,invalid_examples:[6]});
+  const many = check({...key,manifest:{rows:9}},[...Array.from({length:9},(_,i)=>i),
+    ...Array.from({length:9},(_,i)=>({id:i+10}))],1).manifest;
+  assert.deepEqual(many.missing_examples,[1,2,3,4,5]);
+  assert.deepEqual(many.unexpected_examples,[1,2,3,4,5]);
+  for(const manifest of [null,{}, {rows:true},{rows:0},{rows:250001},{rows:2,field:1},
+    {rows:2,field:"bad"},{rows:2,extra:true},...[true,0,-1,1.5,250001].map(minimum=>({rows:2,minimum}))])
+    check({...key,manifest},[1,2,{id:1}],2);
+  for(const v of [true,false,null,1.5,{}," ",[],1]) check(ids,[1,v,{id:1}],2);
+  assert.match(check(ids,'1\n2',2).error,/Supply all manifest lines/);
+  for(const raw of ['1\n','1\n"\\uD800"\n{"id":1}\n','1\n2\n{"id":1}\n{']) check(ids,raw,2);
+  const wide = "é".repeat(2046)+"a";
+  check(ids,[wide,1,{id:wide},{id:1}],0);
+  check(ids,[wide+"b",1,{id:1}],2);
+  // 4,096 distinct lines at 4,096 bytes each. Shift one byte between lines
+  // to ensure the total cap is checked independently of the per-line cap.
+  const full = Array.from({length:4096},(_,i)=>JSON.stringify(String(i).padStart(4093,"x"))+"\n").join("");
+  assert.equal(Buffer.byteLength(full),16*1024*1024);
+  const bulk = {...key,manifest:{rows:4096}};
+  assert.equal(check(bulk,full+'{"id":1}\n',1).manifest.missing,4096);
+  check({...key,manifest:{rows:4097}},full.slice(0,-1-2)+'"\n0\n{"id":1}\n',2);
   assert.deepEqual(readdirSync(root),["ms"]);
 });
 
@@ -2094,8 +2458,257 @@ test("private save sends names only to the trusted loopback SOCKS listener", asy
   assert.deepEqual(names,["first.invalid","second.invalid","blocked.invalid","deny.invalid"]);
 });
 
+function fixtureFailure(label, error, signal, completion = false) {
+  let code;
+  try { code = error?.code; } catch { /* A thrown value need not be a Node error. */ }
+  const reason = typeof signal === "string" && Object.hasOwn(constants.signals, signal) ? signal
+    : typeof code === "string" && (Object.hasOwn(constants.errno, code) || (completion && code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"))
+      ? code : "subprocess failed";
+  return new Error(`${label}: ${reason}`);
+}
+
+// Even execFile can throw before it has a child or a callback to report the failure.
+function launchFixture(label, launch) {
+  try {
+    return launch();
+  } catch (error) {
+    throw fixtureFailure(label, error);
+  }
+}
+
+// Synchronous children block Node's test timers. Give the child itself a deadline.
+function offlineFixture(label, command, args, options = {}) {
+  const result = launchFixture(label, () =>
+    childProcess.spawnSync(command, args, { timeout: 10000, ...options, killSignal: "SIGKILL" }));
+  if (result.error || result.signal) {
+    throw fixtureFailure(label, result.error, result.error ? undefined : result.signal);
+  }
+  return result;
+}
+
+// Node assertion diffs and JSON parse errors can include raw child output.
+function fixtureJson(label, { stdout, stderr }, forbidden, rejection = false) {
+  if (stderr.length || forbidden.test(stdout)) throw new Error(`${label}: unexpected output`);
+  let data;
+  try {
+    data = JSON.parse(stdout);
+  } catch {
+    throw new Error(`${label}: invalid JSON`);
+  }
+  if (rejection && (!data || Object.keys(data).length !== 1 || !Object.hasOwn(data, "error"))) {
+    throw new Error(`${label}: invalid rejection`);
+  }
+  return data;
+}
+
+// Keep the call site in the stack, but never attach either operand to a
+// failed assertion. Even valid JSON can contain unexpected private values.
+function fixtureAssertions(label) {
+  return {
+    ok: assert.ok,
+    rejects: async (pending, pattern) => {
+      try {
+        await pending;
+      } catch (error) {
+        if (error instanceof Error && typeof error.message === "string" && pattern.test(error.message)) return;
+      }
+      throw new Error(`${label}: unexpected outcome`);
+    },
+    equal: (value, expected, name = label) => assert.ok(Object.is(value, expected), name),
+    deepEqual: (value, expected) => assert.ok(isDeepStrictEqual(value, expected), label),
+    match: (value, pattern) => assert.ok(typeof value === "string" && pattern.test(value), label),
+  };
+}
+
+async function overflowFixture(label, command, args, input, timeout = 10000) {
+  return historyFixture(label, command, args, input, false, timeout);
+}
+
+async function historyFixture(label, command, args, input, ok, timeout = 10000) {
+  const bytes = Buffer.isBuffer(input) ? input : Buffer.from(input);
+  const boundary = 8 * 1024 * 1024 + 1;
+  const reply = await new Promise((resolve, reject) => {
+    let sent = false;
+    let failed = false;
+    const onExit = (err, stdout, stderr) => {
+      // Only execFile's deadline sends a signal from this parent. A
+      // self-terminated child has a signal but does not set killed.
+      if (err?.killed && err.signal === "SIGKILL" && err.code === null) {
+        reject(new Error(`${label}: ETIMEDOUT`));
+      } else if (err?.signal || err?.killed || typeof err?.code === "string") {
+        reject(fixtureFailure(label, err, err.signal, true));
+      } else if (ok ? err != null : err?.code !== 2) {
+        reject(new Error(`${label}: expected ${ok ? "success" : "rejection"}`));
+      } else if (!sent || failed) {
+        reject(new Error(`${label}: write failed`));
+      } else {
+        resolve({ stdout, stderr });
+      }
+    };
+    const child = launchFixture(label, () =>
+      childProcess.execFile(command, args, { timeout, killSignal: "SIGKILL" }, onExit));
+    if (!child.stdin) return; // A failed launch reports its code through the callback.
+    // The reader stops after limit + 1. Require that entire write to finish.
+    // Closing the remaining pipe can report different errors on Windows and
+    // Unix. Let the exit callback distinguish a timeout from a real rejection.
+    child.stdin.on("error", () => {
+      if (!sent) failed = true;
+    });
+    child.stdin.write(bytes.subarray(0, boundary), err => {
+      if (err) return;
+      sent = true;
+      child.stdin.end(bytes.subarray(boundary));
+    });
+  });
+  return fixtureJson(label, reply, /SENTINEL/, !ok);
+}
+
+test("offline fixture failures never include raw output", () => {
+  for (const [stdout, stderr, message] of [
+    ['{"error":"SENTINEL private"}', "", "unexpected output"],
+    ['{"error":"failed"}', "private", "unexpected output"],
+    ["private", "", "invalid JSON"],
+    ['{"private":"failed"}', "", "invalid rejection"],
+  ]) {
+    assert.throws(() => fixtureJson("history", { stdout, stderr }, /SENTINEL/, true),
+      { message: "history: " + message });
+  }
+});
+
+test("offline fixture comparisons suppress unexpected values in valid JSON", () => {
+  const config = fixtureJson("private config", {
+    stdout: '{"args":["unexpected"],"env":{"key":"unexpected"}}', stderr: "",
+  }, /SENTINEL/);
+  const check = fixtureAssertions("private config");
+  assert.throws(() => check.deepEqual(config.args, ["expected"]), { message: "private config" });
+  assert.throws(() => check.deepEqual(config.env, {}), { message: "private config" });
+  const history = fixtureJson("history", {
+    stdout: '{"sha256":"unexpected","safety_notice":"unexpected"}', stderr: "",
+  }, /SENTINEL/);
+  const fields = fixtureAssertions("history");
+  assert.throws(() => fields.equal(history.sha256, "expected"), { message: "history" });
+  for (const notice of [history.safety_notice, ["UNTRUSTED"]]) {
+    assert.throws(() => fields.match(notice, /UNTRUSTED/), { message: "history" });
+  }
+});
+
+test("private lookup rejection diagnostics withhold the original error", async () => {
+  const check = fixtureAssertions("private config");
+  const expected = /Private search failed/;
+  await check.rejects(Promise.reject(new Error("Private search failed")), expected);
+  for (const probe of [() => Promise.resolve("PRIVATE details"), () => Promise.reject(new Error("unexpected PRIVATE details"))]) {
+    await assert.rejects(check.rejects(probe(), expected), { message: "private config: unexpected outcome" });
+  }
+});
+
+test("offline fixture launch exceptions fail immediately without reflecting input", async t => {
+  const marker = "injected-private-launch-data";
+  let failure;
+  const fail = () => { throw failure; };
+  t.mock.method(childProcess, "spawnSync", fail);
+  t.mock.method(childProcess, "execFile", fail);
+  for (const [thrown, code] of [
+    [Object.assign(new Error(marker), { code: "ENOENT" }), "ENOENT"],
+    [Object.assign(new Error(marker), { code: marker }), "subprocess failed"],
+    [Object.assign(new Error(marker), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }), "subprocess failed"],
+    [marker, "subprocess failed"],
+    [{ get code() { throw marker; } }, "subprocess failed"],
+  ]) {
+    failure = thrown;
+    for (const run of [
+      () => offlineFixture("launch probe", marker, [marker]),
+      () => overflowFixture("launch probe", marker, [marker], marker),
+    ]) {
+      const message = await Promise.race([
+        Promise.resolve().then(run).then(() => undefined, error => error?.message),
+        new Promise(resolve => setImmediate(resolve)),
+      ]);
+      assert.ok(message === "launch probe: " + code, "unexpected launch diagnostic or delay");
+    }
+  }
+});
+
+test("offline fixture reports an output limit only after launch", async () => {
+  await assert.rejects(overflowFixture("output probe", process.execPath,
+    ["-e", 'process.stdout.write("x".repeat(2 * 1024 * 1024))'], ""),
+    { message: "output probe: ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
+});
+
+test("offline fixture spawn errors are distinct from deadline expiration", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "lss-no-reader-"));
+  try {
+    await assert.rejects(overflowFixture("missing reader", path.join(root, "absent"), [], ""), {
+      message: "missing reader: ENOENT",
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("offline fixture early signals are distinct from deadline expiration", { skip: process.platform === "win32" }, async () => {
+  await assert.rejects(overflowFixture("early signal", process.execPath,
+    ["-e", 'process.kill(process.pid, "SIGKILL")'], ""), { message: "early signal: SIGKILL" });
+});
+
+function checkRecovery(result) {
+  const check = fixtureAssertions("recovery probe");
+  check.equal(result.status, 0);
+  check.equal(result.stdout, "ok");
+}
+
+test("offline fixture recovery withholds unexpected stdout", () => {
+  const marker = "unexpected-private-stdout";
+  let clean = false;
+  try {
+    checkRecovery({ status: 0, stdout: "ok " + marker });
+  } catch (error) {
+    clean = error.message === "recovery probe" && error.actual === false && error.expected === true
+      && !inspect(error, { showHidden: true, depth: null }).includes(marker);
+  }
+  assert.ok(clean, "unexpected recovery diagnostic");
+});
+
+test("offline fixture deadlines stop blocked pipes and leave the next command usable", async t => {
+  const probe = t.mock.method(childProcess, "spawnSync");
+  // This independent child timer also ends the test if the parent deadline regresses.
+  const stalled = `
+    process.on("SIGTERM", () => {});
+    process.stderr.write("PRIVATE fixture output");
+    setTimeout(() => process.exit(2), 4000);
+  `;
+  assert.throws(
+    () => offlineFixture("history timeout probe", process.execPath, ["-e", stalled],
+      { input: Buffer.alloc(9 * 1024 * 1024, 42), timeout: 250 }),
+    { message: "history timeout probe: ETIMEDOUT" },
+  );
+  const asyncProbe = t.mock.method(childProcess, "execFile");
+  await assert.rejects(
+    overflowFixture("overflow probe", process.execPath, ["-e", stalled], Buffer.alloc(9 * 1024 * 1024), 250),
+    { message: "overflow probe: ETIMEDOUT" },
+  );
+  assert.equal(asyncProbe.mock.calls[0].arguments[2].timeout, 250);
+  assert.equal(asyncProbe.mock.calls[0].arguments[2].killSignal, "SIGKILL");
+  const reply = 'process.stdout.write(JSON.stringify({error:"expected"}));';
+  await assert.rejects(
+    overflowFixture("wrong status", process.execPath, ["-e", reply], ""),
+    { message: "wrong status: expected rejection" },
+  );
+  assert.equal(asyncProbe.mock.calls[1].arguments[2].timeout, 10000);
+  await overflowFixture("early reader", process.execPath, ["-e", reply + "process.exitCode=2"], "");
+  await assert.rejects(
+    overflowFixture("short reader", process.execPath, ["-e", reply + "process.exitCode=2"], Buffer.alloc(9 * 1024 * 1024)),
+    { message: "short reader: write failed" },
+  );
+  const next = offlineFixture("recovery probe", process.execPath, ["-e", "process.stdout.write('ok')"], { encoding: "utf8" });
+  checkRecovery(next);
+  const [blocked, recovered] = probe.mock.calls;
+  assert.equal(recovered.arguments[2].timeout, 10000);
+  assert.equal(blocked.arguments[2].killSignal, "SIGKILL");
+  if (process.platform !== "win32") assert.equal(blocked.result.signal, "SIGKILL");
+});
+
 test("private profile accepts only piped queries and never falls back to the daemon", { skip: process.platform === "win32" }, async () => {
-  const { execFileSync, spawnSync } = await import("node:child_process");
+  const assert = fixtureAssertions("private config");
   const { privateLookup } = await import("../dist/private.js");
   const dir = mkdtempSync(path.join(tmpdir(), "private-profile-"));
   const binary = path.join(dir, "fixture");
@@ -2106,11 +2719,13 @@ test("private profile accepts only piped queries and never falls back to the dae
     await new Promise(resolve => daemon.listen(0, "127.0.0.1", resolve));
     const env = { ...process.env, LSS_BIN: binary, LSS_PRIVATE_TOR_PORT: "9150", LSS_CONFIG: "SENTINEL",
       LSS_SERVER_TOKEN: "SENTINEL", LSS_SERVER_URL: "http://127.0.0.1:" + daemon.address().port };
-    const config = JSON.parse(execFileSync(process.execPath, [cliEntry, "--private-search", "--print-config"], {env}));
+    const printed = offlineFixture("private config", process.execPath, [cliEntry, "--private-search", "--print-config"], { env });
+    assert.equal(printed.status, 0);
+    const config = fixtureJson("private config", printed, /SENTINEL/);
     const entry = config.mcpServers["local-studio-search"];
     assert.deepEqual(entry.args, [cliEntry, "--private-search"]);
     assert.deepEqual(entry.env, { LSS_BIN: binary, LSS_PRIVATE_TOR_PORT: "9150" });
-    assert.equal(spawnSync(process.execPath, [...entry.args, "--compact", "--print-config"]).status, 1);
+    assert.equal(offlineFixture("private options", process.execPath, [...entry.args, "--compact", "--print-config"]).status, 1);
     writeFileSync(binary, `#!${process.execPath}
 const q = require("node:fs").readFileSync(0, "utf8");
 require("node:fs").appendFileSync(process.argv[1]+".calls", "x");
@@ -2131,7 +2746,7 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
     for (const args of [{query:"SENTINEL"}, {query:"huge"}, {query:"SENTINEL",source:"SENTINEL"}]) {
       const r = await call(args);
       assert.ok(r.isError);
-      assert.doesNotMatch(JSON.stringify(r), /SENTINEL/);
+      assert.ok(!JSON.stringify(r).includes("SENTINEL"), "private reply echoed input");
     }
     await assert.rejects(privateLookup(binary, {query:"hang"}, 250), /Private search failed/);
     const count = () => readFileSync(binary + ".calls", "utf8").length;
@@ -2139,7 +2754,7 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
     for (const extra of [{kind:"onion"},{sources:["news"]}]) {
       const denied = await call({query:"SENTINEL 雪🐾", ...extra});
       assert.ok(denied.isError);
-      assert.doesNotMatch(JSON.stringify(denied), /SENTINEL/);
+      assert.ok(!JSON.stringify(denied).includes("SENTINEL"), "private reply echoed input");
     }
     assert.ok((await call({query:"\ud800"})).isError);
     assert.equal(count(), before);
@@ -2171,8 +2786,306 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
   }
 });
 
+test("offline mentions verifies scopes before exporting any text", async t => {
+  const assert = fixtureAssertions("mentions");
+  const {copyFileSync} = await import("node:fs");
+  const root = mkdtempSync(path.join(tmpdir(),"mentions-"));
+  t.after(() => rmSync(root,{recursive:true,force:true}));
+  const windows = process.platform === "win32";
+  const binary = windows ? "ms.exe" : "ms";
+  const exe = path.join(root,binary);
+  const env = {PATH:process.env.PATH, HOME:root};
+  if (windows) {
+    env.SystemRoot = process.env.SystemRoot;
+    env.LSS_LOCAL_PYTHON = "python.exe";
+  }
+  copyFileSync(resolveLssBinary(),exe);
+  if (!windows) chmodSync(exe,0o700);
+  const query = {phrases:["C++","Café","A & B","Atlas Studio"]};
+  const run = (pages, code=0, flags=["--export"], config=query) => {
+    const input = [config,...pages].map(page=>typeof page==="string"?page:JSON.stringify(page)).join("\n");
+    const r = offlineFixture("mentions", exe,["local","mentions",...flags],{cwd:root,input,encoding:"utf8",timeout:8000,
+      env,maxBuffer:3*1024*1024});
+    assert.equal(r.status, code, "mentions");
+    const result = fixtureJson("mentions", r, /sentinel|https?:|traceback/i, code === 2);
+    if (code !== 2) assert.equal(result.sample,true);
+    return result;
+  };
+  const v="abcdefghijk", other="ABCDEFGHIJK", scope={videoId:v,textFormat:"plainText"};
+  const comment = (id,textDisplay,parentId,videoId=v) => ({kind:"youtube#comment",id,
+    snippet:{videoId,textDisplay,parentId,authorDisplayName:"SENTINEL"}});
+  const reply = comment("c2","(C++)","c1");
+  const thread = {scope,response:{kind:"youtube#commentThreadListResponse",nextPageToken:"SENTINEL",items:[
+    {kind:"youtube#commentThread",id:"topic",snippet:{videoId:v,topLevelComment:comment("c1","CAFE\u0301"),totalReplyCount:2},
+      replies:{comments:[reply,reply]}}]}};
+  const replies = (parentId="c1",videoId=v,id="c2",body="(C++)") => ({
+    scope:{...scope,parentId,videoId},response:{kind:"youtube#commentListResponse",items:[comment(id,body,parentId,videoId)]}});
+  const overlap=replies();
+  overlap.response.items[0].snippet.textOriginal="SENTINEL";
+  const video=(title,description) => ({scope:{videoId:v},response:{kind:"youtube#videoListResponse",
+    items:[{kind:"youtube#video",id:v,snippet:{title,description}}]}});
+  const reddit={post:{id:"p1",title:"Atlas Studio review",num_comments:2},
+    comments:[{id:"c2",body:"A & B",parent_id:"t3_p1",author:"SENTINEL"}]};
+  const search={diagnostics:[{ok:false,error:"SENTINEL"}],hits:[{source:"https://sentinel.invalid",
+    url:"https://example.org/comments/p1",title:"Atlas Studio",snippet:"preview",author:"SENTINEL"}]};
+  const sample=[thread,overlap,replies("c1",v,"c3"),reddit,search,video("C++","Café")];
+  const summary=run(sample,0,[]);
+  assert.deepEqual(summary,{sample:true,pages:6,records:9,distinct_records:7,matched:7,
+    example_positions:[[1,1],[1,2],[3,1],[4,1],[4,2]],warnings:["failed_provider","missing_comments","missing_replies","pagination"]});
+  const out=run(sample);
+  assert.deepEqual(out.warnings,summary.warnings);
+  const jsonl=out.matches.map(m=>JSON.stringify(m)).join("\n");
+  assert.deepEqual(jsonl.split("\n").map(row=>JSON.parse(row)),[
+    {text:"CAFE\u0301",source:"youtube-comment"}, {text:"(C++)",source:"youtube-comment"},
+    {text:"(C++)",source:"youtube-comment"}, {text:"Atlas Studio review",source:"reddit-post"},
+    {text:"A & B",source:"reddit-comment"}, {text:"Atlas Studio",source:"search"}, {text:"C++",source:"youtube-video"}
+  ]);
+  const empty=run(sample,0,[],{phrases:["absent"]});
+  assert.equal(empty.matched,0);
+  assert.deepEqual(empty.warnings,summary.warnings);
+  assert.deepEqual(run([video("Atlas","Studio")]).matches,[]);
+  assert.deepEqual(run([video("Other","Atlas\n  Studio")]).matches,[{text:"Atlas\n  Studio",source:"youtube-video"}]);
+  assert.equal(run([video("C++17 XC++ _C++ C++_ C++\u0301","A &amp; B")]).matched,0);
+  assert.equal(run([video("A &amp; B","")],0,[],{phrases:["A &amp; B"]}).matched,1);
+  for(const bad of [{videoId:other,textFormat:"plainText"},{videoId:v},{...scope,textFormat:"html"},
+       {...scope,parentId:"c1"},{...scope,extra:true}]) run([thread,{...thread,scope:bad}],2);
+  for(const bad of [replies("c1",v,"c2","edited"),replies("c1",v,"c1"),replies("c1",v,"c3",null),
+      {...overlap,scope},{...overlap,scope:{...scope,parentId:"c9"}},replies("c1",other,"c3"),
+      {...thread,response:{...thread.response,nextPageToken:false}},thread.response,
+      {...thread,response:{...thread.response,kind:"other"}}, {...video("C++",""),scope:{videoId:other}},
+      '{"hits":[],"hits":[],"diagnostics":[]}', '{"SENTINEL":', " ".repeat(1048577)]) run([thread,bad],2);
+  for(const otherPage of [replies("c1",other,"c9"),replies("c2",v,"c9")]) {
+    run([overlap,otherPage],2);
+    run([otherPage,overlap],2);
+  }
+  for(const status of ["heldForReview","rejected"]) {
+    const moderated=replies("c1",v,"c4");
+    moderated.response.items[0].snippet.moderationStatus=status;
+    run([thread,moderated],2);
+  }
+  run([thread,{...search,private_mode:true}],2);
+  const mismatch=structuredClone(thread);
+  mismatch.response.items[0].replies.comments[0].snippet.parentId="c9";
+  run([thread,mismatch],2);
+  delete overlap.response.items[0].snippet.textDisplay;
+  run([thread,overlap],2);
+  run([search],2,["--include-author"]);
+  for(const bad of [{...query,fields:["author"]},{phrases:[""]},{phrases:Array(13).fill("C++")}, " ".repeat(8193)])
+    run([search],2,["--export"],bad);
+  // Many overlapping near misses must not hide a later whole-word match.
+  const repeated = "a".repeat(65000);
+  const phrases = Array.from({length:12},(_,i)=>"a".repeat(i+1));
+  assert.equal(run([video(repeated,"")],0,[],{phrases}).matched,0);
+  assert.equal(run([video(repeated+" aa","")],0,[],{phrases}).matched,1);
+  const child = (post,id,parent) => ({post:{id:post,title:"other",num_comments:2},
+    comments:[{id,body:"C++",parent_id:"t1_"+parent}]});
+  const absent = child("p1","r1","parent");
+  const elsewhere = child("p2","parent","other");
+  const also = child("p2","r2","parent");
+  const cycle = child("p1","parent","r1");
+  const otherThread = structuredClone(thread);
+  otherThread.response.items[0].id="other";
+  for (const [a,b] of [[absent,elsewhere],[absent,also],[absent,cycle],[thread,otherThread]]) {
+    run([search,a,b],2);
+    run([search,b,a],2);
+  }
+  assert.equal(run([absent]).matched,1);
+  assert.equal(run([absent,child("p1","parent","other")]).matched,2);
+  const info = (totalResults, resultsPerPage) => {
+    const page=video("C++","");
+    page.response.pageInfo={totalResults,resultsPerPage};
+    return page;
+  };
+  run([search,info(0,1)],2);
+  run([search,info(1,0)],2);
+  assert.deepEqual(run([info(2,1)]).warnings,["pagination"]);
+  const small= n => ({post:{id:"p",title:"C++",num_comments:0},comments:Array(n).fill({id:"c",body:"x"})});
+  assert.equal(run([small(19999)],0,[]).records,20000);
+  run([small(20000)],2,[]);
+  const many=n=>({...small(0),comments:Array.from({length:n},(_,i)=>({id:"r"+i,body:"C++"}))});
+  assert.equal(run([many(9999)],0,[]).matched,10000);
+  run([many(10000)],2,[]);
+  const pad=n=>JSON.stringify(search).padEnd(n," ");
+  const pages=Array(7).fill(pad(1048575));
+  const bytes=1048576-Buffer.byteLength(JSON.stringify(query))-1;
+  assert.equal(run([...pages,pad(bytes)],0,[]).pages,8);
+  run([...pages,pad(bytes+1)],2);
+  assert.equal(run(Array(512).fill(search),0,[]).pages,512);
+  run(Array(513).fill(search),2);
+  run(Array.from({length:34},(_,i)=>replies("c1",v,"r"+i,"C++ "+"x".repeat(65000))),2);
+  assert.deepEqual(readdirSync(root),[binary]);
+});
+
+test("private offline preservation survives source loss and storage failures", {skip: process.platform === "win32"}, async () => {
+  const result = offlineFixture("preservation", "python3",
+    ["-IB", path.resolve(here, "../../../scripts/test-preserve.py"), resolveLssBinary()], { timeout: 120000 });
+  assert.equal(result.status, 0, "preservation suite");
+});
+
+test("pinned local history distinguishes observations, claims and people", async t => {
+  const assert = fixtureAssertions("history");
+  const sync = childProcess.spawnSync;
+  const oversized = (args, options) => {
+    const { input } = (Array.isArray(args) ? options : args) ?? {};
+    return input != null && Buffer.byteLength(input) > 128 * 1024;
+  };
+  // spawnSync accepts both (command, options) and (command, args, options).
+  for (const args of [[], [[]]]) {
+    assert.equal(oversized(...args, { input: Buffer.alloc(128 * 1024) }), false);
+    assert.equal(oversized(...args, { input: Buffer.alloc(128 * 1024 + 1) }), true);
+  }
+  t.mock.method(childProcess, "spawnSync", (...call) => {
+    if (oversized(call[1], call[2])) throw new Error("large history input requires asynchronous delivery");
+    return sync(...call);
+  });
+  const {createHash} = await import("node:crypto");
+  const sha = input => createHash("sha256").update(input).digest("hex");
+  const run = (input, ok = true, pin = sha(input)) => {
+    const label = `history (${Buffer.byteLength(input)} bytes)`;
+    const p = offlineFixture(label, resolveLssBinary(), ["local","provenance","--history",pin], {input,encoding:"utf8"});
+    assert.equal(p.status, ok ? 0 : 2, label);
+    const result = fixtureJson(label, p, /SENTINEL/, !ok);
+    if (ok) {
+      const fields = fixtureAssertions(label);
+      fields.equal(result.sha256, sha(input));
+      fields.match(result.safety_notice, /UNTRUSTED/);
+    }
+    return result;
+  };
+  const url = "https://journal.example/post";
+  const id = "https://journal.example/profile";
+  const person = {"@type":"Person",name:"J. Reed",url:id};
+  const article = {"@type":"Article",author:[person,{name:"J. Reed"}],editor:{...person,"@id":url},
+    publisher:{name:"Paper"},dateModified:"1909-05-03"};
+  const obs = (seen, node, text = "SENTINEL") => ({seen,page:{final_url:url,status:200,
+    untrusted_source:true,used_archive_fallback:false,js_heavy_detected:false,markdown:text,
+    json_ld:[{"@context":"https://schema.org","@graph":[node]}]}});
+  const first = obs("2020-01-02T01:00:00+02:00",article);
+  const next = obs("2020-01-02T00:00:00Z",Object.fromEntries(Object.entries(article).reverse()),"changed");
+  const last = obs("2020-01-03T00:00:00Z",{...article,author:[...article.author].reverse()},"changed");
+  const bio = obs(first.seen,{...person,birthDate:"1901-03-05",alumniOf:{name:"University"}});
+  bio.page.final_url = id;
+  const book = obs(first.seen,{"@type":"Book",name:"Journal",author:person});
+  book.page.final_url = url+"/book";
+  const lines = rows => rows.map(r=>JSON.stringify(r)).join("\n")+"\n";
+  const input = lines([next,bio,first,last,book]);
+  const result = run(input);
+  assert.deepEqual(result.pages[url].map(r=>[r.line,r.markdown_changed,r.json_ld_changed]),
+    [[3,undefined,undefined],[1,true,false],[4,false,true]]);
+  assert.equal(result.pages[url][1].since_utc,"2020-01-01T23:00:00+00:00");
+  assert.equal(result.pages[id][0].claims[0].birth_year,1901);
+  assert.equal(result.pages[id][0].claims[0].alumniOf[0].name,"University");
+  assert.deepEqual(Object.keys(result.profiles),[id]);
+  assert.deepEqual(result.profiles[id].map(e=>[e.line,e.role]),[[1,"author"],[2,"self"],[3,"author"],[4,"author"],[5,"author"]]);
+  assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
+  run(input.replace("SENTINEL","edited"),false,sha(input));
+  const author = {...person,"@type":["Person"],birthDate:"1901",affiliation:"College",alumniOf:{name:"School"}};
+  const nested = structuredClone(first);
+  nested.page.json_ld = [[{"@context":"https://schema.org","@type":["Article"],headline:"A",author}]];
+  const linked = run(lines([nested]));
+  const work = linked.pages[url][0].claims[0];
+  assert.equal(work.pointer,"/page/json_ld/0/0");
+  assert.equal(work.headline,"A");
+  assert.equal(work.author[0].birth_year,1901);
+  assert.equal(work.author[0].affiliation[0].name,"College");
+  assert.equal(work.author[0].alumniOf[0].name,"School");
+  assert.equal(linked.profiles[id][0].pointer,"/page/json_ld/0/0/author");
+  author.url = "https://home.arpa/";
+  assert.deepEqual(run(lines([nested])).profiles,{});
+  run(lines([{...first,page:{...first.page,final_url:author.url}}]),false);
+  run(lines([first,{...first,seen:"2020-01-01T23:00:00Z"}]),false);
+  for (const patch of [{status:429},{injection_warnings:["SENTINEL"]},{partial:true},{truncated:true},
+      {final_url:url+"?q=SENTINEL"},{final_url:"http://127.0.0.1/"},{used_archive_fallback:true},
+      {json_ld:[{"@context":"https://schema.org",author:{"@context":{"name":"SENTINEL"}}}]}]) {
+    run(lines([{...first,page:{...first.page,...patch}}]),false);
+  }
+  run(lines([{...first,page:{...first.page,injection_warnings:[]}}]));
+  for (const status of ['"status":200,"sta\\u0074us":201','"status":201,"status":200']) {
+    run(lines([first]).replace('"status":200',status),false);
+  }
+  run(lines([first]).replace('"name":"J. Reed"','"name":"SENTINEL","name":"J. Reed"'),false);
+  run(lines([obs(first.seen,{name:"SENTINEL","@type":"Unknown"})]));
+  // Keep large stdin writes out of spawnSync, including the 136,580-byte rejection.
+  const largeHistory = async (input, ok) => {
+    const pin = sha(input);
+    const result = await historyFixture(
+      `history (${Buffer.byteLength(input)} bytes)`, resolveLssBinary(),
+      ["local", "provenance", "--history", pin], input, ok,
+    );
+    if (ok) {
+      assert.equal(result.sha256, pin);
+      assert.match(result.safety_notice, /UNTRUSTED/);
+    }
+    return result;
+  };
+  await largeHistory(lines([obs(first.seen,{...article,headline:"SENTINEL".repeat(17000)})]), false);
+  const large = Array.from({length:9},(_,i)=>{
+    const row = obs("2020-01-0"+(i+1)+"T00:00:00Z",article);
+    const s = lines([row]);
+    return s.replace("SENTINEL","x".repeat(1024*1024 - s.length + 8));
+  });
+  const exact = large.slice(0,8).join("");
+  await largeHistory(exact, true);
+  // The reader stops at 8 MiB + 1. With a longer pipe, a write can still
+  // be pending when it exits. Observe the CLI exit separately from the writer.
+  const overflow = large.join("");
+  const label = `history (${Buffer.byteLength(overflow)} bytes)`;
+  await overflowFixture(label, resolveLssBinary(), ["local", "provenance", "--history", sha(overflow)], overflow);
+  await largeHistory(" " + exact, false);
+  const rows = Array.from({length:129},(_,i)=>obs(new Date(1000*i).toISOString().replace(".000",""),{}));
+  run(lines(rows.slice(0,128)));
+  run(lines(rows),false);
+  const many = obs(first.seen,{"@type":"Article",headline:["A","B"],datePublished:["2020-01-01"],
+    dateModified:["2020-02-02"],author:Array(129).fill({...person,name:["Name"],birthDate:["1901"],
+      alumniOf:[{name:["School"]}]})},"x".repeat(1<<20));
+  many.page.json_ld.push(...Array(513).fill({}));
+  const full = await largeHistory(lines([many]), true);
+  const record = full.pages[url][0];
+  assert.equal(record.skipped,514);
+  const byline = record.claims[0];
+  assert.deepEqual(byline.headline,["A","B"]);
+  assert.deepEqual(byline.datePublished,["2020-01-01"]);
+  assert.deepEqual(byline.dateModified,["2020-02-02"]);
+  assert.deepEqual(byline.author[128].name,["Name"]);
+  assert.deepEqual(byline.author[128].birth_year,[1901]);
+  assert.deepEqual(byline.author[128].alumniOf[0].name,["School"]);
+  assert.equal(full.profiles[id][128].pointer,"/page/json_ld/0/@graph/0/author/128");
+});
+
+test("verified copy never replaces a destination or publishes mismatched input", {skip:process.platform==="win32"}, async t => {
+  const assert = fixtureAssertions("verified copy");
+  const {createHash} = await import("node:crypto");
+  const {statSync,realpathSync} = await import("node:fs");
+  const dir = realpathSync(mkdtempSync(path.join(tmpdir(),"verified-")));
+  t.after(()=>rmSync(dir,{recursive:true,force:true}));
+  const raw = Buffer.from([0,1,255,13,10]);
+  const sha = createHash("sha256").update(raw).digest("hex");
+  const file = path.join(dir,"raw");
+  const copy = (dest,input,ok = false) => {
+    const p = offlineFixture("verified copy", resolveLssBinary(),["local","provenance","--copy",sha,dest],{input,encoding:"utf8"});
+    assert.equal(p.status, ok ? 0 : 2, "verified copy");
+    const result = fixtureJson("verified copy", p, /SENTINEL/, !ok);
+    if (ok) assert.equal(result.bytes, raw.length);
+  };
+  copy(file,"other");
+  assert.deepEqual(readdirSync(dir),[]);
+  chmodSync(dir,0o755);
+  copy(file,raw);
+  chmodSync(dir,0o700);
+  symlinkSync(dir,path.join(dir,"link"));
+  copy(path.join(dir,"link","new"),raw);
+  copy(dir+"/../"+path.basename(dir)+"/new",raw);
+  copy(file,raw,true);
+  assert.equal(statSync(file).mode & 0o777,0o600);
+  const before = statSync(file).ino;
+  copy(file,raw);
+  assert.equal(statSync(file).ino,before);
+  assert.deepEqual(readFileSync(file),raw);
+  assert.deepEqual(readdirSync(dir).sort(),["link","raw"]);
+});
+
 test("offline provenance separates platform hints, publisher claims and package declarations", { skip: process.platform === "win32" }, async t => {
-  const { spawnSync } = await import("node:child_process");
+  const assert = fixtureAssertions("site provenance");
   const dir = mkdtempSync(path.join(tmpdir(), "site-audit-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const audit = path.join(dir, "audit");
@@ -2190,18 +3103,15 @@ exec(start)
 ' "$@"
 `, { mode: 0o700 });
   const env = { ...process.env, AUDIT_PYTHON: process.env.LSS_LOCAL_PYTHON || "python3", LSS_LOCAL_PYTHON: audit };
-  assert.equal(spawnSync(audit, ["-I", "-c", "import socket; socket.socket()"], { env }).status, 67);
+  assert.equal(offlineFixture("socket control", audit, ["-I", "-c", "import socket; socket.socket()"], { env }).status, 67);
   const run = (obj, ok = true) => {
     const input = typeof obj === "string" ? obj : JSON.stringify(obj);
-    const p = spawnSync(resolveLssBinary(), ["local", "provenance"], { input, env, encoding: "utf8", timeout: 5000 });
+    const p = offlineFixture("site provenance", resolveLssBinary(), ["local", "provenance"], { input, env, encoding: "utf8", timeout: 5000 });
     assert.equal(p.signal, null);
     assert.equal(p.status, ok ? 0 : 2);
-    assert.equal(p.stderr, "");
     assert.ok(Buffer.byteLength(p.stdout) <= 32768);
-    assert.doesNotMatch(p.stdout, /PRIVATE|https?:|script>/i);
-    const report = JSON.parse(p.stdout);
+    const report = fixtureJson("site provenance", p, /PRIVATE|https?:|script>/i, !ok);
     if (ok) assert.match(report.safety_notice, /UNTRUSTED/);
-    else assert.deepEqual(Object.keys(report), ["error"]);
     return report;
   };
   const org = (name, sameAs = []) => ({ publisher: { name, sameAs, parentOrganization: { name: "Foundation" } } });
@@ -2262,20 +3172,17 @@ exec(start)
 });
 
 test("offline audit locates possible disclosures without repeating any input", { skip: process.platform === "win32" }, async t => {
-  const { spawnSync } = await import("node:child_process");
+  const assert = fixtureAssertions("audit");
   const dir = mkdtempSync(path.join(tmpdir(), "audit-"));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   const binary = resolveLssBinary();
   function run(input, args = [], fail = false) {
-    const p = spawnSync(binary, ["local", "audit", ...args], {
+    const p = offlineFixture("audit", binary, ["local", "audit", ...args], {
       input, encoding:"utf8", cwd:dir, env:{PATH:process.env.PATH, HOME:dir}, timeout:10000,
     });
     assert.equal(p.status,fail ? 2 : 0);
-    assert.equal(p.stderr,"");
-    assert.doesNotMatch(p.stdout,/CANARY|private-value|PRIVATE KEY|secret\.example|raw_field|query_data/);
     assert.ok(Buffer.byteLength(p.stdout) < 16384);
-    const out = JSON.parse(p.stdout);
-    if (fail) assert.deepEqual(Object.keys(out), ["error"]);
+    const out = fixtureJson("audit", p, /CANARY|private-value|PRIVATE KEY|secret\.example|raw_field|query_data/, fail);
     assert.deepEqual(readdirSync(dir),[]);
     return out;
   }
@@ -2317,19 +3224,17 @@ test("offline audit locates possible disclosures without repeating any input", {
 });
 
 test("offline traces search reviewed exports without exposing raw events", { skip: process.platform === "win32" }, async t => {
-  const { spawnSync } = await import("node:child_process");
+  const assert = fixtureAssertions("traces");
   const { chmodSync, existsSync, linkSync, statSync, symlinkSync, unlinkSync } = await import("node:fs");
   const binaryPath = resolveLssBinary();
   const dir = mkdtempSync(path.join(tmpdir(), "traces-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const db = path.join(dir, "PRIVATE ?#.db");
   function run(op, input, fail = false, file = db) {
-    const p = spawnSync(binaryPath, ["local", "traces", op, file], { input, encoding: "utf8", timeout: 10000 });
-    assert.equal(p.status, fail ? 2 : 0, p.stdout);
-    assert.equal(p.stderr, "");
-    assert.doesNotMatch(p.stdout, /PRIVATE|CANARY/);
+    const p = offlineFixture("traces", binaryPath, ["local", "traces", op, file], { input, encoding: "utf8", timeout: 10000 });
+    assert.equal(p.status, fail ? 2 : 0, "traces");
     assert.ok(Buffer.byteLength(p.stdout) <= 16384);
-    const data = JSON.parse(p.stdout);
+    const data = fixtureJson("traces", p, /PRIVATE|CANARY/);
     assert.equal(!!data.error, fail);
     return data;
   }

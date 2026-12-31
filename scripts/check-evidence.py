@@ -1,8 +1,10 @@
 """Offline CLI regression tests. All content and IDs are synthetic."""
 
 from contextlib import closing
+import hashlib
 import json
 import os
+import runpy
 import sqlite3
 from pathlib import Path
 import subprocess
@@ -21,6 +23,174 @@ thread = {
     "post": {"url": post, "title": "Piano repair"},
     "comments": [{"id": "t1_c1", "body": "piano action hammer"}],
 }
+
+
+class InspectionLines(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        source = Path(__file__).resolve().parents[1] / "crates/lss-cli/src/local/inspect_data.py"
+        cls.lines = staticmethod(runpy.run_path(str(source))["lines"])
+
+    def test_record_limit_precedes_iteration(self):
+        prefix = b"\n" * 1_999_999
+        for last in (b"a\n", b"a"):
+            self.assertEqual(next(self.lines(prefix + last)), (1, ""))
+            with self.assertRaises(ValueError):
+                next(self.lines(b"\n" + prefix + last))
+            # UnicodeDecodeError also subclasses ValueError. The record limit
+            # must stop this file before even its first invalid byte is decoded.
+            with self.assertRaises(ValueError) as caught:
+                next(self.lines(b"\xff\n" + prefix + last))
+            self.assertIs(type(caught.exception), ValueError)
+
+    def test_line_boundaries_and_invalid_tails(self):
+        self.assertEqual(list(self.lines(b"")), [])
+        self.assertEqual(list(self.lines(b" \r\nA\rB\n c ")), [(1, ""), (2, "A\rB"), (3, "c")])
+        end = b"x" * ((1 << 20) - 1)
+        self.assertEqual(next(self.lines(end + b"\n")), (1, end.decode()))
+        for tail in (end + b"x\n", b"\x00", b"\xff"):
+            rows = self.lines(b"ok\n" + tail)
+            self.assertEqual(next(rows), (1, "ok"))
+            with self.assertRaises(ValueError):
+                next(rows)
+
+
+@unittest.skipUnless(os.name == "posix", "private point indexes require Unix")
+class PlaceClues(unittest.TestCase):
+    names = ["Clock Tower", "Cafe Nord"]
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "private.db"
+        self.exe = Path(__file__).resolve().parents[1] / "target/debug/lss"
+
+    def command(self, op, data, fail=False):
+        p = subprocess.run([self.exe, "local", "places", op, self.db], input=data.encode(),
+                           capture_output=True, timeout=30)
+        self.assertEqual(p.returncode, 2 if fail else 0, p.stdout[:200])
+        self.assertNotIn(b"PRIVATE", p.stdout+p.stderr)
+        self.assertNotIn(os.fsencode(self.db), p.stdout+p.stderr)
+        obj = json.loads(p.stdout)
+        if fail:
+            self.assertEqual(list(obj), ["error"])
+        return obj
+
+    def index(self, data):
+        self.command("index", "name,latitude,longitude,region,kind\n"+data)
+
+    def find(self, fail=False, **changes):
+        req = dict(names=self.names, radius_km=3) | changes
+        return self.command("clues", json.dumps(req), fail)
+
+    def test_ambiguity_and_nearest_evidence(self):
+        self.index("Old Clock-Tower,0,179.99,,\n"
+                   "Café Nord,0,-179.99,,\n"
+                   "Clock Tower,0,0,,\n"
+                   "Bistro / Café Nord,0,0.01,,\n"
+                   "Café Nord,0,-0.01,,\n"
+                   "Library,0,179.98,,\n"
+                   "Clock Tower,0,90,,\n")
+        report = self.find(limit=1)
+        self.assertEqual((report["anchors"], report["total"], report["more"]), (3, 2, True))
+        self.assertEqual(report["coordinates"], "reference_point_only")
+        self.assertEqual(len(report["hits"]), 1)
+        hit = report["hits"][0]
+        self.assertEqual((hit["line"], hit["support"][0]["line"]), (4, 5))
+        self.assertFalse(self.find(limit=2)["more"])
+        narrowed = self.find(names=self.names+["Library"])
+        hit, = narrowed["hits"]
+        self.assertEqual((hit["line"], hit["longitude"]), (2, 179.99))
+        self.assertEqual([s["line"] for s in hit["support"]], [3, 7])
+        self.assertEqual(self.find(radius_km=1)["total"], 0)
+
+    def test_vowel_marks_are_part_of_the_name(self):
+        self.index("का,0,0,,\nLibrary,0,0.01,,\nक,0,0.02,,\nक्,0,0.005,,\n")
+        hit, = self.find(names=["क", "Library"])["hits"]
+        self.assertEqual(hit["line"], 4)
+        hit, = self.find(names=["क्", "का", "क"])["hits"]
+        self.assertEqual((hit["line"], [s["line"] for s in hit["support"]]), (5, [2, 4]))
+        self.find(True, names=["™", "Library"])
+
+    def test_accents_and_distinct_clues(self):
+        self.index("Αθήνα,0,0,,\nLibrary,0,0.01,,\nСофия,0,0.005,,\n")
+        hit, = self.find(names=["Αθηνα", "Library"])["hits"]
+        self.assertEqual(hit["line"], 2)
+        hit, = self.find(names=["Library", "ΑΘΗΝΑ", "Со́фия"])["hits"]
+        self.assertEqual([s["line"] for s in hit["support"]], [2, 4])
+        self.find(True, names=["Αθήνα", "Αθηνα"])
+
+    def test_full_name_resolves_nested_clues(self):
+        self.index("207 St,0,0,,\nInwood-207 St,0,0.01,,\n"
+                   "207 St / Inwood-207 St,0,0.001,,\nInwood-207 St / 207 St,0,0.002,,\n")
+        hit, = self.find(names=["207 St", "Inwood-207 St"])["hits"]
+        self.assertEqual((hit["line"], hit["support"][0]["line"]), (2, 3))
+
+    def test_anchor_specificity_and_nearest_support(self):
+        self.index("Old Clock Tower,0,0,,\nCafe Nord,0,0.001,,\n"
+                   "Clock Tower,0,10,,\nCafe Nord,0,10.01,,\nCafe Nord East,0,10.005,,\n")
+        full, partial = self.find()["hits"]
+        self.assertTrue(full["exact_name"])
+        self.assertFalse(partial["exact_name"])
+        self.assertEqual((full["line"], full["support"][0]["line"]), (4, 6))
+
+    def test_name_only_and_no_shared_support(self):
+        self.index("Clock Tower,0,0,,\n"
+                   "Cafe Nordic,0,0,,\n"
+                   "Cafe / Nord,0,0,,\n"
+                   "Bakery,0,0,Cafe Nord,Cafe Nord\n"
+                   "Old Clock Tower with Cafe Nord,0,0,,\n"
+                   "Clock Tower / Cafe Nord,0,0,,\n"
+                   "Cafe Nord,0.02,0.02,,\n")
+        self.assertEqual(self.find()["hits"], [])
+        self.assertEqual(self.find()["anchors"], 1)
+
+    def test_poles_and_sub_millimeter_order(self):
+        self.index("Clock Tower,89.99,0,,\nCafe Nord,89.99,180,,\nCafe Nord,89.98,180,,\n"
+                   "Clock Tower,-89.99,0,,\nCafe Nord,-89.99,180,,\nCafe Nord,-89.98,180,,\n"
+                   "Clock Tower,0,0,,\nCafe Nord,0,0.010000001,,\n"
+                   "Clock Tower,0,10,,\nCafe Nord,0,10.01,,\n")
+        hits = self.find(limit=5)["hits"]
+        self.assertEqual([h["line"] for h in hits], [10, 8, 2, 5])
+        self.assertEqual([h["support"][0]["line"] for h in hits], [11, 9, 3, 6])
+        self.assertEqual(hits[0]["support"][0]["distance_km"], hits[1]["support"][0]["distance_km"])
+
+        self.assertEqual(self.find(limit=1)["hits"][0]["line"], 10)
+
+    def test_total_distance_matters_within_radius(self):
+        self.index("Clock Tower,0,0,,\nCafe Nord,0,0.01,,\nLibrary,0,0.012,,\n"
+                   "Clock Tower,0,10,,\nCafe Nord,0,10.001,,\nLibrary,0,10.013,,\n")
+        names = self.names+["Library"]
+        for order in (names, [names[0], names[2], names[1]]):
+            self.assertEqual([h["line"] for h in self.find(names=order)["hits"]], [5, 2])
+        self.assertEqual([h["line"] for h in self.find(names=names, radius_km=1.4)["hits"]], [2])
+
+    def test_private_errors(self):
+        self.index("Clock Tower,0,0,,\nCafe Nord,0,0,,\n")
+        for update in (dict(names=["PRIVATE"]), dict(names=["A", "á."]), dict(names=["A", "!"]),
+                       dict(names=["A", "B"*81]), dict(names=["A", 1]), dict(limit=True),
+                       dict(radius_km=0), dict(radius_km=101), dict(extra="PRIVATE")):
+            self.find(True, **update)
+        valid = json.dumps(dict(names=self.names, radius_km=1))
+        self.command("clues", valid.ljust(4096))
+        self.command("clues", valid.ljust(4097), True)
+        self.command("clues", '{"names":[],"names":["a","b"],"radius_km":1}', True)
+        self.db.chmod(0o644)
+        self.find(True)
+
+    def test_anchor_cap(self):
+        self.index("Clock Tower,0,0,,\n"*256)
+        self.assertEqual(self.find()["anchors"], 256)
+        self.db.unlink()
+        self.index("Clock Tower,0,0,,\n"*257)
+        self.find(True)
+
+    def test_visit_cap(self):
+        self.index("Clock Tower,0,0,,\n"*100+"Cafe Nord,0,0,,\n"*900)
+        self.assertEqual(self.find()["total"], 100)
+        self.db.unlink()
+        self.index("Clock Tower,0,0,,\n"*100+"Cafe Nord,0,0,,\n"*901)
+        self.find(True)
 
 
 class Index(unittest.TestCase):
@@ -57,6 +227,314 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             return list(map(json.loads, lines))
         self.assertLessEqual(len(result.stdout), 16384)
         return json.loads(result.stdout)
+
+    @staticmethod
+    def study(num=1, sponsor="Étoile"):
+        return {"protocolSection": {
+            "identificationModule": {"nctId": f"NCT{num:08d}", "briefTitle": "Étoile"},
+            "sponsorCollaboratorsModule": {"leadSponsor": {"name": sponsor}},
+            "statusModule": {"lastUpdatePostDateStruct": {"date": "2024-02-29"}, "overallStatus": "COMPLETED"},
+            "conditionsModule": {"conditions": ["Example"]},
+            "armsInterventionsModule": {"interventions": [{"name": "Sample"}]},
+            "outcomesModule": {"primaryOutcomes": [
+                {"measure": "Follow-up", "description": "Questionnaire https://example.org/secretvalue"}
+            ]},
+            "contactsLocationsModule": {"centralContacts": [{"name": "secretvalue"}]},
+        }}
+
+    def test_dossier_searches_saved_pages_and_preserves_versions(self):
+        url = "https://example.org/manual"
+        hit = {"title": "Service manual", "url": url, "snippet": "Chapter overview"}
+        page = {"title": "Service manual", "status": 200, "final_url": url,
+                "used_archive_fallback": True, "markdown": "Chapter 14 covers the flanged collar."}
+        doc = {"hits": [hit], "query": "privatequery", "crawled_pages": [
+            dict(page, status=404, markdown="errorpage"), dict(page, markdown="  "), page,
+        ]}
+        raw = json.dumps(doc).encode()
+        first = hashlib.sha256(raw).hexdigest()
+        self.assertEqual(self.cli("add", "one", doc=raw),
+                         {"indexed": 2, "skipped_pages": 2, "input_sha256": first})
+        results = self.cli("search-many", "--phrase",
+                           doc=["flanged collar", "chapter", "errorpage", "privatequery"])
+        match, = results[0]["hits"]
+        self.assertEqual((match["url"], match["locator"], match["origin"], match["input_sha256"]),
+                         (url, "/crawled_pages/2", "archive", first))
+        self.assertEqual({(h["locator"], h["origin"]) for h in results[1]["hits"]},
+                         {("/hits/0", "search_snippet"), ("/crawled_pages/2", "archive")})
+        self.assertFalse(results[2]["hits"] or results[3]["hits"])
+        second = hashlib.sha256(raw + b"\n").hexdigest()
+        self.cli("add", "two", doc=raw + b"\n")
+        self.assertEqual({(h["batch"], h["input_sha256"])
+                          for h in self.cli("search", "collar")["hits"]},
+                         {("one", first), ("two", second)})
+        self.cli("add", "one", doc={"hits": [], "crawled_pages": [dict(page, status=500)]})
+        remaining, = self.cli("search", "collar")["hits"]
+        self.assertEqual(remaining["batch"], "two")
+
+    def test_answer_sources_do_not_turn_summary_or_warnings_into_evidence(self):
+        citation = {"url": "https://example.org/bulletin", "title": "Bulletin",
+                    "passage": "Bearing tolerance 0.25 mm. token=secretvalue",
+                    "injection_warnings": ["secretvalue"]}
+        doc = {"summary_markdown": "fabrication", "citations": [
+            citation, dict(citation, origin="page"), dict(citation, origin="search_snippet"),
+        ]}
+        raw = json.dumps(doc).encode() + b"\n"
+        expected = hashlib.sha256(raw).hexdigest()
+        self.assertEqual(self.cli("add", "answer", doc=raw)["input_sha256"], expected)
+        hits = self.cli("search", "tolerance")["hits"]
+        self.assertEqual({h["input_sha256"] for h in hits}, {expected})
+        self.assertEqual({(h["locator"], h["origin"], h["injection_warning_count"]) for h in hits},
+                         {("/citations/0", "unknown", 1), ("/citations/1", "page", 1),
+                          ("/citations/2", "search_snippet", 1)})
+        page, = self.cli("search", "tolerance", "--origin", "page", "--limit", "1")["hits"]
+        self.assertEqual(page["locator"], "/citations/1")
+        self.assertFalse(self.cli("search", "tolerance", "--origin", "archive")["hits"])
+        for term in ("fabrication", "secretvalue"):
+            self.assertFalse(self.cli("search", term)["hits"])
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertNotIn("secretvalue", str(db.execute("SELECT * FROM evidence").fetchall()))
+
+    def test_citation_title_is_for_display_only(self):
+        citation = {"title": "Flanged collar archive item", "url": "https://example.org/a",
+                    "origin": "page", "passage": "Bearing clearance is 2 mm."}
+        self.cli("add", "study", doc={"citations": [citation]})
+        for term in ("flanged collar", "collar bearing"):
+            self.assertFalse(self.cli("search", term)["hits"])
+        hit, = self.cli("search", "bearing")["hits"]
+        self.assertEqual(hit["title"], citation["title"])
+        self.assertFalse(self.cli("search", "bearing", "--origin", "archive")["hits"])
+
+    def test_research_surrogates_leave_previous_batch_intact(self):
+        citation = {"title": "Manual", "url": "https://example.org/a", "passage": "keepme"}
+        self.cli("add", "study", doc={"citations": [citation]})
+        for bad in [
+            {"hits": [], "crawled_pages": [{"final_url": citation["url"], "title": "Manual",
+                "status": 200, "markdown": "\ud800", "used_archive_fallback": False}]},
+            {"citations": [dict(citation, passage="clearance\ud800")]},
+            {"citations": [dict(citation, title="bad\udfff")]},
+            {"hits": [dict(citation, snippet="\ud800")], "crawled_pages": []},
+        ]:
+            self.cli("add", "study", doc=bad, ok=False)
+            self.assertEqual(len(self.cli("search", "keepme")["hits"]), 1)
+
+    def test_local_order_aliases_and_origin_rejection(self):
+        self.cli("import", "memo", "--format", "notes", doc=b"clearance")
+        for cmd, query, data, flag in [
+            ("search", ["clearance"], None, "--o"), ("search-many", [], ["clearance"], "--or"),
+        ]:
+            result = self.cli(cmd, *query, "--local", flag, "index", doc=data)
+            self.assertTrue((result if query else result[0])["hits"])
+            self.cli(cmd, *query, "--local", "--origin", "page", doc=data, ok=False)
+
+    def test_answer_passages_rank_above_competing_titles(self):
+        items = [{"url": f"https://example.org/paper/{i}", "title": f"Actuator model {127-i}",
+                  "passage": f"Calibration for actuator model {i}."} for i in range(128)]
+        self.cli("add", "papers", doc={"citations": items})
+        queries = [f"actuator model {i}" for i in range(0, 128, 4)]
+        rows = self.cli("search-many", "--limit", "1", doc=queries)
+        self.assertEqual([r["hits"][0]["locator"] for r in rows],
+                         [f"/citations/{i}" for i in range(0, 128, 4)])
+        self.assertFalse(any(r["more"] for r in rows))
+        mixed = self.cli("search-many", "--limit", "1", doc=[queries[-1], "absentword", queries[0], queries[-1]])
+        self.assertEqual(mixed, [rows[-1], dict(rows[0], hits=[]), rows[0], rows[-1]])
+
+    def test_saved_pages_rank_within_origin_and_keep_output_bounded(self):
+        pages, hits, queries = [], [], []
+        for i in range(128):
+            url = f"https://example.org/reference/{i}"
+            topic = f"retaining clip unit {i}"
+            hits.append({"url": url, "title": topic, "snippet": topic})
+            pages.append({"final_url": url, "status": 200, "used_archive_fallback": False,
+                          "title": "部" * 220, "markdown": "Maintenance note. " + topic})
+            if i % 4 == 0:
+                queries.append(topic)
+        self.cli("add", "manual", doc={"hits": hits, "crawled_pages": pages})
+        rows = self.cli("search-many", "--origin", "page", "--limit", "1", doc=queries)
+        self.assertEqual([row["hits"][0]["locator"] for row in rows],
+                         [f"/crawled_pages/{i}" for i in range(0, 128, 4)])
+        wide = self.cli("search", "retaining", "--limit", "20", "--origin", "page")
+        self.assertTrue(wide["more"])
+        self.assertTrue(0 < len(wide["hits"]) < 20)
+
+    def test_research_origins_agree_with_record_kind(self):
+        hit = {"url": "https://example.org/a", "title": "Guide", "snippet": "cable",
+               "origin": "search_snippet"}
+        page = {"title": "Guide", "final_url": hit["url"], "status": 200, "markdown": "cable",
+                "used_archive_fallback": False, "origin": "page"}
+        archived = dict(page, used_archive_fallback=True, origin="archive")
+        doc = {"hits": [hit], "crawled_pages": [page, archived]}
+        receipt = self.cli("add", "study", doc=doc)
+        for origin, pointer in [("page", "/crawled_pages/0"), ("archive", "/crawled_pages/1"),
+                                ("search_snippet", "/hits/0")]:
+            hits = self.cli("search", "cable", "--origin", origin)["hits"]
+            self.assertEqual([r["locator"] for r in hits], [pointer])
+            self.assertEqual(hits[0]["input_sha256"], receipt["input_sha256"])
+
+    @unittest.skipUnless(os.name == "posix", "Unix pipe readiness")
+    def test_embedded_stream_replies_before_eof(self):
+        import select
+        import time
+        binary = tool.resolve().parents[1] / "target/debug/lss"
+        if not binary.is_file():
+            self.skipTest("Build lss first")
+        self.cli("import", "local", "--format", "notes", doc=b"hydraulic pump")
+        with subprocess.Popen([binary, "local", "evidence", "--db", self.db, "search-stream"],
+                              cwd=self.db.parent, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              bufsize=0) as proc:
+            try:
+                for query, count in [("hydraulic", 1), ("absentword", 0)]:
+                    proc.stdin.write(json.dumps({"query": query}).encode() + b"\n")
+                    reply = b""
+                    deadline = time.monotonic() + 5
+                    while not reply.endswith(b"\n"):
+                        remaining = deadline - time.monotonic()
+                        self.assertGreater(remaining, 0)
+                        self.assertTrue(select.select([proc.stdout], [], [], remaining)[0])
+                        chunk = proc.stdout.read(16384)
+                        self.assertTrue(chunk)
+                        reply += chunk
+                        self.assertLessEqual(len(reply), 16384)
+                    self.assertEqual(len(json.loads(reply)["hits"]), count)
+                proc.stdin.close()
+                self.assertEqual(proc.wait(timeout=5), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+    def test_readme_uses_new_directory_even_with_cdpath(self):
+        readme = (tool.resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        setup = readme.split("### Find a passage and keep its source", 1)[1].split("cat > manual.json", 1)[0]
+        self.assertTrue(setup.rstrip().endswith("mkdir study\ncd ./study"))
+
+    def test_invalid_evidence_cannot_replace_a_batch(self):
+        good = {"title": "Manual", "url": "https://example.org/a", "passage": "keepme"}
+        page = {"title": "Manual", "final_url": good["url"], "status": 200,
+                "used_archive_fallback": False, "markdown": "replacement"}
+        hit = {"title": "Manual", "url": good["url"], "snippet": "replacement"}
+        saved = self.cli("add", "study", doc={"citations": [good]})
+        for bad in [
+            {"hits": [], "citations": []}, {"citations": [], "crawled_pages": []},
+            {"crawled_pages": []}, {"hits": [], "crawled_pages": {}},
+            {"citations": [dict(good, passage="replacement"), dict(good, origin="verified")]},
+            {"hits": [hit, dict(hit, origin="unknown")], "crawled_pages": []},
+            {"hits": [hit], "crawled_pages": [dict(page, origin="archive")]},
+            {"hits": [], "crawled_pages": [dict(page, used_archive_fallback=True, origin="page")]},
+            {"hits": [], "crawled_pages": [dict(page, status=404, origin=None)]},
+            {"citations": [dict(good, injection_warnings=[False])]},
+            {"citations": [dict(good, url=good["url"] + "?token=secretvalue")]},
+            {"citations": [dict(good, passage=" ")]},
+            {"hits": [], "crawled_pages": [page, dict(page, used_archive_fallback=1)]},
+            {"hits": [], "crawled_pages": [dict(page, status=True)]},
+            {"hits": [], "crawled_pages": [dict(page, final_url="file:///secretvalue")]},
+            b'{"citations":[],"citations":[]}',
+        ]:
+            self.cli("add", "study", doc=bad, ok=False)
+            kept, dropped = self.cli("search-many", doc=["keepme", "replacement"])
+            self.assertEqual([r["input_sha256"] for r in kept["hits"]], [saved["input_sha256"]])
+            self.assertEqual(dropped["hits"], [])
+
+    def test_trials_capture(self):
+        import hashlib
+        raw = json.dumps({"studies": [self.study(), self.study(2, "Other")],
+                          "nextPageToken": "sentineltoken"}).encode()
+        stats = self.cli("import", "public", "--format", "trials", doc=raw)
+        self.assertTrue(stats["more"])
+        self.assertEqual(stats["studies"], 2)
+        self.assertEqual(stats["input_sha256"], hashlib.sha256(raw).hexdigest())
+        self.assertRegex(stats["imported_at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
+        args = ["--local", "--source", "trials"]
+        out = self.cli("search", "étoile", *args, "--lead-sponsor")
+        self.assertEqual(len(out["hits"]), 1)
+        row = out["hits"][0]
+        self.assertEqual(row["locator"], "/protocolSection/sponsorCollaboratorsModule/leadSponsor/name")
+        self.assertEqual(row["url"], "https://clinicaltrials.gov/study/NCT00000001")
+        self.assertEqual(row["last_update_posted"], "2024-02-29")
+        for key in ("input_sha256", "imported_at"):
+            self.assertEqual(row[key], stats[key])
+        hits = self.cli("search", "Questionnaire", *args)["hits"]
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(hits[0]["locator"], "/protocolSection/outcomesModule/primaryOutcomes/0/description")
+        for marker in (b"secretvalue", b"sentineltoken"):
+            self.assertNotIn(marker, self.db.read_bytes())
+            self.assertNotIn(marker, json.dumps([stats, out, hits]).encode())
+        self.assertFalse(self.cli("import", "public", "--format", "trials", doc=self.study())["more"])
+        self.assertEqual(len(self.cli("search", "Sample", *args)["hits"]), 1)
+
+    def test_trials_private_text(self):
+        doc = self.study()
+        protocol = doc["protocolSection"]
+        protocol["conditionsModule"]["conditions"] = [
+            "Sample <contactmarker+study@example.org> mailto:mailmarker@example.org score",
+            "Sample MAILTO:recipientmarker%40example.org?subject=hidden score",
+        ]
+        outcomes = protocol["outcomesModule"]["primaryOutcomes"]
+        outcomes[0]["description"] = "Questionnaire client_secret=secretvalue"
+        outcomes[0]["measure"] = 'Questionnaire "oauth-clientSecret": "othermarker"'
+        stats = self.cli("import", "snapshot", "--format", "trials", doc=doc)
+        def hits(query):
+            return self.cli("search", query, "--local", "--source", "trials")["hits"]
+        contacts = hits("Sample score")
+        outcomes = hits("Questionnaire")
+        self.assertEqual((len(contacts), len(outcomes)), (2, 2))
+        for marker in (b"contactmarker", b"mailmarker", b"recipientmarker", b"secretvalue", b"othermarker"):
+            with self.subTest(marker=marker):
+                self.assertFalse(marker in json.dumps([stats, contacts, outcomes]).encode())
+                self.assertFalse(marker in self.db.read_bytes())
+
+    def test_trial_filters_in_stream(self):
+        self.cli("import", "studies", "--format", "trials", doc=self.study())
+        req = dict(query="Étoile", source="trials", lead_sponsor=True)
+        messages = [dict(req, lead_sponsor="true"), dict(req, source="notes"), req, dict(req, lead_sponsor=False)]
+        result = subprocess.run([sys.executable, "-I", tool, "--db", self.db, "search-stream"],
+                                input=b"".join(json.dumps(q).encode() + b"\n" for q in messages),
+                                capture_output=True, check=True, timeout=5)
+        one, two, scoped, all_fields = map(json.loads, result.stdout.splitlines())
+        self.assertEqual(one["error"], "invalid_request")
+        self.assertEqual(two, one)
+        self.assertEqual(len(scoped["hits"]), 1)
+        self.assertEqual(len(all_fields["hits"]), 2)
+
+    def test_trials_locate_identity_and_posting(self):
+        self.cli("import", "snapshot", "--format", "trials", doc=self.study())
+        for query, path in (
+            ("NCT00000001", "identificationModule/nctId"),
+            ("2024-02-29", "statusModule/lastUpdatePostDateStruct/date"),
+        ):
+            hits = self.cli("search", query, "--local", "--source", "trials")["hits"]
+            self.assertEqual([h["locator"] for h in hits], ["/protocolSection/" + path])
+            self.assertEqual(hits[0]["title"], "NCT00000001")
+
+    def test_trials_input_limits(self):
+        args = ["import", "sample", "--format", "trials"]
+        rows = [self.study(i) for i in range(1, 1001)]
+        self.assertEqual(self.cli(*args, doc={"studies": rows})["studies"], 1000)
+        self.cli(*args, doc={"studies": rows + [self.study(1001)]}, ok=False)
+        study = self.study()
+        field = study["protocolSection"]["conditionsModule"]["conditions"]
+        field[:] = ["example"] * 19992  # Eight other fields in the fixture.
+        self.assertEqual(self.cli(*args, doc=study)["indexed"], 20000)
+        field.append("overflow")
+        self.cli(*args, doc=study, ok=False)
+
+    def test_trials_reject_batch(self):
+        args = ["import", "public", "--format", "trials"]
+        prior = self.study()
+        digest = self.cli(*args, doc=prior)["input_sha256"]
+        invalid = self.study(2)
+        invalid["protocolSection"]["statusModule"]["lastUpdatePostDateStruct"]["date"] = "2025-02-29"
+        bad_id = self.study(2)
+        bad_id["protocolSection"]["identificationModule"]["nctId"] = "NCT00000002?secretvalue"
+        for bad in ({"studies": [prior, prior]}, {"studies": [self.study(3), invalid]}, bad_id,
+                    dict(prior, studies=[prior]), {"studies": []}, self.study(3, ""), self.study(0),
+                    dict(prior, error="secretvalue"), {"studies": [prior], "totalCount": 1, "nextPageToken": "a"},
+                    dict(prior, hasResults=1), dict(prior, resultsSection=[]), self.study(4, "Ac\ud800me"),
+                    {"studies": [prior], "nextPageToken": []}, {"studies": [prior], "nextPageToken": "\ud800"},
+                    b'{"studies":[],"studies":[' + json.dumps(prior).encode() + b']}'):
+            self.cli(*args, doc=bad, ok=False)
+            hit, = self.cli("search", "Example", "--local")["hits"]
+            self.assertEqual(hit["input_sha256"], digest)
+            self.assertEqual(hit["url"], "https://clinicaltrials.gov/study/NCT00000001")
 
     def test_citations_and_literal_query(self):
         self.cli("add", "lecture", doc=clip)
@@ -1063,6 +1541,366 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
         for fragment in (b"secretvalue", b"utm_source"):
             self.assertNotIn(fragment, self.db.read_bytes())
         self.cli("add", "long", doc={"hits": [dict(data[0], snippet="a-" * 500000)]})
+
+
+class Semantic(unittest.TestCase):
+    script = Path(__file__).resolve().parents[1]/"crates/lss-cli/src/local/semantic.py"
+    request = {"queries": ["repair", "night"], "text": "/a~1b/~0/0", "limit": 2}
+
+    class Fake:
+        def tokens(self, text):
+            return [1012 if t == "." else t for t in text.replace("x", "x ").split()]
+
+        def scorer(self, queries):
+            return lambda batch: [[float(q[0] in ids) for q in queries] for ids in batch]
+
+    @classmethod
+    def setUpClass(cls):
+        import runpy
+        cls.module = runpy.run_path(str(cls.script))
+
+    def scan(self, rows, req=None):
+        import io
+        stream = io.BytesIO(json.dumps(req or self.request).encode()+b"\n"+rows)
+        return self.module["search"](stream, self.Fake)
+
+    def test_sentence_ranges_and_overlap(self):
+        spans = self.module["spans"]
+        ids = list(range(126))+[1012, 55, 56, 57, 58, 999]
+        self.assertEqual(list(spans(ids, False)), [(0, ids[:126]), (94, ids[94:])])
+        self.assertEqual(list(spans(ids, True)), [(0, ids[:126]), (94, ids[94:]), (127, tuple(ids[127:]))])
+        self.assertEqual(list(spans(ids[:126], True)), [(0, ids[:126])])
+
+        # A distinct sentence is a separate budget unit even if it coincides with a full window.
+        self.assertEqual(len(list(spans([1]*125+[1012, 2], True))), 3)
+
+    def test_sentence_budget(self):
+        pair = b'{"a/b":{"~":["a b c d . a b c e ."]}}\n'
+        single = b'{"a/b":{"~":["a"]}}\n'
+        on = self.request | dict(sentences=True)
+        self.assertEqual(self.scan(pair*16667)["windows"], 16667)
+        self.assertEqual(self.scan(pair*16667, self.request | dict(sentences=False))["windows"], 16667)
+        self.assertEqual(self.scan(pair*16666+single*2, on)["windows"], 50000)
+        with self.assertRaises(self.module["Invalid"]):
+            self.scan(pair*16667, on)
+        self.assertEqual(self.scan(single*50000)["rows"], 50000)
+        with self.assertRaises(self.module["Invalid"]):
+            self.scan(single*50000+b'{}')
+
+    def test_input_bounds(self):
+        import io
+        req = json.dumps(self.request).encode()
+        valid = b'{"a/b":{"~":["'+b'a'*16384+b'"]}}'
+        padded = valid.ljust((1 << 20)-1)+b"\n"
+        search = self.module["search"]
+        self.assertEqual(search(io.BytesIO(req.ljust(32767)+b"\n"+padded), self.Fake)["rows"], 1)
+        with self.assertRaises(self.module["Invalid"]):
+            search(io.BytesIO(req.ljust(32768)+b"\n"+valid), self.Fake)
+        with self.assertRaises(self.module["Invalid"]):
+            self.scan(b" "+padded)
+        class Rows:
+            def __init__(self, extra):
+                self.lines = iter([req+b"\n"]+[padded]*64+extra)
+            def readline(self, _):
+                return next(self.lines, b"")
+        self.assertEqual(search(Rows([]), self.Fake)["rows"], 64)
+        with self.assertRaises(self.module["Invalid"]):
+            search(Rows([b"{}"]), self.Fake)
+
+    def test_rounded_ties(self):
+        import io
+        class Almost(self.Fake):
+            def scorer(self, queries):
+                return lambda batch: [[0.4512341 if ids[0] == "a" else 0.4512344] for ids in batch]
+        data = b'{"queries":["q"],"text":"/s"}\n{"s":"a '+b'x'*127+b'"}\n{"s":"b"}'
+        hits = self.module["search"](io.BytesIO(data), Almost)["results"][0]["hits"]
+        self.assertEqual([hit["row"] for hit in hits], [1, 2])
+        self.assertEqual(hits[0], dict(row=1, start=0, end=126, score=0.451234))
+
+    def test_stream_order_and_overlapping_tail(self):
+        # A row straddles two scoring blocks. A repeated hit must not crowd out another row.
+        docs = ["repair", "x"*12100+"night", "repair", "night"]
+        rows = b"".join(json.dumps({"a/b": {"~": [s]}}).encode()+b"\n" for s in docs)
+        r = self.scan(rows)
+        self.assertFalse(r["partial"])
+        self.assertGreater(r["windows"], 128)
+        first, second = r["results"]
+        self.assertEqual([[h["row"] for h in q["hits"]] for q in (first, second)], [[1, 3], [2, 4]])
+        self.assertEqual(second["hits"][0]["end"], 12101)
+        self.assertNotIn("repair", json.dumps(r))
+        self.assertEqual(self.scan(rows+b'{"partial":true}')["partial_rows"], 1)
+        skipped = self.scan(rows+b'{}\n{"a/b":{"~":[1]}}\n{"a/b":{"~":[" "]}}')
+        self.assertEqual(skipped["skipped"], 3)
+        self.assertTrue(skipped["partial"])
+
+    def test_private_invalid_input(self):
+        valid = b'{"a/b":{"~":["PRIVATE"]}}\n'
+        for tail in (b'{} garbage', b'{"a":1,"\\u0061":2}', b'\xff', b'{"n":1e999}',
+                     b'{"v":"'+b'x'*(1 << 20)+b'"}', b'{"a/b":{"~":["'+b'x'*16385+b'"]}}'):
+            with self.assertRaises((self.module["Invalid"], ValueError)):
+                self.scan(valid+tail)
+        for update in (dict(limit=True), dict(limit=11), dict(text="a"), dict(text="/~9"),
+                       dict(queries=[" "]), dict(queries=["x"]*17), dict(queries=["x "*127]),
+                       dict(extra="PRIVATE"), dict(text="/a~1b/~0/00")):
+            with self.assertRaises((self.module["Invalid"], ValueError)):
+                self.scan(valid, self.request | update)
+
+    def test_controls_before_loading(self):
+        import io
+        for update in (dict(rerank=1), dict(sentences=1), dict(text="/~9"), dict(text="/a\x00"), dict(queries=["a\x00b"])):
+            data = json.dumps(self.request | update).encode()+b"\n{}"
+            with self.assertRaises(self.module["Invalid"]):
+                self.module["search"](io.BytesIO(data), lambda: self.fail("loaded model"))
+
+    def test_runtime_version(self):
+        from types import SimpleNamespace
+        module = SimpleNamespace(__version__="0.22.2", Tokenizer=SimpleNamespace(from_buffer=bytes))
+        load = self.module["load_tokenizer"]
+        self.assertEqual(load(module, b"test"), b"test")
+        module.__version__ = "0.22.1"
+        with self.assertRaises(self.module["Invalid"]):
+            load(module, b"test")
+
+    @unittest.skipUnless(os.name == "posix", "Unix model inputs")
+    def test_pinned_assets_only(self):
+        with tempfile.TemporaryDirectory() as root:
+            env = dict(os.environ, LSS_MODEL_DIR=root)
+            cmd = [sys.executable, "-IB", self.script]
+            pins = json.loads(subprocess.check_output([*cmd, "models"], env=env))
+            name = "minilm-tokenizer.json"
+            target = Path(root)/name
+            import hashlib
+            self.module["MODELS"]["small"] = dict(bytes=4, sha256=hashlib.sha256(b"test").hexdigest())
+            small = Path(root)/"small"
+            small.write_bytes(b"test")
+            asset = self.module["asset"]
+            self.assertEqual(asset(Path(root), "small"), b"test")
+            small.write_bytes(b"best")
+            with self.assertRaises(self.module["Invalid"]):
+                asset(Path(root), "small")
+            small.unlink()
+            target.write_bytes(b"test")
+            small.symlink_to(target)
+            with self.assertRaises(OSError):
+                asset(Path(root), "small")
+            target.unlink()
+            for kind in ("corrupt", "fifo", "symlink"):
+                if kind == "corrupt":
+                    target.write_bytes(bytes(pins[name]["bytes"]))
+                elif kind == "fifo":
+                    os.mkfifo(target)
+                else:
+                    target.symlink_to(self.script)
+                p = subprocess.run(cmd, env=env, input=json.dumps(self.request).encode()+b'\n{"PRIVATE":1}',
+                                   capture_output=True, timeout=5)
+                self.assertEqual(p.returncode, 2)
+                self.assertEqual(list(json.loads(p.stdout)), ["error"])
+                self.assertNotIn(b"PRIVATE", p.stdout+p.stderr)
+                self.assertNotIn(os.fsencode(root), p.stdout+p.stderr)
+                target.unlink()
+
+
+    def test_distinct_selected_text_and_row_numbers(self):
+        req = self.request | dict(distinct=True, limit=10)
+        row = '{"a/b":{"~":["café"]}}\n'.encode()
+        later = b'{"a/b":{"~":["caf\\u00e9"]},"partial":true,"id":2}\n'
+        variants = ['cafe\u0301', 'CAFÉ', 'café ', 'café.']
+        other = b"".join(json.dumps({"a/b":{"~":[v]}}).encode()+b"\n" for v in variants)
+        blank = b'{"a/b":{"~":[" "]}}\n'
+        data = row+later+blank*2+other
+        report = self.scan(data, req)
+        self.assertEqual((report["rows"], report["duplicates"], report["skipped"],
+                          report["partial_rows"], report["windows"]), (8, 1, 2, 1, 5))
+        self.assertEqual([h["row"] for h in report["results"][0]["hits"]], [1, 5, 6, 7, 8])
+        self.assertTrue(self.scan(row+later, req)["partial"])
+        self.assertFalse(self.scan(row*2, req)["partial"])
+        self.assertEqual(self.scan(row, req)["duplicates"], 0)
+        self.assertEqual(self.scan(data), self.scan(data, self.request | dict(distinct=False)))
+        self.assertNotIn("duplicates", self.scan(data))
+        for bad in (row*2+b'{"a":1,"a":2}', row*50001):
+            with self.assertRaises(self.module["Invalid"]):
+                self.scan(bad, req)
+
+    def test_distinct_before_embedding_and_shortlist(self):
+        import io
+        calls = []
+        class Encoder(self.Fake):
+            def passage(self, text):
+                calls.append(text)
+                return [text], [(0, len(text))]
+        class Rank:
+            def score(self, q, passage):
+                return float(passage == "answer")
+        req = dict(queries=["trap"], text="/t", limit=1, sentences=True, rerank=True)
+        rows = b'{"t":"trap"}\n'*140+b'{"t":"answer"}'
+        def run(flag, factory):
+            stream = io.BytesIO(json.dumps(dict(req, distinct=flag)).encode()+b"\n"+rows)
+            return self.module["search"](stream, factory, Rank)
+        for bad in (1, None, "true", [], {}):
+            with self.assertRaises(self.module["Invalid"]):
+                run(bad, lambda: self.fail("loaded model for bad control"))
+        self.assertEqual(run(False, Encoder)["results"][0]["hits"][0]["row"], 1)
+        calls.clear()
+        result = run(True, Encoder)
+        self.assertEqual(calls, ["trap", "answer"])
+        self.assertEqual(result["duplicates"], 139)
+        self.assertEqual(result["results"][0]["hits"][0]["row"], 141)
+        self.assertNotIn("trap", json.dumps(result))
+
+    def test_shortlist_precedes_limit_and_output_stays_private(self):
+        import io
+        calls = []
+
+        class Encoder(self.Fake):
+            def tokens(self, text):
+                return [text]
+
+            def passage(self, text):
+                return self.tokens(text), [(0, len(text))]
+
+        class Rank:
+            def score(self, q, passage):
+                calls.append((q, passage))
+                return float(passage in {"ÉCOLE", "excluded"})
+
+        docs = ["direct"]*8+["wrong", "ÉCOLE", "excluded"]
+        data = b"".join(json.dumps({"t": t}).encode()+b"\n" for t in docs)+b'{"partial":true}'
+        req = dict(queries=["direct"]*16, text="/t", limit=1)
+        def run(**kwargs):
+            stream = io.BytesIO(json.dumps(req | kwargs).encode()+b"\n"+data)
+            return self.module["search"](stream, Encoder, Rank)
+
+        baseline = run()
+        self.assertEqual(baseline, run(rerank=False))
+        self.assertEqual(calls, [])
+        self.assertEqual(baseline["results"][0]["hits"][0]["row"], 1)
+        report = run(rerank=True)
+        self.assertEqual(calls, [("direct", t) for t in docs[:10]]*16)
+        self.assertTrue(report["partial"])
+        self.assertEqual((report["skipped"], report["partial_rows"]), (1, 1))
+        for result in report["results"]:
+            self.assertEqual(result["hits"], [dict(row=10, score=0, rerank_score=1, start=0, end=1)])
+        self.assertNotIn("direct", json.dumps(report))
+        self.assertNotIn("ÉCOLE", json.dumps(report, ensure_ascii=False))
+        hits = run(rerank=True, limit=4)["results"][0]["hits"]
+        self.assertEqual([h["row"] for h in hits], [10, 1, 2, 3])
+
+    def test_rerank_window_and_pair_limits(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        excerpt = self.module["excerpt"]
+        self.assertEqual(excerpt("🌊 Zürich café.", [(0, 1), (2, 8), (9, 13), (13, 14)], 1, 3),
+                         "Zürich café")
+        for offsets in [[(-1, 1)], [(2, 1)], [(0, 10)], []]:
+            with self.assertRaises(self.module["Invalid"]):
+                excerpt("secret", offsets, 0, 1)
+
+        cls = self.module["Reranker"]
+        rank = object.__new__(cls)
+        rank.tokenizer = SimpleNamespace(encode=lambda q, p: SimpleNamespace(ids=[0]*p))
+        fake = SimpleNamespace(array=lambda ids, dtype: ids, ones_like=lambda ids: ids, int64=int)
+        calls = []
+        class Output:
+            shape = (1, 1)
+            value = 0.2345671
+            def __getitem__(self, key):
+                return self.value
+        def infer(_, inputs):
+            calls.append([len(row) for row in inputs["input_ids"]])
+            return [Output()]
+        rank.model = SimpleNamespace(run=infer)
+        with patch.dict(sys.modules, numpy=fake):
+            self.assertEqual(rank.score("q", 500), 0.234567)
+            with self.assertRaises(self.module["Invalid"]):
+                rank.score("q", 501)
+            self.assertEqual(calls, [[500]])
+            for Output.value, Output.shape in [(float("nan"), (1, 1)), (0.5, (1, 2))]:
+                with self.assertRaises(self.module["Invalid"]):
+                    rank.score("q", 20)
+
+    def test_rerank_pins(self):
+        out = subprocess.check_output([sys.executable, "-IB", self.script, "models", "rerank"])
+        self.assertEqual(set(json.loads(out)), {"bread.onnx", "bread-tokenizer.json"})
+
+    if os.getenv("LSS_TEST_RERANK_BIN"):
+        def test_real_answer_rank(self):
+            cases = [
+                ('Which airport suspended arrivals due to fog?',
+                 'Poor visibility halted incoming flights at Northport airfield.',
+                 'Fog caused vehicles to slow on the airport road.'),
+                ('What prevents students from switching to Linux?',
+                 'College users stay on Windows because their required exam software cannot run on Linux.',
+                 'Students described switching to Linux as an easy choice.'),
+                ('Where can I borrow a bicycle at no cost?',
+                 'The waterfront kiosk lends bikes without charging a rental fee.',
+                 'A new bicycle shop opened opposite the free parking lot.'),
+                ('What caused the reservoir to overflow?',
+                 'Record rainfall pushed the lake above the top of the dam.',
+                 'The reservoir overflow drain is cleaned each year.'),
+                ('Who is exempt from paying the application fee?',
+                 'Low-income applicants can submit requests at no charge.',
+                 'All other applicants pay the fee before submitting their application.'),
+                ('When are meeting minutes made public?',
+                 'The council publishes its written proceedings a week after each session.',
+                 'The meeting starts at noon and is open to the public.'),
+                ('Did the publication correct its original statistics?',
+                 'The journal issued an erratum replacing its initial numerical results.',
+                 'The statistics department launched a publication last month.'),
+                ('Where are historical ship passenger lists kept?',
+                 'City archives hold the original manifests for all vessels arriving before 1910.',
+                 'The ship has a waiting list for passengers on the next cruise.'),
+                ('Where do I get the raw observations for this experiment?',
+                 'The authors deposited the unprocessed measurements in the university data repository.',
+                 'The experiment involved 320 observations and a summary of their mean.'),
+                ('What closes the trail each spring?',
+                 'The park bans hiking on this path during nesting season to protect breeding birds.',
+                 'The trail is open for the spring festival.'),
+                ('Which parcels were sold below assessed value?',
+                 'Lot 44 changed hands for less than its official tax valuation.',
+                 'The parcels sold at prices above their assessed values.'),
+                ('Can the images be used in commercial products?',
+                 'The photographer permits reuse of all photographs in goods offered for sale.',
+                 'A sample of commercial products was used to test image quality.'),
+            ]
+            def recall(enabled, copies=1, distinct=False):
+                rows = [dict(s=d) for _, good, other in cases for d in [good]+[other]*copies]
+                header = dict(queries=[q for q, _, _ in cases], text="/s", limit=3, rerank=enabled)
+                if distinct:
+                    header["distinct"] = True
+                out = subprocess.check_output([os.environ["LSS_TEST_RERANK_BIN"], "local", "semantic"],
+                                              input="\n".join(map(json.dumps, [header]+rows)).encode(), timeout=60)
+                report = json.loads(out)
+                results = report["results"]
+                self.assertEqual(len(results), len(cases))
+                if distinct:
+                    self.assertEqual(report["duplicates"], (copies-1)*len(cases))
+                return [sum((copies+1)*i+1 in [h["row"] for h in r["hits"][:k]] for i, r in enumerate(results))
+                        for k in (1, 3)]
+            before, after = recall(False), recall(True)
+            self.assertGreater(after[0], before[0])
+            self.assertGreaterEqual(after[0], 9)
+            self.assertEqual(after[1], len(cases))
+            crowded = recall(True, copies=12)
+            restored = recall(True, copies=12, distinct=True)
+            self.assertGreater(restored[1], crowded[1])
+            self.assertEqual(restored, after)
+
+    if os.getenv("LSS_TEST_SEMANTIC_BIN"):
+        def test_real_paraphrases_and_late_evidence(self):
+            queries = ["Who paid to fix the bridge?", "How do I extend a book loan online?"]
+            rows = ["The municipality funded restoration of the damaged bridge.",
+                    "The bridge inspector announced the repairs would take three weeks.",
+                    "A library card is valid for two years. "*80 +
+                    "Overdue books can be renewed on the website by signing into your account.",
+                    "Use your account online to reserve a seat in the reading room."]
+            data = [dict(queries=queries, text="/t", limit=1, sentences=True)] + [dict(t=t) for t in rows]
+            response = subprocess.check_output(
+                [os.environ["LSS_TEST_SEMANTIC_BIN"], "local", "semantic"],
+                input="\n".join(map(json.dumps, data)).encode(), timeout=45)
+            first, second = [r["hits"][0] for r in json.loads(response)["results"]]
+            self.assertEqual([first["row"], second["row"]], [1, 3])
+            self.assertEqual((second["start"], second["end"]), (720, 735))
+            self.assertNotIn(b"bridge", response)
 
 
 if __name__ == "__main__":

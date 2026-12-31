@@ -371,8 +371,13 @@ fn reference_limits(source: &str, network: &mut crate::config::NetworkConfig) {
     let cap = if source == discovery::catalogs::CAD {
         // The catalog also applies its tighter cap before each request.
         network.max_body_bytes
-    } else if source == discovery::phase::SOURCE || discovery::terms::selected(source) {
+    } else if source == discovery::phase::SOURCE
+        || discovery::terms::selected(source)
+        || source == discovery::datacite::SOURCE
+    {
         1_000_000
+    } else if source == discovery::hub::FILES {
+        discovery::hub::BODY_LIMIT
     } else if discovery::catalogs::selected(source)
         || discovery::opportunities::selected(source)
         || source == discovery::rights::SOURCE
@@ -437,8 +442,11 @@ pub async fn meta_search(
         });
     }
     let terminology = discovery && discovery::terms::selected(&sources[0]);
-    if terminology
-        && (opts.with_highlights
+    let hub_files = discovery && sources[0] == discovery::hub::FILES;
+    let datacite = discovery && sources[0] == discovery::datacite::SOURCE;
+    if (terminology || hub_files || datacite)
+        && ((hub_files && opts.time_range.is_some())
+            || opts.with_highlights
             || opts.rerank_with_liquid
             || parsed_q.has_filters()
             || query.trim() != parsed_q.clean_query
@@ -753,9 +761,14 @@ pub async fn meta_search(
                             (result,_)=>result
                         }
                     }
-                    "bsky" | "bluesky" => web::search_bluesky(&c, &q, per_source).await,
+                    "bsky" | "bluesky" => web::search_bluesky_filtered(&c, &q, per_source, filters).await,
                     "github" => web::search_github(&c, &q, per_source).await,
                     "wikileaks" => archives::search_wikileaks(&c, &q, per_source).await,
+                    "archive" if filters.filetype.as_deref() == Some("torrent") => {
+                        let url = archives::torrent_url(&q,per_source)?;
+                        let response=crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await?;
+                        archives::torrent_results(response, &url, per_source)
+                    }
                     "archive" => archives::search_internet_archive(&c, &q, per_source).await,
                     "builtin:wayback" if capture.is_some() => capture.expect("validated capture").lookup(async |url|{
                         crate::http::fetch_bounded_with_transport(&c,&url,&cfg_clone.network,None,via_tor_flag,priv_flag).await
@@ -2519,6 +2532,32 @@ mod tests {
         assert!(ml.contains(&"huggingface".to_string()));
         assert!(ml.contains(&"hf_models".to_string()));
         assert!(ml.contains(&"openalex".to_string()));
+    }
+
+    #[tokio::test]
+    async fn hub_files_require_a_single_bounded_request() {
+        let mut cfg = Config::default();
+        let source = discovery::hub::FILES;
+        cfg.network.max_body_bytes = usize::MAX;
+        cfg.network.max_redirects = 5;
+        cfg.network.allow_private_urls = true;
+        reference_limits(source, &mut cfg.network);
+        assert_eq!(cfg.network.max_body_bytes, 2_000_000);
+        assert_eq!(cfg.network.max_redirects, 0);
+        assert!(!cfg.network.allow_private_urls);
+        for flag in 0..3 {
+            let opts = SearchOptions {
+                sources: vec![source.into()],
+                time_range: (flag == 0).then(|| "day".into()),
+                with_highlights: flag == 1,
+                rerank_with_liquid: flag == 2,
+                ..Default::default()
+            };
+            assert!(matches!(
+                meta_search("dataset org/public", &cfg, None, &opts).await,
+                Err(crate::error::LssError::InvalidArgument { .. })
+            ));
+        }
     }
 
     #[tokio::test]

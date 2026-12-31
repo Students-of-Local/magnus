@@ -1,19 +1,57 @@
 //! Opt-in repository discovery. Tags describe associations supplied by the Hub.
 use super::{SearchHit, Url, Value, clean, hit, json};
 use regex::Regex;
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 pub(super) const PREFIX: &str = "builtin:hf:";
+mod files;
+pub(super) use files::decode as decode_files;
+pub(crate) const FILES: &str = "builtin:hf:files";
+pub(crate) const BODY_LIMIT: usize = 2_000_000;
 const SAMPLE: usize = 30;
 static PAPER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^arxiv:[0-9]{2}(?:0[1-9]|1[0-2])\.[0-9]{4,5}$").unwrap());
 
+// The Hub tags a paper as a whole. Never send the pasted URL or use it as a fetch target.
+fn hub_query(query: &str) -> Option<Cow<'_, str>> {
+    if !query.contains("://") {
+        return (!query.to_ascii_lowercase().starts_with("arxiv:") || PAPER.is_match(query))
+            .then_some(Cow::Borrowed(query));
+    }
+    let id = if let Some(pdf) = query.strip_prefix("https://arxiv.org/pdf/") {
+        pdf.strip_suffix(".pdf").unwrap_or(pdf)
+    } else {
+        query.strip_prefix("https://arxiv.org/abs/")?
+    };
+    let base = match id.split_once('v') {
+        None => id,
+        Some((base, version))
+            if (1..=9).contains(&version.len())
+                && !version.starts_with('0')
+                && version.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            base
+        }
+        _ => return None,
+    };
+    let tag = format!("arxiv:{base}");
+    PAPER.is_match(&tag).then_some(Cow::Owned(tag))
+}
+
 pub(super) fn valid(kind: &str, query: &str) -> bool {
-    matches!(kind, "models" | "datasets" | "spaces")
-        && (!query.to_ascii_lowercase().starts_with("arxiv:") || PAPER.is_match(query))
+    if kind == "files" {
+        return files::request(query).is_some();
+    }
+    matches!(kind, "models" | "datasets" | "spaces") && hub_query(query).is_some()
 }
 
 pub(super) fn request(kind: &str, query: &str) -> String {
+    if kind == "files" {
+        return files::request(query).expect("validated repository");
+    }
+    let normalized = hub_query(query).expect("validated Hub query");
+    let query = normalized.as_ref();
     let mut url = Url::parse("https://huggingface.co/api/").unwrap();
     url.path_segments_mut().unwrap().pop_if_empty().push(kind);
     let key = if PAPER.is_match(query) {
@@ -52,6 +90,8 @@ fn repo_name(id: &str) -> bool {
 }
 
 pub(super) fn parse(source: &str, kind: &str, query: &str, data: &Value) -> Option<Vec<SearchHit>> {
+    let normalized = hub_query(query)?;
+    let query = normalized.as_ref();
     let items = data.as_array()?;
     if items.len() > SAMPLE {
         return None;
@@ -211,6 +251,62 @@ mod tests {
             .unwrap_err();
             assert!(matches!(error, LssError::Upstream { provider, message }
                 if provider==SRC && !message.contains("transport detail")));
+        }
+    }
+
+    #[tokio::test]
+    async fn paper_links_select_exact_public_tags_before_the_limit() {
+        for kind in ["models", "datasets", "spaces"] {
+            let source = format!("{PREFIX}{kind}");
+            for path in [
+                "abs/2404.0111",
+                "abs/2404.0111v1",
+                "pdf/2404.0111v123456789",
+                "pdf/2404.0111.pdf",
+                "pdf/2404.0111v2.pdf",
+            ] {
+                let link = format!("https://arxiv.org/{path}");
+                assert!(plan(std::slice::from_ref(&source), &link).unwrap());
+                let rows = search(&source, &link, 1, async |url| {
+                    assert_eq!(url, request(kind, "arxiv:2404.0111"));
+                    let wrong = json!({"id":"wrong","private":false,"tags":["arxiv:2404.01110"]});
+                    let mut private = repo("hidden");
+                    private["private"] = json!(true);
+                    Ok(FetchedBody {
+                        final_url: url,
+                        status: 200,
+                        content_type: "application/json".into(),
+                        bytes: json!([wrong, private, repo("matched")])
+                            .to_string()
+                            .into_bytes(),
+                    })
+                })
+                .await
+                .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].title, "matched");
+                assert_eq!(rows[0].meta["papers"][0], "https://arxiv.org/abs/2404.0111");
+            }
+            assert_eq!(
+                request(kind, "https://arxiv.org/abs/2406.17557v2"),
+                request(kind, "arxiv:2406.17557")
+            );
+            for bad in [
+                "http://arxiv.org/abs/2404.0111",
+                "https://arxiv.org.example/abs/2404.0111",
+                "https://user@arxiv.org/pdf/2404.0111",
+                "https://arxiv.org/abs/2404.0111.pdf",
+                "https://arxiv.org/pdf/2404.0111.pdf?token=x",
+                "https://arxiv.org/abs/2404.0111#page",
+                "https://arxiv.org/abs/../pdf/2404.0111",
+                "https://arxiv.org/pdf/2413.0111",
+                "https://arxiv.org/pdf/2404.0111v0",
+                "https://arxiv.org/pdf/2404.0111v01",
+                "https://arxiv.org/pdf/2404.0111v",
+                "https://arxiv.org/pdf/2404.0111v1234567890",
+            ] {
+                assert!(plan(std::slice::from_ref(&source), bad).is_err(), "{bad}");
+            }
         }
     }
 

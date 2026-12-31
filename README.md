@@ -75,8 +75,8 @@ Check the exit status and the printed receipt before using the file. A failed pr
 | Find components | [CAD files](#find-a-cad-part-by-number) · [Standards](#check-standards-and-review-agent-resources) |
 | Investigate software | [API definitions](#find-the-definition-of-an-api-symbol) · [Pull requests and tests](#find-pull-requests-and-tests-in-a-public-github-repository) · [Models and datasets](#trace-a-hugging-face-repository-to-a-paper-and-back) |
 | Find practical help | [Public services](#find-public-services-in-english-or-spanish) · [Funding and jobs](#find-funding-jobs-and-free-courses) · [Public records](#look-up-a-public-record) · [Prices](#look-up-us-monthly-prices-and-indicators) |
-| Search your own material | [CSV and TSV](docs/datasets.md#search-an-export-without-an-index) · [Files](#find-files-on-this-machine) · [Notes and family trees](#build-a-private-file-from-notes-tables-and-family-trees) · [Sessions and traces](docs/local.md#search-sessions-and-compare-experiment-runs) |
-| Reuse a result | [Build a dataset](docs/datasets.md) · [Check gaps and split overlap](docs/datasets.md#check-dataset-gaps-offline) · [Footage and rights](#find-footage-and-check-reuse-claims) · [Book figures](#find-a-picture-or-a-detail-in-a-book) · [Scans and clips](docs/local.md#give-an-agent-a-file-to-hand-back) |
+| Search your own material | [AI disclosures in images, documents and text](docs/local.md#check-for-ai-disclosures-offline) · [CSV and TSV](docs/datasets.md#search-an-export-without-an-index) · [Files](#find-files-on-this-machine) · [Notes and family trees](#build-a-private-file-from-notes-tables-and-family-trees) · [Sessions and traces](docs/local.md#search-sessions-and-compare-experiment-runs) |
+| Reuse a result | [Build a dataset](docs/datasets.md) · [Compare recurring issues in public feedback](docs/feedback.md) · [Check gaps and split overlap](docs/datasets.md#check-dataset-gaps-offline) · [Footage and rights](#find-footage-and-check-reuse-claims) · [Book figures](#find-a-picture-or-a-detail-in-a-book) · [Scans and clips](docs/local.md#give-an-agent-a-file-to-hand-back) |
 | Control disclosure | [Private search](#private-search-for-people-and-agents) · [Offline evidence](#search-saved-evidence-offline) · [Check a link](#check-a-suspicious-link-offline) |
 
 ## Choose a starting point
@@ -382,11 +382,33 @@ The client uses HTTPS and delegates name resolution to the local SOCKS5h listene
 
 The local listener sees the destination and timing. Replies can contain the terms or identifying links. Your host, terminal and agent may record input and output. Opening a result separately uses that application's network settings.
 
+## Find public posts without using a personal account
+
+With a trusted local Tor listener, try a public index first.
+
+```bash
+printf '%s\n' 'site:bsky.app trail maps' | ms private-search --source web
+```
+
+This searches indexed pages and sends the query to the web provider. Check dates and hosts before relying on a post. There is no direct fallback. The general `--private` flag controls routing and can still use configured account tokens.
+
+When you want an official access guide, run `ms key-help reddit` or substitute `x`, `bluesky`, `github`, `hf`, `youtube` or `twitch`. The offline JSON reply identifies which tokens the CLI can use. A null `environment` means the linked guide is for separate provider access. Supply only a provider name. Keep credentials out of chat and command arguments.
+
 ## Check routes before sending a query
 
 Run `lss proxy routes --json` for an offline summary. It counts configured and cached candidates without printing endpoints, querying providers or probing Tor. Positive recorded latencies are historical. The median averages both middle values for an even sample. A healthy label can come from configuration alone. It cannot establish speed, confidentiality, uptime or access.
 
 For private web or official X keyword search, use `--private`. LSS stops if it cannot select a route. Ordinary web `--proxy` can fall back to direct access. Built-in YouTube metadata requires direct access and refuses proxy or private requests. Keep the privacy requirement and skip that source if necessary. The command cannot determine whether a system VPN or tunnel carries the traffic. Use a service you trust and are authorized to use. A free endpoint can observe traffic metadata. Never use a route to bypass a provider block.
+
+Before sending a query, check `possible_recipients` in the route report. It lists possible destinations by operation, including fallbacks. It cannot tell which service will answer. A proxy changes the network path. Each service contacted still sees the input sent to it.
+
+| Operation | Who can see the input |
+| --- | --- |
+| X post lookup | The official API when configured, public X services, configured embed services (FxTwitter and VxTwitter by default), and Wayback can receive a post ID. A supplied handle can travel with it. |
+| Reddit search | Reddit via configured OAuth or public RSS, the configured archive for subreddit searches, and DuckDuckGo for web results can receive search terms. |
+| YouTube media search | The local yt-dlp process and YouTube receive the terms. This is separate from direct-only YouTube metadata. |
+
+If a possible recipient is unacceptable, skip that operation. For private material, search an authorized local export offline.
 
 ## Find the page that mentions a name
 
@@ -523,17 +545,41 @@ Check the version in the link. The PDF must appear in the publisher feed for tha
 
 ## Trace a Hugging Face repository to a paper and back
 
-Try compact search with `{"kind":"hf_models","query":"LiquidAI/LFM3-1.7B"}`. Check `papers` against the repository card and the paper. To look for other artifacts, copy the number from an abstract link into `{"kind":"hf_datasets","query":"arxiv:2406.17557"}`. Use `hf_spaces` for demos.
+Try compact search with `{"kind":"hf_models","query":"LiquidAI/LFM3-1.7B"}`. Check `papers` against the repository card and the paper. To find related datasets, paste the paper link into `{"kind":"hf_datasets","query":"https://arxiv.org/abs/2406.17557"}`. Use `hf_spaces` for demos.
 
 ```sh
 lss search --sources builtin:hf:models --json -- "LiquidAI/LFM3-1.7B"
-lss search --sources builtin:hf:datasets --json -- "arxiv:2406.17557"
+lss search --sources builtin:hf:datasets --json -- "https://arxiv.org/pdf/2406.17557v1.pdf"
 lss search --sources builtin:hf:spaces --json -- "openai/whisper"
 ```
 
-Each search asks the public [Hub API](https://huggingface.co/docs/hub/api) for up to 30 repositories. Exact IDs and then matching repository names come first in that sample. For a paper query, LSS checks the exact tag and puts that link first among up to three distinct paper links. Use a lowercase `arxiv:` prefix and a modern ID without a version suffix. A tag can refer to prior work. Check authorship, results and license separately.
+Each search asks the public [Hub API](https://huggingface.co/docs/hub/api) for up to 30 repositories. Exact IDs and then matching repository names come first in that sample. For a paper query, LSS checks the exact tag and puts that link first among up to three distinct paper links. Use a tag such as `arxiv:2406.17557` or a clean `https://arxiv.org/abs/` or `https://arxiv.org/pdf/` link with a modern ID. Remove query strings and fragments. A versioned link searches the whole paper’s tag. It cannot confirm which revision a repository used. A tag can refer to prior work. Check authorship, results and license separately.
+
+To keep a [local collection](docs/datasets.md#collect-research-records) of candidate datasets, save the complete hits so the paper links, repository URLs and available license and access fields stay together.
+
+```bash
+set -o pipefail
+ms search --no-cache --sources builtin:hf:datasets --json -- "https://arxiv.org/abs/2107.03374" |
+  ms collect paper-datasets.jsonl --source hf --rows /hits
+```
 
 The CLI returns links and access in `meta`. An unknown access value means the Hub did not specify gating. Dates refer to repository creation. Plain search only fetches metadata. It never opens a Space, runs code or downloads weights.
+
+### Find a file before downloading a model or dataset
+
+Use a public repository ID. Add `@<commit>` to check a known revision. The optional words after `|` must all occur in the file path.
+
+~~~sh
+ms search "model ggml-org/GLM-OCR-GGUF | mmproj" --sources builtin:hf:files --json
+ms search "dataset ylecun/mnist | test parquet" --sources builtin:hf:files --json
+ms search "space gradio/hello_world | app.py" --sources builtin:hf:files --json
+~~~
+
+Try `train_00000 parquet` to find a shard named `mnist/train-00000-of-00001.parquet`. Exact case-sensitive paths and filenames rank ahead of case-insensitive matches. A shorter shard number does not match part of a longer one. For words joined by hyphens or underscores, the filter also tries adjacent whole words separated by spaces, underscores or hyphens. It keeps folder and dot boundaries intact.
+
+The Hub receives the repository and optional 40-character lowercase commit. The command filters the returned paths locally, preferring an exact path and then an exact filename. Results include the revision, a pinned file page and `meta.bytes`. The Hub supplies any `reported_sha256` and `repository_licenses`. Verify the downloaded bytes and check the terms for that file separately.
+
+Use this source alone. Gated, disabled and private repositories, redirects, malformed listings, responses over 2,000,000 bytes and lists over 10,000 files fail the search. A successful empty response means no matching path appeared in the returned listing.
 
 ## Find a passage for an agent
 
@@ -548,6 +594,19 @@ Omit `--read` for up to three leads per source. With it, inspect just the first 
 The script runs up to four LSS commands, two at once, with a 20 second limit and 4 MiB of stdout each. It returns under 8 KiB. Exit 2 means invalid input or all discovery calls failed. Run `python3 scripts/check-scout.py` offline.
 
 ## Core capabilities
+
+### Find published datasets across repositories
+
+```sh
+ms search "ocean temperature" --sources builtin:datacite --timeout-ms 15000 --json
+ms search "10.57760/sciencedb.35026" --sources builtin:datacite --timeout-ms 15000 --json
+```
+
+Use one public title query or a DOI in the CLI or full MCP. The search checks up to ten [DataCite](https://support.datacite.org/docs/api-queries) dataset records and keeps titles containing every word, including translated titles. Use up to 12 words. Hyphens and underscores separate words. Only plain DOI suffixes with letters, digits and `-._;()/` are supported.
+
+For a citation, keep the DOI and `meta.title_pointer` together. The pointer starts at the matching DataCite record, inside `data`. For title searches, each pair in `meta.title_match_bytes` locates the first occurrence of a distinct query word in source order. Count UTF-8 bytes from zero in the original decoded title, excluding the end offset. The displayed title can be shorter. The snippet preserves the matched words for offline search. They may be far apart.
+
+Check the publisher, publication year, version and DOI. The catalog total precedes local title checks and your result limit. A small sample can miss real datasets. Check diagnostics for failures, then try fewer words or a known DOI. Confirm access and reuse terms at the source before downloading. This lookup only reads catalog metadata.
 
 ### 1. Parallel multi-source search and auto-research
 
@@ -808,6 +867,18 @@ Look for `media[].protocol` set to `hls` or `dash`. `lss scrape` checks publishe
 - **Search a PDF with a readable cover and scanned pages.** Run `lss --json ingest report.pdf --query "weighing scale"` on a file or public PDF URL. When Poppler finds both readable and empty pages, `lss ingest` keeps that text and tries local English OCR on the first eight pages that Poppler reads as empty, even late in the document. This uses `pdftotext`, `pdftoppm` and `tesseract`, with two pages at a time and a shared 30-second OCR budget. These pages stay local. A page number or watermark in the text layer can prevent recovery. If Poppler fails, ingestion stays local and reports `pdf_page_map_unavailable`. Use `lss ocr` to explicitly run the configured OCR engine.
 - Check `metadata.pdf_ocr` for one-based `recovered_pages`, `unread_pages` (including blank pages, tool failures and text excluded by the size limit), and a count of `skipped_pages` beyond the budget. After scan recovery, ranking also tries joining alphabetic words split by a hyphen at a line ending. The original spelling stays in the excerpt. Check it before citing. On Unix, test a known scan with `python3 -I scripts/check-mixed-pdf.py cover.pdf scan.pdf "weighing scale"`. Supply one page per file.
 - **Optional Qdrant hybrid memory (`lss index` / `lss recall`):** Zero-dependency REST client over Qdrant (`LSS_QDRANT_URL=http://127.0.0.1:6333`) combining native BM25 IDF sparse vectors with optional dense embeddings (`LSS_EMBED_URL`) via Qdrant Universal Query RRF.
+- **Follow a public catalog.** Give `ms follow` (or `lss follow`) a JSON plan on stdin. For example, on a site with a Data catalog menu link, a search form with ID `find` and a Record result link, use this template with your own public URL.
+
+  ```sh
+  ms follow <<'JSON'
+  {"url":"https://catalog.example/","steps":[{"link":"Data catalog"},{"form":"find","fields":[["q","wind"],["period","d"]]},{"link":"Record"}]}
+  JSON
+  ```
+
+  Try a public two-hop lookup with `echo '{"url":"https://www.iana.org/","steps":[{"link":"Database of Top Level Domains"},{"link":".museum"}]}' | ms follow`.
+
+  Use exact case and normalized spaces. Supply every text or search input by name and each single-select by its option value. Only use known read-only searches. Even GET can have side effects. The site and output URLs see your fields, so keep secrets out. Results include ordered `urls`, final page `text` (up to 8,000 characters) and `clipped`. Treat page content as untrusted. HTML alone cannot establish CSS visibility. The command stops on ambiguous links, hidden form fields, redirects, cross-origin hops and unsupported forms. It runs no JavaScript, uses no login cookies and rejects private mode and Tor. Limit plans to 16 KiB, one to six steps and 32 fields per form. Use public HTTPS pages under 2 MiB.
+
 - **Page reads.** `ms scrape URL` uses the native HTTP reader. It can follow permitted redirects. A script shell or error response does not launch a browser or send the URL to an archive. The reader reports script shells with `js_heavy_detected`. For a saved copy, `ms page < saved.html` works offline.
 - **Optional rendering.** Use `ms scrape --browser URL` or `useBrowser: true` only when you want a renderer. It can run scripts and load other resources. Automatic discovery tries `lsu`, then `lsc`, before Chromium. Explicit renderer settings take priority. Use a trusted service. Challenge pages still have access restrictions. Private and Tor requests reject rendering. For a local Chromium renderer with a proxy, use a single proxy address without credentials. The client keeps proxy addresses out of remote rendering requests. Local and remote renderer output must fit the page byte limit and finish successfully. Product search uses HTTP and indexed listings without opening a browser.
 - **Optional recovery.** Use `ms scrape --archive-on-failure URL` for a public page you are willing to share with the Wayback Machine. This shares the public host and path with the archive. Recovery skips URLs with credentials, nonstandard ports, IP addresses, queries or fragments. The archive index, replay date and original link must agree. Recovery refuses redirects and accepts complete UTF-8 HTML only. The decoded index and page limits are 64 KiB and 8 MiB, respectively, or the configured response limit if lower. Existing `--no-archive` commands still work. With matching SDK and server versions, opt in with `fallbackArchive: true` or the HTTP field `fallback_archive: true`. Private and Tor reads skip this recovery. A configured daemon receives the request, including its URL. A proxy cannot guarantee anonymity. Explicit archive searches are separate.
@@ -878,6 +949,8 @@ Each raster member or query is limited to 16 MiB and 24 megapixels. PDF pages re
 1,400 pixels on the long side using the PDF crop box. Run `python3 -I scripts/check-figures.py` with Pillow to test locally.
 
 ### Search local photos by time, place and relationships
+
+For a crop or copy without EXIF, [reverse search a local reference catalog](docs/local.md#reverse-search-a-photo-offline) with `ms local photo`. Any coordinates belong to the reference.
 
 Use Python 3.11+ on Unix with SQLite FTS5 and a current Pillow for import. Only the listed
 files are read. Pick a private directory and use paths without symlinks or parent traversal.
@@ -1031,7 +1104,32 @@ An agent skill lives at [skills/local-studio-search/SKILL.md](skills/local-studi
 
 ## Search saved evidence offline
 
-The optional `scripts/lss-evidence` companion uses Python 3.11+ with SQLite FTS5 (3.35+). Give it an LSS JSON response on standard input. It never scans folders or calls a provider. Keep this private, unencrypted index in a directory only you control. Only import public, non-sensitive material. Common credential fields and inline links are stripped, but arbitrary secrets in prose cannot be detected reliably.
+To [count mentions of a product or business](docs/mentions.md), pipe approved search pages, Reddit threads or scoped YouTube video and comment exports into `ms local mentions`. Check the sample warnings even when there are no matches. Text stays out of the report unless you request `--export`.
+
+Use `ms local evidence` or `lss local evidence` with Python 3.11+ and SQLite 3.35+ with FTS5. The same tool is available from a checkout as `scripts/lss-evidence`. It reads the file you pipe in and never contacts a provider. Keep the **unencrypted** database and source files in a private directory. Import only approved, non-sensitive material. The indexer removes common credential fields and inline links but cannot detect arbitrary secrets in prose.
+
+### Find a passage and keep its source
+
+Save the JSON from `ms research` or `ms answer` as you work. To try the entire offline path on Unix, start in a fresh directory with this small manual. Replace the sample with your saved response for a real search.
+
+```bash
+set -euo pipefail
+umask 077
+mkdir study
+cd ./study
+cat > manual.json <<'JSON'
+{"hits":[{"title":"Service manual","url":"https://example.org/manual","snippet":"Overview"}],"crawled_pages":[{"title":"Service manual","final_url":"https://example.org/manual","status":200,"used_archive_fallback":false,"markdown":"Appendix 14 covers the flanged collar."}]}
+JSON
+ms local evidence --db evidence.db add manual < manual.json
+ms local evidence --db evidence.db search "flanged collar" --phrase --origin page > found.json
+ms collect passages.jsonl --source manuals --rows /hits --expect 1 < found.json
+```
+
+The match points to `/crawled_pages/0`, the first page in `manual.json`. Keep the original file. Compare its SHA-256 with `input_sha256` and use the JSON Pointer in `locator` to check the exact record. The excerpt highlights search terms and may be shortened or cleaned. Check `more` before treating an export as complete. The [dataset receipt](docs/datasets.md) covers the search output, while each row retains its original file digest.
+
+Research indexes both snippets and nonempty successful pages. If present, a research hit’s `origin` must be `search_snippet`. A page’s `origin` must agree with `used_archive_fallback` (`archive` when true, `page` otherwise). A conflict rejects the entire update and preserves the previous batch. Check `skipped_pages` for empty pages and HTTP errors, then review the original coverage and diagnostics for failures. Answer searches match only passage text. Citation titles are for display, and the generated summary stays out of the index. Use `--origin page`, `archive`, `search_snippet` or `unknown` to filter these two formats before ranking. Review `injection_warning_count` and check the original even when the count is zero. Origin labels come from the input. Neither labels nor hashes establish accuracy or independence. For several queries in one process, pipe a JSON array to `search-many`.
+
+### Search other saved responses
 
 ```sh
 scripts/lss-evidence --db evidence.db add lesson < transcript.json
@@ -1040,7 +1138,7 @@ scripts/lss-evidence --db evidence.db search "motor noise" --phrase --limit 3
 scripts/lss-evidence --db evidence.db search "motor" --source reddit
 ```
 
-Supported inputs are search hits, YouTube transcript cues, Reddit threads with comments and successful web scrapes. The importer accepts common video and thread links and simple web paths. It rejects unsupported URLs, including general web queries and fragments. A batch name identifies the input you want to refresh. Importing a valid empty result clears that batch. A malformed input leaves the old batch searchable. Limits are 8 MiB and 20,000 rows per input. A query matches all literal words within one record or cue. Use `--phrase` for consecutive words. Results include a locator and a short excerpt. Check the original passage before citing it. Each search returns at most 16 KiB. Run `python3 -B scripts/check-evidence.py` for offline regression tests.
+Other inputs include search hits, YouTube transcript cues, Reddit threads with comments and successful web scrapes. The importer accepts common video and thread links and simple web paths. It rejects unsupported URLs, including general web queries and fragments. A batch name identifies the input you want to refresh. Importing a valid empty result, including a dossier with no hits and only skipped pages, clears that batch. Use a different batch name to retain each snapshot. A malformed input leaves the old batch searchable. Limits are 8 MiB and 20,000 rows per input. A query matches all literal words within one record or cue. Use `--phrase` for consecutive words. Results include a locator and a short excerpt. Check the original passage before citing it. Each search returns at most 16 KiB. Run `python3 -B scripts/check-evidence.py` for offline regression tests.
 
 ### Run several searches against one snapshot
 
@@ -1077,7 +1175,7 @@ with subprocess.Popen(
         print([(hit["batch"], hit["locator"]) for hit in reply["hits"]])
 ```
 
-Send one UTF-8 JSON object per line, up to 4096 bytes including the newline. For a search, only the string `query` is required. To reopen a page, send just its `page_ref` field. The same query and output limits apply as in `search-many`. Set `source` to `notes`, `csv`, `gedcom` or `pages`, `batch` to an import name and `limit` to 1 through 20 (default 4). A malformed request returns `invalid_request`. An unreadable or wrong index returns `index_unavailable`. Both allow a new request. An oversized or unterminated line ends the process with an error. Close stdin to finish.
+Send one UTF-8 JSON object per line, up to 4096 bytes including the newline. For a search, only the string `query` is required. To reopen a page, send just its `page_ref` field. The same query and output limits apply as in `search-many`. Set `source` to `notes`, `csv`, `gedcom`, `pages` or `trials`, `batch` to an import name and `limit` to 1 through 20 (default 4). A malformed request returns `invalid_request`. An unreadable or wrong index returns `index_unavailable`. Both allow a new request. An oversized or unterminated line ends the process with an error. Close stdin to finish.
 
 Choose `"phrase": true` for consecutive words in order or `"near": 3` for SQLite FTS5 proximity within a single indexed field. For two terms this allows up to three intervening words in either order. With three or more terms the distance counts words between the first and last matches, including intervening search terms. Use 2 to 24 terms and a distance from 0 to 50. A CSV row is indexed as one body, so matches can span cells. The same options are available as `--phrase` and `--near 3` on `search` and `search-many`. Without either option all terms must occur in the record.
 
@@ -1112,6 +1210,29 @@ with subprocess.Popen(
 
 Always check `more`, even on a short page. The byte limit can cut a page short. Copy `next_after` exactly as an integer in the range 1 through 9223372036854775807. It marks the last returned record. The CLI accepts `search --local --order index` with an optional `--after`. Use `search-many --local --order index` for first pages only, then continue each query separately. Public evidence searches support ranked order only.
 
+### Search public drug trial records by lead sponsor
+
+From the repository root, import a public [ClinicalTrials.gov API v2](https://clinicaltrials.gov/data-api/api) study or one results page. For offline work, start with an approved local JSON export. Only the optional download below sends the public sponsor query to the registry. Use a new private directory and keep the original file for verification.
+
+```bash
+(
+  set -eu
+  umask 077
+  mkdir trial-snapshot
+  curl --fail --silent --show-error --max-time 30 --max-filesize 8388608 \
+    'https://clinicaltrials.gov/api/v2/studies?query.lead=Novartis&fields=NCTId,BriefTitle,LeadSponsorName,LastUpdatePostDate,OverallStatus,Condition,InterventionName,PrimaryOutcomeMeasure&pageSize=10' \
+    -o trial-snapshot/public.json
+  python3 -I scripts/lss-evidence --db trial-snapshot/index.db import page1 --format trials < trial-snapshot/public.json
+  python3 -I scripts/lss-evidence --db trial-snapshot/index.db search Novartis --local --source trials --lead-sponsor
+)
+```
+
+Use one batch name per page and snapshot. Reusing a name replaces that batch. Import `more` reports the presence of a next-page token. The index never follows or stores that token. Supply at most 1,000 studies, 8 MiB of input and 20,000 fields per import. Include the NCT ID, brief title, lead sponsor name and full last update posting date. The sample can miss studies. A lead sponsor can differ from a drug's manufacturer.
+
+Omit `--lead-sponsor` to search individual fields including status, condition, intervention name and registered primary outcome measure or description. Terms must match within one field. Search for an NCT ID or a posting date to cite that specific field. A registered measure describes what investigators planned to assess. Check posted results separately. Each hit includes the study URL and a JSON pointer (`locator`) relative to the original study. Match the NCT ID inside `studies` first. The index keeps cleaned text. Verify quotes against the saved bytes using `input_sha256`.
+
+`last_update_posted` comes from the record. `imported_at` is the local UTC import time. Neither proves when a claim first appeared. The [optional Wayback lookup](#find-an-internet-archive-record-or-an-earlier-page) sends the public study link and date to a third party. Use it only with permission. Inspect the actual archived fields before citing a capture. The offline importer makes no archive request.
+
 ### Build a private file from notes, tables and family trees
 
 Use a separate database in a private directory. Pipe one authorized export at a time. A batch name identifies the file, so use different names for different trees. Import the same batch again to replace it. An empty or malformed import leaves the previous batch in place.
@@ -1126,7 +1247,7 @@ scripts/lss-evidence --db records.db search --local --batch census "Oak Street" 
 scripts/lss-evidence --db records.db show family '@I1@' --follow
 ```
 
-A hit includes its batch and a line number, physical CSV line range, GEDCOM ID or page number. Use `--source notes`, `csv`, `gedcom` or `pages` to narrow a local search. Follow a pointer such as `FAMC @F1@` with `show family '@F1@'`. Follow `SOUR` the same way and check `PAGE` in the referring record. A missing target gives `record: null`. These are claims in the export. Verify each relationship against the originals.
+A hit includes its batch and a line number, physical CSV line range, GEDCOM ID, trial field or page number. Use `--source notes`, `csv`, `gedcom`, `trials` or `pages` to narrow a local search. Follow a pointer such as `FAMC @F1@` with `show family '@F1@'`. Follow `SOUR` the same way and check `PAGE` in the referring record. A missing target gives `record: null`. These are claims in the export. Verify each relationship against the originals.
 
 To check a citation in one call, add `--follow` to `show`. Read the root and its `linked` records from one snapshot of that batch. Each entry names the referring ID (`from`), pointer tag, target ID (`locator`) and record. LSS follows family links (FAMC and FAMS), sources (SOUR) and notes (NOTE and SNOTE). This keeps linked individuals out of citation lookups.
 
