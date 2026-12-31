@@ -915,8 +915,17 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertIn(b"&lt;img&gt;", page)
         self.assertNotIn(b"<script", page)
         self.assertEqual(json.loads(render(reply, "--json"))["items"][0]["batch"], "notes")
+        family = self.cli("show", "tree", "@F@", "--relatives")
+        self.assertEqual(json.loads(render(family, "--json"))["items"][-1]["tag"], "CHIL")
+        full = json.dumps(reply).encode().ljust(262144)
         for options in [(), ("--json",)]:
-            for bad in [b"\xff", b'{"hits":[],"hits":[],"more":false}', b" " * 262145,
+            render(full, *options)
+            render(reply, *options, "--title", "x" * 120 + " ", ok=False)
+            for bad in [full + b" ", dict(reply, hits=reply["hits"] * 21),
+                        dict(tree, record="0 @I@ INDI\n0 @J@ INDI\n1 FAMC @F@"),
+                        dict(tree, record="0 @I@ INDI\n1 NAME Ada\r1 NOTE private-sentinel\n1 FAMC @F@"),
+                        dict(tree, linked=[], record="0 @I@ INDI\n0 @J@ INDI\n1 NAME private-sentinel"),
+                        b"\xff", b'{"hits":[],"hits":[],"more":false}', b" " * 262145,
                         dict(reply, hits=reply["hits"] + [{"title": "private-sentinel"}]),
                         dict(tree, linked=tree["linked"] * 2),
                         dict(tree, linked=[dict(tree["linked"][0], tag="CHIL")]),

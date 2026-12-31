@@ -55,6 +55,12 @@ def family(data):
         if raw is not None:
             lines = text(raw).split("\n")
             require(lines[0] == f"0 {key} {kind}")
+            require(raw.splitlines() == lines and len(lines) > 1)
+            previous = 0
+            for line in lines[1:]:
+                field = re.fullmatch(r"([1-9][0-9]?) [A-Z_][A-Z0-9_]*(?: .*)?", line)
+                require(field and int(field[1]) <= previous + 1)
+                previous = int(field[1])
             if kind == "INDI":
                 for line in lines[1:]:
                     if line == "1 NAME" or line.startswith("1 NAME "):
@@ -89,7 +95,7 @@ def model(data, title):
     result = library(data) if "hits" in data else family(data)
     if title is None:
         title = "Family connections" if "linked" in data else "Reading room"
-    require(0 < len(text(title).strip()) <= 120)
+    require(text(title).strip() and len(title) <= 120)
     return dict(result, title=title, more=data["more"], safety_notice=NOTICE)
 
 
@@ -170,9 +176,10 @@ def page(doc, palette):
                 lead, stop, tail = excerpt.partition(". ")
                 if stop and len(lead) <= 80:
                     label, excerpt = lead, tail
+            ref = " · " + escape(item["page_ref"]) if "page_ref" in item else ""
             cards.append(f'<article><b>{i:02} / {item["source"].upper()}</b>'
                          f'<h2>{escape(label)}</h2><p>{escape(excerpt)}</p>'
-                         f'<small>{escape(item["batch"])} · {escape(item["locator"])}</small></article>')
+                         f'<small>{escape(item["batch"])} · {escape(item["locator"])}{ref}</small></article>')
         body = "<section>" + "".join(cards) + "</section>" if items else "<p>No matches in this reply.</p>"
     if doc["more"]:
         body += "<aside>Partial view. More records may be available in the source.</aside>"
@@ -197,6 +204,7 @@ def main():
         doc = model(data, args.title)
         result = json.dumps(doc, ensure_ascii=False) if args.json else page(doc, args.palette)
         sys.stdout.buffer.write((result + "\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
     except (KeyError, ValueError, TypeError, RecursionError, OSError):
         raise SystemExit("Check the local evidence reply and title.") from None
 
