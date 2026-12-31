@@ -790,7 +790,8 @@ pub async fn meta_search(
                         knowledge::search_librivox(&c, &q, per_source).await
                     }
                     "openlibrary" => knowledge::search_openlibrary(&c, &q, per_source).await,
-                    "doab" | "open_textbooks" => knowledge::search_doab(&c, &q, per_source).await,
+                    "open_textbooks" => knowledge::search_openalex(&c, &q, per_source, true).await,
+                    "doab" => knowledge::search_doab(&c, &q, per_source).await,
                     "catalog" | "opds" => {
                         knowledge::search_custom_catalogs(
                             &c,
