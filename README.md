@@ -487,7 +487,7 @@ For a Linux cron feed, create a private directory with `mkdir -m 700 "$HOME/mark
 ```sh
 set -eu
 umask 077
-repo=/absolute/path/to/magnus
+repo=/absolute/path/to/checkout
 cd "$HOME/market-feed"
 exec 9>poll.lock
 flock -n 9 || exit 1
