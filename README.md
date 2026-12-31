@@ -1278,6 +1278,20 @@ A hit includes its batch and a line number, physical CSV line range, GEDCOM ID, 
 
 To check a citation in one call, add `--follow` to `show`. Read the root and its `linked` records from one snapshot of that batch. Each entry names the referring ID (`from`), pointer tag, target ID (`locator`) and record. LSS follows family links (FAMC and FAMS), sources (SOUR) and notes (NOTE and SNOTE). This keeps linked individuals out of citation lookups.
 
+### Search a family tree by event
+
+A record can mention a birth in one town and a burial in another. To keep the date and place together, use an event filter on an imported GEDCOM tree.
+
+```sh
+scripts/lss-evidence --db records.db search "Ada" --local --source gedcom --batch family --event BIRT --year 1880 --place "Sao Miguel"
+```
+
+The text query can match anywhere in the record. The filters require one birth (`BIRT`), death (`DEAT`), baptism (`BAPM`) or burial (`BURI`) on an individual, or one marriage (`MARR`) on a family. For marriages, search the family record itself, then follow its links. Names on linked people are not searched automatically.
+
+Both year and place are optional. Use four ASCII digits for the year and 1 to 120 characters with at least one word for the place. A year matches a standalone four-digit mention, including `ABT 1880`. Dates are not converted across calendars or expanded into ranges. Place words must occur together in order. Case and accents are ignored and punctuation separates words, so `Sao Miguel` matches `São-Miguel`. Only the first stored line of each direct DATE or PLAC is checked. Reopen the hit with `show` to check qualifiers, continuations and citations.
+
+Use the same flags with `search-many` to try spelling variants. In `search-stream`, send strings such as `{"source":"gedcom","query":"Ada","event":"BIRT","year":"1880","place":"Sao Miguel"}`. Keep private family records offline.
+
 To follow people in an authorized tree, use `scripts/lss-evidence --db records.db show family '@I1@' --relatives`. Reimport older trees from the original GEDCOM before using this option. Earlier imports could strip an invisible character from a broken pointer and make it match the wrong person. Use either this flag or `--follow` per lookup. Start with a person or a family. Only direct [GEDCOM](https://gedcom.io/specifications/FamilySearchGEDCOMv7.html) pointers count. From a person, follow FAMC and FAMS to family records. From a family, follow HUSB, WIFE and CHIL to individual records. Inspect the referring tag, any qualifiers and the sources. These are links in a private export. They do not establish biological relationships. Keep the results private.
 
 Links follow file order at each depth, with direct links first. The first pointer to each ID wins. Missing or wrong-type records appear as null and count toward the eight-link limit. If `more` is true, two hops, eight links or 16 KiB cut the trail short. Open a remaining ID with `show` to continue. Exact lookups use the existing title index. IDs made entirely of punctuation still require a scan. Many IDs with the same words can slow lookup.
