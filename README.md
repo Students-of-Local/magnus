@@ -1261,7 +1261,7 @@ scripts/lss-evidence --db records.db search "Ada" --local --source gedcom --batc
 
 The text query can match anywhere in the record. The filters require one birth (`BIRT`), death (`DEAT`), baptism (`BAPM`) or burial (`BURI`) on an individual, or one marriage (`MARR`) on a family. For marriages, search the family record itself, then follow its links. Names on linked people are not searched automatically.
 
-Both year and place are optional. A year matches a standalone four-digit mention, including `ABT 1880`. Dates are not converted across calendars or expanded into ranges. Place words must occur together in order. Case and accents are ignored and punctuation separates words, so `Sao Miguel` matches `São-Miguel`. Only the first stored line of each direct DATE or PLAC is checked. Reopen the hit with `show` to check qualifiers, continuations and citations.
+Both year and place are optional. Use four ASCII digits for the year and 1 to 120 characters with at least one word for the place. A year matches a standalone four-digit mention, including `ABT 1880`. Dates are not converted across calendars or expanded into ranges. Place words must occur together in order. Case and accents are ignored and punctuation separates words, so `Sao Miguel` matches `São-Miguel`. Only the first stored line of each direct DATE or PLAC is checked. Reopen the hit with `show` to check qualifiers, continuations and citations.
 
 Use the same flags with `search-many` to try spelling variants. In `search-stream`, send strings such as `{"source":"gedcom","query":"Ada","event":"BIRT","year":"1880","place":"Sao Miguel"}`. Keep private family records offline.
 

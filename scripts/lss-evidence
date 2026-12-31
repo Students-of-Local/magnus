@@ -641,8 +641,21 @@ EVENTS = ("BIRT", "DEAT", "MARR", "BURI", "BAPM")
 
 def place_words(value):
     folded = unicodedata.normalize("NFD", value.casefold())
-    plain = "".join(c for c in folded if not unicodedata.combining(c))
-    return " " + " ".join(re.findall(r"[^\W_]+", plain)) + " "
+    # Keep attached vowel signs and other class-zero marks within a word.
+    words = []
+    current = []
+    for char in folded:
+        if char.isalnum():
+            current.append(char)
+        elif unicodedata.category(char).startswith("M"):
+            if current and not unicodedata.combining(char):
+                current.append(char)
+        elif current:
+            words.append("".join(current))
+            current = []
+    if current:
+        words.append("".join(current))
+    return " " + " ".join(words) + " "
 
 
 def event_filter(args):
@@ -950,7 +963,7 @@ def main():
         find.add_argument("--source", choices=PUBLIC + LOCAL)
         find.add_argument("--origin", choices=ORIGINS, help="only research or answer records of this origin")
         mode = find.add_mutually_exclusive_group()
-        mode.add_argument("--phrase", action="store_true")
+        mode.add_argument("--phrase", "--p", action="store_true")
         mode.add_argument("--near", type=int, help="FTS5 proximity in either order, 0 to 50 tokens")
         find.add_argument("--limit", "--l", type=int, default=4)
     a = parser.parse_args()

@@ -228,10 +228,31 @@ class Index(unittest.TestCase):
             return self.cli("search-stream", doc=json.dumps({**query, **changes}).encode() + b"\n")
         self.assertEqual(stream()["hits"][0]["locator"], "@F@")
         for bad in [dict(source="csv"), dict(event=None), dict(place=None), dict(year=1880),
-                    dict(event="NAME"), dict(place="!!!"), dict(year="188")]:
+                    dict(event="NAME"), dict(place="!!!"), dict(year="188"), dict(year=None),
+                    dict(year="１８８０"), dict(place="x" * 121)]:
             self.assertEqual(stream(**bad), {"error": "invalid_request"})
         self.cli("search", "Ada", "--local", "--source", "gedcom", "--year", "1880", ok=False)
         self.cli("search", "Ada", "--event", "BIRT", ok=False)
+
+    def test_event_place_words_and_legacy_phrase(self):
+        self.load("gedcom", """0 HEAD
+0 @I@ INDI
+1 NAME Ada /Vale/
+1 BIRT
+2 PLAC कोटा
+0 @F@ FAM
+1 NOTE Ada
+1 BIRT
+2 PLAC कोटा
+0 TRLR""".encode())
+        flags = ["--local", "--source", "gedcom"]
+        self.assertEqual(self.cli("search", "Ada Vale", *flags, "--p"),
+                         self.cli("search-many", *flags, "--p", doc=["Ada Vale"])[0])
+        for place, ids in [("कोटा", ["@I@"]), ("काटा", []), ("क", [])]:
+            hits = self.cli("search", "Ada", *flags, "--event", "BIRT", "--place", place)["hits"]
+            self.assertEqual([h["locator"] for h in hits], ids)
+        self.cli("search", "Ada", *flags, "--place", "Oak", ok=False)
+        self.cli("search", "Ada", "--local", "--event", "BIRT", ok=False)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
