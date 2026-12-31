@@ -119,13 +119,26 @@ section{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,300px
 section article{border-top:1px solid var(--rule);padding:14px 0}
 section p{margin:12px 0;white-space:pre-line}
 ol{list-style:none;padding:0;margin:0}
-ol ol{padding-left:clamp(18px,5vw,58px);margin-left:12px;border-left:1px solid var(--rule)}
-li{position:relative;padding-top:14px}
-li li:before{content:"";position:absolute;right:100%;top:38px;width:clamp(18px,5vw,58px);border-top:1px solid var(--rule)}
-li article{background:#ffffff85;border:1px solid var(--rule);padding:14px 20px}
-li article small{max-width:100%;float:right;margin-left:12px}
-li article h2{clear:both}
+main>ol{max-width:46rem;margin:14px auto 0}
+ol ol{--indent:clamp(14px,4vw,40px);padding-left:var(--indent);margin-left:12px}
+li{position:relative;padding-top:12px}
+li li:before,li li:after{content:"";position:absolute;right:100%;width:var(--indent);border-left:1px solid var(--rule)}
+li li:before{top:0;height:36px;border-bottom:1px solid var(--rule)}
+li li:not(:last-child):after{top:36px;bottom:0}
+li article{background:#ffffff85;border:1px solid var(--rule);padding:12px 16px}
+li article small{float:right;max-width:100%;font-weight:400;color:var(--ink);margin-left:10px}
+li article h2{clear:both;margin:3px 0 0}
 main>ol>li>article{border-left:4px solid var(--accent)}
+li .family{background:transparent;border:0;border-bottom:1px solid var(--rule);padding:12px 0}
+li .family b{display:block;clear:both}
+li .family h2{font:italic 18px/1.3 Georgia,serif;margin:0}
+@media(min-width:680px){
+ li article{display:grid;grid-template-columns:1fr auto;align-items:center;column-gap:12px}
+ li article small{grid-column:2;grid-row:1/3;margin:0;text-align:right}
+ li .family{grid-template-columns:auto 1fr auto;gap:12px}
+ li .family small{grid-column:3;grid-row:1}
+ li .family h2{grid-column:2;grid-row:1}
+}
 aside{margin:20px 0;color:var(--accent)}
 @media print{body{padding:0;background:white}h1{font-size:36px}section{display:block}}
 """
@@ -143,8 +156,9 @@ def branch(items, parent=None):
         label = node["name"] or ("Family record" if node["kind"] == "FAM" else "Unnamed individual")
         if node["missing"]:
             label = "Unresolved link"
-        children.append(f'<li><article><small>{escape(node["locator"])}</small>'
-                        f'<b>{ROLES[node["tag"]]} · {node["tag"] or node["kind"]}</b><h2>{escape(label)}</h2>'
+        style = ' class="family"' if node["kind"] == "FAM" and not node["missing"] else ""
+        children.append(f'<li><article{style}><small>{node["tag"] or node["kind"]} · {escape(node["locator"])}</small>'
+                        f'<b>{ROLES[node["tag"]]}</b><h2>{escape(label)}</h2>'
                         f'</article>{branch(items, node["locator"])}</li>')
     return "<ol>" + "".join(children) + "</ol>" if children else ""
 
