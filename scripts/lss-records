@@ -33,7 +33,11 @@ def string(value, size=140):
     return normalize(value)
 
 
-def read(call, url, csv=False):
+def reject_constant(_):
+    raise ValueError
+
+
+def read(call, url, csv=False, *, strict_numbers=False):
     doc = call("scrape", "--no-archive", "--raw-html", url)
     require(doc["status"] == 200 and doc["url"] == doc["final_url"] == url)
     require(doc["used_archive_fallback"] is False and doc["used_browser_fallback"] is False)
@@ -43,7 +47,7 @@ def read(call, url, csv=False):
     require(
         doc["fetch_tier"] == "rust_http_direct" and doc["content_type"].split(";")[0] == "application/json"
     )
-    return json.loads(doc["raw_html"], object_pairs_hook=unique)
+    return json.loads(doc["raw_html"], object_pairs_hook=unique, parse_constant=reject_constant if strict_numbers else None)
 
 
 def sales(q, call, today):
@@ -252,14 +256,18 @@ def stock(q, call, today):
     )
 
 
-def observation(symbol, url, price, observed, now, kind):
+def observation(symbol, url, price, observed, now, kind, nanos=0):
     require(type(price) in (float, int) and 0 < price < 1e12)
-    age = (now - observed).total_seconds()
+    delta = now - observed
+    age = ((delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds) * 1000 - nanos
+    timestamp = observed.isoformat()
+    if nanos:
+        timestamp = observed.isoformat(timespec="microseconds")[:-6] + f"{nanos:03d}+00:00"
     require(age >= 0)
     return dict(
         symbol=symbol, currency="USD", source=url, price=price, kind=kind,
-        observed_utc=observed.isoformat(), fetched_utc=now.isoformat(),
-        age_seconds=age, stale=age > 300,
+        observed_utc=timestamp, fetched_utc=now.isoformat(),
+        age_seconds=age / 1_000_000_000, stale=age > 300_000_000_000,
         scope="Public observation. Delay unknown. Recheck age against observed_utc before use.",
     )
 
@@ -268,7 +276,7 @@ def quote(q, call, today):
     require(re.fullmatch("[A-Za-z]{1,5}", q))
     symbol = q.upper()
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?interval=1m&range=1d"
-    chart = read(call, url)["chart"]
+    chart = read(call, url, strict_numbers=True)["chart"]
     require(chart["error"] is None and type(chart["result"]) is list and len(chart["result"]) == 1)
     meta = chart["result"][0]["meta"]
     require(meta["symbol"] == symbol and meta["currency"] == "USD" and meta["instrumentType"] in ("EQUITY", "ETF"))
@@ -281,11 +289,13 @@ def quote(q, call, today):
 def ticker(q, call, today):
     require(q in ("BTC-USD", "ETH-USD"))
     url = f"https://api.exchange.coinbase.com/products/{q}/ticker"
-    trade = read(call, url)
+    trade = read(call, url, strict_numbers=True)
     require(type(trade["price"]) is str and re.fullmatch(r"[0-9]{1,12}(?:\.[0-9]{1,12})?", trade["price"]))
     require(type(trade["time"]) is str and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z", trade["time"]))
     observed = datetime.fromisoformat(trade["time"].replace("Z", "+00:00"))
-    return observation(q, url, float(trade["price"]), observed, datetime.now(timezone.utc), "last_trade")
+    fraction = trade["time"][:-1].partition(".")[2]
+    nanos = int(fraction.ljust(9, "0")[6:])
+    return observation(q, url, float(trade["price"]), observed, datetime.now(timezone.utc), "last_trade", nanos)
 
 
 routes = {

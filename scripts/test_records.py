@@ -271,6 +271,53 @@ class Observations(unittest.TestCase):
             with self.assertRaises(ValueError):
                 lookup(**changes)
 
+    def test_exact_observation_contract(self):
+        from datetime import datetime, timezone
+        from unittest.mock import Mock, patch
+        stamp = datetime(2023, 11, 14, 22, 13, 21, tzinfo=timezone.utc)
+        meta = dict(symbol="ABC", currency="USD", regularMarketPrice=3, regularMarketTime=1700000000)
+        trade = dict(price="3", time="2023-11-14T22:13:20Z")
+        for product in ("EQUITY", "ETF", "BTC-USD", "ETH-USD"):
+            if product.endswith("-USD"):
+                kind, q, payload = "ticker", product, trade
+                url = f"https://api.exchange.coinbase.com/products/{q}/ticker"
+            else:
+                kind, q = "quote", "abc"
+                payload = dict(chart=dict(error=None, result=[dict(meta=meta | {"instrumentType": product})]))
+                url = "https://query1.finance.yahoo.com/v8/finance/chart/ABC?interval=1m&range=1d"
+            calls = []
+
+            def fetch(*args):
+                calls.append(args[-1])
+                return doc(args[-1], payload)
+
+            clock = Mock(wraps=datetime)
+            clock.now.return_value = stamp
+            with patch.dict(execute.__globals__, datetime=clock):
+                result = json.loads(execute(kind, q, fetch, stamp.date()))
+            self.assertEqual(calls, [url])
+            self.assertEqual((result["symbol"], result["currency"], result["source"]), (q.upper(), "USD", url))
+            self.assertEqual((result["fetched_utc"], result["age_seconds"], result["stale"]), (stamp.isoformat(), 1, False))
+            self.assertIn("Delay unknown", result["scope"])
+            for constant in ("NaN", "Infinity", "-Infinity"):
+                with self.assertRaises(ValueError):
+                    execute(kind, q, lambda *a: doc(a[-1], payload | {"unused": float(constant)}), TODAY)
+            with self.assertRaises(ValueError):
+                execute(kind, q, lambda *a: fetch(*a) | {"status": 503}, TODAY)
+            self.assertEqual(calls, [url, url])
+        with patch.dict(execute.__globals__, datetime=clock):
+            def at(time):
+                return json.loads(execute("ticker", "ETH-USD", lambda *a: doc(a[-1], dict(price="3", time=time)), TODAY))
+            with self.assertRaises(ValueError):
+                at("2023-11-14T22:13:21.000000001Z")
+            precise = at("2023-11-14T22:13:20.999999999Z")
+            self.assertEqual(precise["observed_utc"], "2023-11-14T22:13:20.999999999+00:00")
+            self.assertEqual(precise["age_seconds"], 1e-9)
+        row = dict(meta=meta | {"instrumentType": "EQUITY"})
+        for error, rows in [("warning", [row]), (None, []), (None, [row, row])]:
+            with self.assertRaises(ValueError):
+                execute("quote", "ABC", lambda *a: doc(a[-1], dict(chart=dict(error=error, result=rows))), TODAY)
+
     def test_ticker_and_errors(self):
         def lookup(**changes):
             value = dict(time="2023-11-14T22:13:20.123Z", price="123.45", bid="12") | changes
@@ -280,7 +327,7 @@ class Observations(unittest.TestCase):
         self.assertEqual(row["price"], 123.45)
         self.assertEqual(row["observed_utc"], "2023-11-14T22:13:20.123000+00:00")
         self.assertTrue(row["source"].endswith("/BTC-USD/ticker"))
-        for changes in [dict(price="NaN"), dict(price="0"), dict(time="2024-01-01"), dict(price=123)]:
+        for changes in [dict(price="NaN"), dict(price="0"), dict(time="2024-01-01"), dict(time="2023-11-14T22:13:20.0000000001Z"), dict(price=123)]:
             with self.assertRaises(ValueError):
                 lookup(**changes)
         for kind, q in [("quote", "ABC/"), ("ticker", "ABC")]:
