@@ -1758,6 +1758,67 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
         self.assertEqual(len(lines), 4)
         self.assertEqual(lines[:2], lines[2:])
 
+    def test_ranked_local_metadata_reads(self):
+        import runpy
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        self.load("notes", b"atlas common\n" * 500)
+        module = runpy.run_path(str(tool))
+        lookup = module["lookup"]
+        args = SimpleNamespace(local=True, source=None, batch=None, limit=3, after=None, refs=True)
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executemany("INSERT INTO evidence VALUES('gedcom',?,'','atlas common',?,'tree')",
+                           [(f"hidden{9-i}", f"@I{i}@") for i in range(6)])
+            db.execute("INSERT INTO evidence VALUES('csv',NULL,'atlas','atlas','row 2','other')")
+            db.commit()
+            trace = []
+            db.set_trace_callback(trace.append)
+
+            def run():
+                trace.clear()
+                result = lookup(db, args, '"atlas"')
+                reads = sum(s.startswith("--") and "evidence_content" in s for s in trace)
+                return result, reads
+
+            fast, count = run()
+            self.assertEqual([r["locator"] for r in fast["hits"]], ["row 2", "@I0@", "@I1@"])
+            self.assertTrue(fast["more"])
+            self.assertLess(count, 20)
+            with patch.dict(lookup.__globals__, standard_content=lambda _: False):
+                original, baseline = run()
+            self.assertEqual(original, fast)
+            if baseline:  # Some SQLite builds omit virtual table statements from tracing.
+                self.assertGreaterEqual(baseline, 500)
+            for args.source, args.batch in [("notes", None), (None, "tree"), ("csv", "other")]:
+                filtered, _ = run()
+                with patch.dict(lookup.__globals__, standard_content=lambda _: False):
+                    self.assertEqual(run()[0], filtered)
+
+    def test_ranked_local_external_content_and_failed_probe(self):
+        import runpy
+        from types import SimpleNamespace
+
+        module = runpy.run_path(str(tool))
+        args = SimpleNamespace(local=True, source=None, batch=None, limit=3, after=None)
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE records(source,url,title,body,locator,batch);
+                INSERT INTO records VALUES('notes',NULL,'','atlas','line 1','town');
+                CREATE VIRTUAL TABLE evidence USING fts5(source UNINDEXED,url UNINDEXED,title,body,
+                                                         locator UNINDEXED,batch UNINDEXED,content=records);
+                INSERT INTO evidence(evidence) VALUES('rebuild');
+                CREATE TABLE 'evidence_content'(id INTEGER PRIMARY KEY, c0, c1, c2, c3, c4, c5);
+            """)
+            self.assertFalse(module["standard_content"](db))
+            result = module["lookup"](db, args, '"atlas"')
+            self.assertEqual(result["hits"][0]["locator"], "line 1")
+            db.set_authorizer(lambda op, table, *rest: sqlite3.SQLITE_DENY
+                              if op == sqlite3.SQLITE_READ and table in ("sqlite_master", "sqlite_schema")
+                              else sqlite3.SQLITE_OK)
+            with self.assertRaises(sqlite3.DatabaseError):
+                module["lookup"](db, args, '"atlas"')
+
     def test_ranked_local_formats_only_finalists(self):
         import runpy
         from types import SimpleNamespace

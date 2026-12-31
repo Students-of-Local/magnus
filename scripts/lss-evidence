@@ -594,6 +594,9 @@ def read_page(db, key, ref):
     return dict(safety_notice=NOTICE, batch=batch, locator=locator, record=body)
 
 
+EVIDENCE_FTS = "evidence USING fts5(source UNINDEXED,url UNINDEXED,title,body,locator UNINDEXED,batch UNINDEXED)"
+
+
 def replace(path, label, fmt=None):
     require(re.fullmatch(r"[A-Za-z0-9_-]{1,48}", label))
     require(clean(label) == label)
@@ -620,9 +623,7 @@ def replace(path, label, fmt=None):
             require(len(records) < 20000 and (row[2] or row[3]))
             records.append((*row, label))
     with open_db(path, True, bool(fmt)) as db:
-        db.execute(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS evidence USING fts5(source UNINDEXED,url UNINDEXED,title,body,locator UNINDEXED,batch UNINDEXED)"
-        )
+        db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS " + EVIDENCE_FTS)
         db.execute("DELETE FROM evidence WHERE batch=?", (label,))
         db.executemany("INSERT INTO evidence VALUES(?,?,?,?,?,?)", records)
     return {"indexed": len(records), **result}
@@ -721,6 +722,17 @@ def event_filter(args):
     return accepts
 
 
+def standard_content(db):
+    # Only use the shadow column positions for our exact default FTS5 layout.
+    # Unknown SQLite layouts and external content use the virtual columns.
+    rows = db.execute("SELECT name,sql FROM main.sqlite_schema WHERE type='table' "
+                      "AND name IN ('evidence','evidence_content')")
+    return dict(rows) == {
+        "evidence": "CREATE VIRTUAL TABLE " + EVIDENCE_FTS,
+        "evidence_content": "CREATE TABLE 'evidence_content'(id INTEGER PRIMARY KEY, c0, c1, c2, c3, c4, c5)",
+    }
+
+
 def matches(db, args, query):
     where = "FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?) AND (? IS NULL OR batch=?)"
     params = (query, args.source, args.source, args.batch, args.batch)
@@ -744,7 +756,19 @@ def matches(db, args, query):
 
         # Late winners can evict every earlier candidate. Finish ranking
         # before generating snippets in the same open_db read transaction.
-        ranked = f"SELECT rowid {where} ORDER BY {score},{PUBLIC_URL},locator,batch,rowid LIMIT ?"
+        if args.source is None and args.batch is None and standard_content(db):
+            # Let SQLite seek the metadata directly instead of executing an FTS
+            # content query for every candidate. On a missing row, consult FTS
+            # so an inconsistent index still reports its normal read error.
+            ranked = (
+                "SELECT evidence.rowid FROM evidence LEFT JOIN main.evidence_content AS c "
+                "ON c.id=evidence.rowid WHERE evidence MATCH ? "
+                f"ORDER BY {score},CASE WHEN c.id IS NULL THEN {PUBLIC_URL} "
+                "WHEN c.c0='gedcom' THEN NULL ELSE c.c1 END,c.c4,c.c5,evidence.rowid LIMIT ?"
+            )
+            params = (query,)
+        else:
+            ranked = f"SELECT rowid {where} ORDER BY {score},{PUBLIC_URL},locator,batch,rowid LIMIT ?"
         keys = db.execute(ranked, (*params, args.limit + 1)).fetchall()
         excerpt = f"SELECT rowid,{EXCERPT} FROM evidence WHERE rowid=? AND evidence MATCH ?"
         for key, in keys:
