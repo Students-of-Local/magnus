@@ -226,6 +226,17 @@ A [Public Domain Mark](https://creativecommons.org/publicdomain/mark/1.0/) recor
 
 ### Find source files for a media dataset
 
+To include publicly accessible datasets under other licenses, start with a catalog or web search. Use the public-domain filter only when you need that specific rights claim.
+
+```sh
+ms search "librispeech" --sources builtin:hf:datasets --json
+ms search "field recordings" --sources datasets --json
+ms search 'site:huggingface.co/datasets "field recordings"' --sources web --json
+ms search "dataset hf-internal-testing/librispeech_asr_dummy | parquet" --sources builtin:hf:files --json
+```
+
+If a site search returns nothing, try the catalog directly. If a media filter returns nothing, inspect the unfiltered repository listing and dataset card. The speech example stores a validation split in Parquet, so there are no standalone audio paths to match. Save the revision, file URL and reported license with each candidate. Check the publisher’s terms for your use, including training or redistribution. Leave missing or conflicting rights unresolved.
+
 Use full search to inspect one public listing. Choose `image`, `video`, `audio`, `3d` or `project`. A project file can be an editable timeline, layered image, audio session or Blender scene. The filter checks the final extension. It cannot see assets packed inside a ZIP or Parquet shard.
 
 ~~~sh

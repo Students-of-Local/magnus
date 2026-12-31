@@ -63,16 +63,37 @@ fn visible(name: &str) -> bool {
             .any(|p| p.starts_with('.') || p.ends_with(".thumbs") || p.starts_with("__ia_thumb."))
 }
 
+// Flattened fields require object form, including on nested records.
+#[derive(Deserialize)]
+struct Access {
+    #[serde(default, deserialize_with = "flag")]
+    is_dark: bool,
+    #[serde(default, deserialize_with = "flag")]
+    private: bool,
+    #[serde(default, rename = "access-restricted-item", deserialize_with = "flag")]
+    restricted: bool,
+}
+
+impl Access {
+    fn blocked(&self) -> bool {
+        self.is_dark || self.private || self.restricted
+    }
+}
+
 #[derive(Deserialize)]
 struct Listing {
     metadata: Item,
     files: Vec<File>,
     files_count: usize,
-    #[serde(default, deserialize_with = "flag")]
-    is_dark: bool,
-    #[serde(default, deserialize_with = "flag")]
-    private: bool,
+    #[serde(flatten)]
+    access: Access,
+    #[serde(default, deserialize_with = "identifier")]
+    identifier: Option<String>,
     error: Option<serde_json::Value>,
+}
+
+fn identifier<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }
 
 fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
@@ -85,17 +106,16 @@ fn flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
 #[derive(Deserialize)]
 struct Item {
     identifier: String,
-    #[serde(default, rename = "access-restricted-item", deserialize_with = "flag")]
-    restricted: bool,
-    #[serde(default, deserialize_with = "flag")]
-    private: bool,
+    #[serde(flatten)]
+    access: Access,
 }
 
 #[derive(Deserialize)]
 struct File {
     name: String,
-    #[serde(default, deserialize_with = "flag")]
-    private: bool,
+    #[serde(flatten)]
+    access: Access,
+    format: Option<String>,
     source: Option<String>,
     original: Option<String>,
 }
@@ -105,10 +125,9 @@ pub(super) fn listing(id: &str, kind: Kind, raw: &[u8]) -> Option<Vec<SearchHit>
     if item.metadata.identifier != id
         || item.files_count != item.files.len()
         || item.files.len() > 10_000
-        || item.is_dark
-        || item.private
-        || item.metadata.private
-        || item.metadata.restricted
+        || item.identifier.as_deref().is_some_and(|v| v != id)
+        || item.access.blocked()
+        || item.metadata.access.blocked()
         || item.error.is_some()
     {
         return None;
@@ -121,7 +140,13 @@ pub(super) fn listing(id: &str, kind: Kind, raw: &[u8]) -> Option<Vec<SearchHit>
         if !safe_path(name) || !names.insert(name) {
             return None;
         }
-        if file.private || !visible(name) {
+        if file.access.blocked()
+            || !visible(name)
+            || file
+                .format
+                .as_deref()
+                .is_some_and(|f| f.to_ascii_lowercase().contains("thumbnail"))
+        {
             continue;
         }
         let rank = match file.source.as_deref() {
@@ -266,6 +291,41 @@ mod tests {
                 assert!(parse(&v).is_none());
             }
         }
+    }
+
+    #[test]
+    fn require_objects_and_check_both_identity_and_access_levels() {
+        for bad in [
+            json!([
+                ["demo", false, false],
+                [["a.mp4", false, "original", null]],
+                1,
+                false,
+                false,
+                null
+            ]),
+            json!({"metadata":["demo"],"files_count":0,"files":[]}),
+            json!({"metadata":{"identifier":"demo"},"files_count":1,"files":[["a.mp4"]]}),
+        ] {
+            assert!(parse(&bad).is_none());
+        }
+        let mut v = data(vec![json!({"name":"a.mp4"})]);
+        for (path, key, val) in [
+            ("", "identifier", json!("other")),
+            ("", "identifier", json!(null)),
+            ("", "access-restricted-item", json!(true)),
+            ("/metadata", "is_dark", json!(true)),
+        ] {
+            let mut changed = v.clone();
+            changed.pointer_mut(path).unwrap()[key] = val;
+            assert!(parse(&changed).is_none());
+        }
+        v["files"][0] = json!({"name":"preview.jpg","format":"Thumbnail","source":"derivative"});
+        assert!(
+            decode("files demo image", &serde_json::to_vec(&v).unwrap())
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
