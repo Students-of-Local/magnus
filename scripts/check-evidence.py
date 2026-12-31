@@ -870,6 +870,82 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             self.assertFalse(self.cli("search", "--local", "secretvalue")["hits"])
             self.assertNotIn(b"secretvalue", self.db.read_bytes())
 
+    def test_library_unicode_separators_never_start_a_new_field(self):
+        renderer = tool.with_name("lss-library")
+        for separator in ("\u2028", "\u2029", "\x85"):
+            record = f"0 @I@ INDI\n1 NOTE text{separator}1 NAME Not a name\n1 NAME Original"
+            reply = dict(batch="tree", locator="@I@", record=record, linked=[], more=False)
+            for flags in ([], ["--json"]):
+                out = subprocess.check_output([sys.executable, "-I", renderer, *flags],
+                                              input=json.dumps(reply).encode(), timeout=5)
+                self.assertIn(b"Original", out)
+                self.assertNotIn(b"Not a name", out)
+
+    def test_library_views(self):
+        renderer = tool.with_name("lss-library")
+
+        def render(data, *options, ok=True):
+            raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+            proc = subprocess.run([sys.executable, "-I", renderer, *options], input=raw,
+                                  capture_output=True, timeout=5)
+            if not ok:
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(proc.stdout, b"")
+                self.assertEqual(proc.stderr, b"Check the local evidence reply and title.\n")
+            else:
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn(b"private-sentinel", proc.stdout)
+            return proc.stdout
+
+        self.load("gedcom", b"""0 HEAD
+0 @I@ INDI
+1 NAME Ada /Example/
+2 CONT private-sentinel
+1 NAME private-sentinel
+1 NOTE private-sentinel
+1 FAMC @F@
+0 @F@ FAM
+1 HUSB @M@
+1 CHIL @I@
+0 TRLR
+""")
+        tree = self.cli("show", "tree", "@I@", "--relatives")
+        tree["more"] = True
+        model = json.loads(render(tree, "--json"))
+        self.assertTrue(model["more"])
+        self.assertEqual(model["items"][0]["name"], "Ada Example")
+        self.assertTrue(model["items"][2]["missing"])
+        self.assertEqual(model["items"][2]["parent"], "@F@")
+        page = render(tree)
+        for token in (b"Partial view", b"Ada Example", b"Unresolved link", b"FAMC", b"@M@"):
+            self.assertIn(token, page)
+        self.load("notes", b"Field <script>test</script>\n", "notes")
+        reply = self.cli("search", "Field", "--local")
+        page = render(reply, "--palette", "blue", "--title", "<img>")
+        self.assertIn(b"&lt;script&gt;", page)
+        self.assertIn(b"&lt;img&gt;", page)
+        self.assertNotIn(b"<script", page)
+        self.assertEqual(json.loads(render(reply, "--json"))["items"][0]["batch"], "notes")
+        family = self.cli("show", "tree", "@F@", "--relatives")
+        self.assertEqual(json.loads(render(family, "--json"))["items"][-1]["tag"], "CHIL")
+        full = json.dumps(reply).encode().ljust(262144)
+        for options in [(), ("--json",)]:
+            render(full, *options)
+            note = dict(tree, record=tree["record"] + "\n1 NOTE text\u20281 FAMS @nested@")
+            self.assertNotIn(b"@nested@", render(note, *options))
+            render(reply, *options, "--title", "x" * 120 + " ", ok=False)
+            for bad in [dict(tree, record="0 @I@ INDI\n1 NAME Ada"),
+                        full + b" ", dict(reply, hits=reply["hits"] * 21),
+                        dict(tree, record="0 @I@ INDI\n0 @J@ INDI\n1 FAMC @F@"),
+                        dict(tree, record="0 @I@ INDI\n1 NAME Ada\r1 NOTE private-sentinel\n1 FAMC @F@"),
+                        dict(tree, linked=[], record="0 @I@ INDI\n0 @J@ INDI\n1 NAME private-sentinel"),
+                        b"\xff", b'{"hits":[],"hits":[],"more":false}', b" " * 262145,
+                        dict(reply, hits=reply["hits"] + [{"title": "private-sentinel"}]),
+                        dict(tree, linked=tree["linked"] * 2),
+                        dict(tree, linked=[dict(tree["linked"][0], tag="CHIL")]),
+                        dict(tree, linked=list(reversed(tree["linked"])))]:
+                render(bad, *options, ok=False)
+
     def test_gedcom_redacts_continued_values_as_one_field(self):
         for value in [b"password:\n1 CONT secretvalue", b"pass\n1 CONC word: secretvalue",
                       b"token=abc\n1 CONC secretvalue", b"bearer\n1 CONT secretvalue"]:
@@ -926,6 +1002,11 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         def people(key):
             return self.cli("show", "tree", key, "--relatives")
         result = people("@I@")
+        for options in [(), ("--json",)]:
+            page = subprocess.check_output([sys.executable, "-I", tool.with_name("lss-library"), *options],
+                                           input=json.dumps(result).encode(), timeout=5)
+            self.assertNotIn(b"@nested@", page)
+            self.assertIn(b"First", page)
         self.assertTrue(result["more"])
         links = result["linked"]
         self.assertEqual([(r["from"], r["tag"], r["locator"]) for r in links],
