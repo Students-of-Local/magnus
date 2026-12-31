@@ -243,5 +243,53 @@ class Records(unittest.TestCase):
                 runner(str(fake), "slow", seconds=0.2)
 
 
+class Observations(unittest.TestCase):
+    def test_boundary_and_provider_pair(self):
+        from datetime import datetime, timezone
+        now = datetime(2026, 1, 1, tzinfo=timezone.utc)
+        build = execute.__globals__["observation"]
+        for seconds, stale in [(0, False), (300, False), (301, True)]:
+            observed = datetime.fromtimestamp(now.timestamp() - seconds, timezone.utc)
+            row = build("ABC", "test", 1, observed, now, "test")
+            self.assertEqual(row["age_seconds"], seconds)
+            self.assertIs(row["stale"], stale)
+        with self.assertRaises(ValueError):
+            build("ABC", "test", 1, now.replace(year=2027), now, "test")
+        meta = dict(symbol="ABC", currency="USD", instrumentType="ETF", regularMarketPrice=12.5,
+                    regularMarketTime=1700000000, postMarketPrice=95, postMarketTime=1710000000)
+
+        def lookup(**changes):
+            chart = dict(error=None, result=[dict(meta=meta | changes)])
+            return json.loads(execute("quote", "abc", lambda *args: doc(args[-1], dict(chart=chart)), TODAY))
+
+        row = lookup()
+        self.assertEqual((row["price"], row["observed_utc"]), (12.5, "2023-11-14T22:13:20+00:00"))
+        self.assertIn("/chart/ABC?", row["source"])
+        for changes in [dict(symbol="XYZ"), dict(currency="EUR"), dict(instrumentType="INDEX"),
+                        dict(regularMarketTime=True), dict(regularMarketTime=10**13),
+                        dict(regularMarketPrice=False), dict(regularMarketPrice=-1), dict(regularMarketPrice="12")]:
+            with self.assertRaises(ValueError):
+                lookup(**changes)
+
+    def test_ticker_and_errors(self):
+        def lookup(**changes):
+            value = dict(time="2023-11-14T22:13:20.123Z", price="123.45", bid="12") | changes
+            return json.loads(execute("ticker", "BTC-USD", lambda *args: doc(args[-1], value), TODAY))
+
+        row = lookup()
+        self.assertEqual(row["price"], 123.45)
+        self.assertEqual(row["observed_utc"], "2023-11-14T22:13:20.123000+00:00")
+        self.assertTrue(row["source"].endswith("/BTC-USD/ticker"))
+        for changes in [dict(price="NaN"), dict(price="0"), dict(time="2024-01-01"), dict(price=123)]:
+            with self.assertRaises(ValueError):
+                lookup(**changes)
+        for kind, q in [("quote", "ABC/"), ("ticker", "ABC")]:
+            with self.assertRaises(ValueError):
+                execute(kind, q, lambda *_: self.fail("unexpected request"), TODAY)
+        for kind, q in [("quote", "ABC"), ("ticker", "ETH-USD")]:
+            with self.assertRaises(ValueError):
+                execute(kind, q, lambda *args: doc(args[-1], {}) | {"status": 503}, TODAY)
+
+
 if __name__ == "__main__":
     unittest.main()
