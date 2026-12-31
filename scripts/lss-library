@@ -181,7 +181,7 @@ def page(doc, palette):
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{title}</title><style>{STYLE}</style></head><body class="{palette}">
 <header><span>{heading}</span><span>PRIVATE / {len(items):02}</span></header>
-<main><div class="banner"><h1>{title}</h1>{ornament(doc["view"])}</div>{body}</main><footer><span>MAGNUS</span><span>{NOTICE}</span></footer></body></html>"""
+<main><div class="banner"><h1>{title}</h1>{ornament(doc["view"])}</div>{body}</main><footer><span>LOCAL ARCHIVE</span><span>{NOTICE}</span></footer></body></html>"""
 
 
 def main():
