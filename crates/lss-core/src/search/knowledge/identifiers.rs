@@ -4,7 +4,9 @@ fn isbn(raw: &str) -> Option<String> {
     if raw.len() > 40 || raw.starts_with('-') || raw.ends_with('-') {
         return None;
     }
-    let code = raw.replace([' ', '-'], "").to_ascii_uppercase();
+    let code = raw
+        .replace(|c: char| c == '-' || c.is_whitespace(), "")
+        .to_ascii_uppercase();
     let bytes = code.as_bytes();
     let digit = |b: &u8| (b - b'0') as usize;
     let first = match bytes.len() {
@@ -81,7 +83,7 @@ pub(crate) fn source(query: &str) -> Result<Option<&'static str>> {
     if q.starts_with("isbn:") || q.starts_with("doi:") || q.starts_with("https://doi.org/") {
         // A malformed complete code must not be split into a shorter ID and a title.
         let invalid_code = q.strip_prefix("isbn:").is_some_and(|raw| {
-            let code = raw.replace([' ', '-'], "");
+            let code = raw.replace(|c: char| c == '-' || c.is_whitespace(), "");
             matches!(code.len(), 10 | 13) && code.bytes().all(|b| b.is_ascii_digit() || b == b'x')
         });
         let mixed = q
@@ -93,7 +95,10 @@ pub(crate) fn source(query: &str) -> Result<Option<&'static str>> {
             })
             .skip(1)
             .take_while(|&start| q[..start].trim_end().len() <= 230)
-            .any(|start| book(&q[..start]).is_some() || doi(&q[..start]).is_some());
+            .any(|start| {
+                (book(&q[..start]).is_some() || doi(&q[..start]).is_some())
+                    && q[start..].chars().any(char::is_alphanumeric)
+            });
         if invalid_code || !mixed {
             return Err(LssError::InvalidArgument {
                 field: "query".into(),
@@ -166,6 +171,28 @@ mod tests {
     use super::*;
     use crate::search::frontier::plan;
     use serde_json::json;
+    #[test]
+    fn malformed_catalog_queries_whitespace() {
+        for q in [
+            "ISBN:\t0306406152 12X",
+            "ISBN: 0306406152\t12X",
+            "ISBN:\u{a0}0306406152 12X",
+        ] {
+            assert!(source(q).is_err(), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_catalog_queries_punctuation() {
+        for q in [
+            "doi:10.1000/ab ?",
+            "https://doi.org/10.1000/ab #",
+            "ISBN: 9780306406157 - -",
+        ] {
+            assert!(source(q).is_err(), "{q:?}");
+        }
+    }
+
     #[test]
     fn catalog_routes_are_exact() {
         let raw = ["builtin:frontier".into()];
