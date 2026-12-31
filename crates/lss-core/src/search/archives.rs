@@ -256,6 +256,21 @@ pub(super) fn torrent_results(
                     .is_some_and(|formats| formats.iter().any(|s| s == "torrent"))
         })
         .take(limit.min(30))
+        .map(|mut hit| {
+            // Candidate only. Availability and filenames can change after indexing.
+            let id = hit.url.trim_start_matches("https://archive.org/details/");
+            hit.meta.insert(
+                "torrent_url_candidate".into(),
+                Value::from(format!(
+                    "https://archive.org/download/{id}/{id}_archive.torrent"
+                )),
+            );
+            hit.meta.insert(
+                "metadata_url".into(),
+                Value::from(format!("https://archive.org/metadata/{id}")),
+            );
+            hit
+        })
         .collect())
 }
 
@@ -293,6 +308,18 @@ fn torrent_search_confirms_catalog_labels_and_preserves_item_links() {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].url, "https://archive.org/details/apollo");
         assert_eq!(hits[0].meta["file_formats"], serde_json::json!(["torrent"]));
+        assert_eq!(
+            hits[0].meta["torrent_url_candidate"],
+            "https://archive.org/download/apollo/apollo_archive.torrent"
+        );
+        assert_eq!(
+            hits[0].meta["metadata_url"],
+            "https://archive.org/metadata/apollo"
+        );
+        let regular = parse_catalog(&docs, 30, false);
+        assert_eq!(regular[3].url, hits[0].url);
+        assert!(!regular[3].meta.contains_key("torrent_url_candidate"));
+        assert!(!regular[3].meta.contains_key("file_formats"));
         assert!(q.matches_hit(&hits[0]));
         assert!(torrent_results(fetch(&Value::Null), &url, 5).is_err());
     }
