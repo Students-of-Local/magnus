@@ -75,7 +75,7 @@ Check the exit status and the printed receipt before using the file. A failed pr
 | Find components | [CAD files](#find-a-cad-part-by-number) · [Standards](#check-standards-and-review-agent-resources) |
 | Investigate software | [API definitions](#find-the-definition-of-an-api-symbol) · [Pull requests and tests](#find-pull-requests-and-tests-in-a-public-github-repository) · [Models and datasets](#trace-a-hugging-face-repository-to-a-paper-and-back) |
 | Find practical help | [Public services](#find-public-services-in-english-or-spanish) · [Funding and jobs](#find-funding-jobs-and-free-courses) · [Public records](#look-up-a-public-record) · [Prices](#look-up-us-monthly-prices-and-indicators) |
-| Search your own material | [CSV and TSV](docs/datasets.md#search-an-export-without-an-index) · [Files](#find-files-on-this-machine) · [Notes and family trees](#build-a-private-file-from-notes-tables-and-family-trees) · [Sessions and traces](docs/local.md#search-sessions-and-compare-experiment-runs) |
+| Search your own material | [AI disclosures in images, documents and text](docs/local.md#check-for-ai-disclosures-offline) · [CSV and TSV](docs/datasets.md#search-an-export-without-an-index) · [Files](#find-files-on-this-machine) · [Notes and family trees](#build-a-private-file-from-notes-tables-and-family-trees) · [Sessions and traces](docs/local.md#search-sessions-and-compare-experiment-runs) |
 | Reuse a result | [Build a dataset](docs/datasets.md) · [Compare recurring issues in public feedback](docs/feedback.md) · [Check gaps and split overlap](docs/datasets.md#check-dataset-gaps-offline) · [Footage and rights](#find-footage-and-check-reuse-claims) · [Book figures](#find-a-picture-or-a-detail-in-a-book) · [Scans and clips](docs/local.md#give-an-agent-a-file-to-hand-back) |
 | Control disclosure | [Private search](#private-search-for-people-and-agents) · [Offline evidence](#search-saved-evidence-offline) · [Check a link](#check-a-suspicious-link-offline) |
 
@@ -545,15 +545,23 @@ Check the version in the link. The PDF must appear in the publisher feed for tha
 
 ## Trace a Hugging Face repository to a paper and back
 
-Try compact search with `{"kind":"hf_models","query":"LiquidAI/LFM3-1.7B"}`. Check `papers` against the repository card and the paper. To look for other artifacts, copy the number from an abstract link into `{"kind":"hf_datasets","query":"arxiv:2406.17557"}`. Use `hf_spaces` for demos.
+Try compact search with `{"kind":"hf_models","query":"LiquidAI/LFM3-1.7B"}`. Check `papers` against the repository card and the paper. To find related datasets, paste the paper link into `{"kind":"hf_datasets","query":"https://arxiv.org/abs/2406.17557"}`. Use `hf_spaces` for demos.
 
 ```sh
 lss search --sources builtin:hf:models --json -- "LiquidAI/LFM3-1.7B"
-lss search --sources builtin:hf:datasets --json -- "arxiv:2406.17557"
+lss search --sources builtin:hf:datasets --json -- "https://arxiv.org/pdf/2406.17557v1.pdf"
 lss search --sources builtin:hf:spaces --json -- "openai/whisper"
 ```
 
-Each search asks the public [Hub API](https://huggingface.co/docs/hub/api) for up to 30 repositories. Exact IDs and then matching repository names come first in that sample. For a paper query, LSS checks the exact tag and puts that link first among up to three distinct paper links. Use a lowercase `arxiv:` prefix and a modern ID without a version suffix. A tag can refer to prior work. Check authorship, results and license separately.
+Each search asks the public [Hub API](https://huggingface.co/docs/hub/api) for up to 30 repositories. Exact IDs and then matching repository names come first in that sample. For a paper query, LSS checks the exact tag and puts that link first among up to three distinct paper links. Use a tag such as `arxiv:2406.17557` or a clean `https://arxiv.org/abs/` or `https://arxiv.org/pdf/` link with a modern ID. Remove query strings and fragments. A versioned link searches the whole paper’s tag. It cannot confirm which revision a repository used. A tag can refer to prior work. Check authorship, results and license separately.
+
+To keep a [local collection](docs/datasets.md#collect-research-records) of candidate datasets, save the complete hits so the paper links, repository URLs and available license and access fields stay together.
+
+```bash
+set -o pipefail
+ms search --no-cache --sources builtin:hf:datasets --json -- "https://arxiv.org/abs/2107.03374" |
+  ms collect paper-datasets.jsonl --source hf --rows /hits
+```
 
 The CLI returns links and access in `meta`. An unknown access value means the Hub did not specify gating. Dates refer to repository creation. Plain search only fetches metadata. It never opens a Space, runs code or downloads weights.
 
@@ -857,6 +865,18 @@ Look for `media[].protocol` set to `hls` or `dash`. `lss scrape` checks publishe
 - **Search a PDF with a readable cover and scanned pages.** Run `lss --json ingest report.pdf --query "weighing scale"` on a file or public PDF URL. When Poppler finds both readable and empty pages, `lss ingest` keeps that text and tries local English OCR on the first eight pages that Poppler reads as empty, even late in the document. This uses `pdftotext`, `pdftoppm` and `tesseract`, with two pages at a time and a shared 30-second OCR budget. These pages stay local. A page number or watermark in the text layer can prevent recovery. If Poppler fails, ingestion stays local and reports `pdf_page_map_unavailable`. Use `lss ocr` to explicitly run the configured OCR engine.
 - Check `metadata.pdf_ocr` for one-based `recovered_pages`, `unread_pages` (including blank pages, tool failures and text excluded by the size limit), and a count of `skipped_pages` beyond the budget. After scan recovery, ranking also tries joining alphabetic words split by a hyphen at a line ending. The original spelling stays in the excerpt. Check it before citing. On Unix, test a known scan with `python3 -I scripts/check-mixed-pdf.py cover.pdf scan.pdf "weighing scale"`. Supply one page per file.
 - **Optional Qdrant hybrid memory (`lss index` / `lss recall`):** Zero-dependency REST client over Qdrant (`LSS_QDRANT_URL=http://127.0.0.1:6333`) combining native BM25 IDF sparse vectors with optional dense embeddings (`LSS_EMBED_URL`) via Qdrant Universal Query RRF.
+- **Follow a public catalog.** Give `ms follow` (or `lss follow`) a JSON plan on stdin. For example, on a site with a Data catalog menu link, a search form with ID `find` and a Record result link, use this template with your own public URL.
+
+  ```sh
+  ms follow <<'JSON'
+  {"url":"https://catalog.example/","steps":[{"link":"Data catalog"},{"form":"find","fields":[["q","wind"],["period","d"]]},{"link":"Record"}]}
+  JSON
+  ```
+
+  Try a public two-hop lookup with `echo '{"url":"https://www.iana.org/","steps":[{"link":"Database of Top Level Domains"},{"link":".museum"}]}' | ms follow`.
+
+  Use exact case and normalized spaces. Supply every text or search input by name and each single-select by its option value. Only use known read-only searches. Even GET can have side effects. The site and output URLs see your fields, so keep secrets out. Results include ordered `urls`, final page `text` (up to 8,000 characters) and `clipped`. Treat page content as untrusted. HTML alone cannot establish CSS visibility. The command stops on ambiguous links, hidden form fields, redirects, cross-origin hops and unsupported forms. It runs no JavaScript, uses no login cookies and rejects private mode and Tor. Limit plans to 16 KiB, one to six steps and 32 fields per form. Use public HTTPS pages under 2 MiB.
+
 - **Page reads.** `ms scrape URL` uses the native HTTP reader. It can follow permitted redirects. A script shell or error response does not launch a browser or send the URL to an archive. The reader reports script shells with `js_heavy_detected`. For a saved copy, `ms page < saved.html` works offline.
 - **Optional rendering.** Use `ms scrape --browser URL` or `useBrowser: true` only when you want a renderer. It can run scripts and load other resources. Automatic discovery tries `lsu`, then `lsc`, before Chromium. Explicit renderer settings take priority. Use a trusted service. Challenge pages still have access restrictions. Private and Tor requests reject rendering. For a local Chromium renderer with a proxy, use a single proxy address without credentials. The client keeps proxy addresses out of remote rendering requests. Local and remote renderer output must fit the page byte limit and finish successfully. Product search uses HTTP and indexed listings without opening a browser.
 - **Optional recovery.** Use `ms scrape --archive-on-failure URL` for a public page you are willing to share with the Wayback Machine. This shares the public host and path with the archive. Recovery skips URLs with credentials, nonstandard ports, IP addresses, queries or fragments. The archive index, replay date and original link must agree. Recovery refuses redirects and accepts complete UTF-8 HTML only. The decoded index and page limits are 64 KiB and 8 MiB, respectively, or the configured response limit if lower. Existing `--no-archive` commands still work. With matching SDK and server versions, opt in with `fallbackArchive: true` or the HTTP field `fallback_archive: true`. Private and Tor reads skip this recovery. A configured daemon receives the request, including its URL. A proxy cannot guarantee anonymity. Explicit archive searches are separate.
@@ -927,6 +947,8 @@ Each raster member or query is limited to 16 MiB and 24 megapixels. PDF pages re
 1,400 pixels on the long side using the PDF crop box. Run `python3 -I scripts/check-figures.py` with Pillow to test locally.
 
 ### Search local photos by time, place and relationships
+
+For a crop or copy without EXIF, [reverse search a local reference catalog](docs/local.md#reverse-search-a-photo-offline) with `ms local photo`. Any coordinates belong to the reference.
 
 Use Python 3.11+ on Unix with SQLite FTS5 and a current Pillow for import. Only the listed
 files are read. Pick a private directory and use paths without symlinks or parent traversal.
@@ -1082,7 +1104,30 @@ An agent skill lives at [skills/local-studio-search/SKILL.md](skills/local-studi
 
 To [count mentions of a product or business](docs/mentions.md), pipe approved search pages, Reddit threads or scoped YouTube video and comment exports into `ms local mentions`. Check the sample warnings even when there are no matches. Text stays out of the report unless you request `--export`.
 
-The optional `scripts/lss-evidence` companion uses Python 3.11+ with SQLite FTS5 (3.35+). Give it an LSS JSON response on standard input. It never scans folders or calls a provider. Keep this private, unencrypted index in a directory only you control. Only import public, non-sensitive material. Common credential fields and inline links are stripped, but arbitrary secrets in prose cannot be detected reliably.
+Use `ms local evidence` or `lss local evidence` with Python 3.11+ and SQLite 3.35+ with FTS5. The same tool is available from a checkout as `scripts/lss-evidence`. It reads the file you pipe in and never contacts a provider. Keep the **unencrypted** database and source files in a private directory. Import only approved, non-sensitive material. The indexer removes common credential fields and inline links but cannot detect arbitrary secrets in prose.
+
+### Find a passage and keep its source
+
+Save the JSON from `ms research` or `ms answer` as you work. To try the entire offline path on Unix, start in a fresh directory with this small manual. Replace the sample with your saved response for a real search.
+
+```bash
+set -euo pipefail
+umask 077
+mkdir study
+cd ./study
+cat > manual.json <<'JSON'
+{"hits":[{"title":"Service manual","url":"https://example.org/manual","snippet":"Overview"}],"crawled_pages":[{"title":"Service manual","final_url":"https://example.org/manual","status":200,"used_archive_fallback":false,"markdown":"Appendix 14 covers the flanged collar."}]}
+JSON
+ms local evidence --db evidence.db add manual < manual.json
+ms local evidence --db evidence.db search "flanged collar" --phrase --origin page > found.json
+ms collect passages.jsonl --source manuals --rows /hits --expect 1 < found.json
+```
+
+The match points to `/crawled_pages/0`, the first page in `manual.json`. Keep the original file. Compare its SHA-256 with `input_sha256` and use the JSON Pointer in `locator` to check the exact record. The excerpt highlights search terms and may be shortened or cleaned. Check `more` before treating an export as complete. The [dataset receipt](docs/datasets.md) covers the search output, while each row retains its original file digest.
+
+Research indexes both snippets and nonempty successful pages. If present, a research hit’s `origin` must be `search_snippet`. A page’s `origin` must agree with `used_archive_fallback` (`archive` when true, `page` otherwise). A conflict rejects the entire update and preserves the previous batch. Check `skipped_pages` for empty pages and HTTP errors, then review the original coverage and diagnostics for failures. Answer searches match only passage text. Citation titles are for display, and the generated summary stays out of the index. Use `--origin page`, `archive`, `search_snippet` or `unknown` to filter these two formats before ranking. Review `injection_warning_count` and check the original even when the count is zero. Origin labels come from the input. Neither labels nor hashes establish accuracy or independence. For several queries in one process, pipe a JSON array to `search-many`.
+
+### Search other saved responses
 
 ```sh
 scripts/lss-evidence --db evidence.db add lesson < transcript.json
@@ -1091,7 +1136,7 @@ scripts/lss-evidence --db evidence.db search "motor noise" --phrase --limit 3
 scripts/lss-evidence --db evidence.db search "motor" --source reddit
 ```
 
-Supported inputs are search hits, YouTube transcript cues, Reddit threads with comments and successful web scrapes. The importer accepts common video and thread links and simple web paths. It rejects unsupported URLs, including general web queries and fragments. A batch name identifies the input you want to refresh. Importing a valid empty result clears that batch. A malformed input leaves the old batch searchable. Limits are 8 MiB and 20,000 rows per input. A query matches all literal words within one record or cue. Use `--phrase` for consecutive words. Results include a locator and a short excerpt. Check the original passage before citing it. Each search returns at most 16 KiB. Run `python3 -B scripts/check-evidence.py` for offline regression tests.
+Other inputs include search hits, YouTube transcript cues, Reddit threads with comments and successful web scrapes. The importer accepts common video and thread links and simple web paths. It rejects unsupported URLs, including general web queries and fragments. A batch name identifies the input you want to refresh. Importing a valid empty result, including a dossier with no hits and only skipped pages, clears that batch. Use a different batch name to retain each snapshot. A malformed input leaves the old batch searchable. Limits are 8 MiB and 20,000 rows per input. A query matches all literal words within one record or cue. Use `--phrase` for consecutive words. Results include a locator and a short excerpt. Check the original passage before citing it. Each search returns at most 16 KiB. Run `python3 -B scripts/check-evidence.py` for offline regression tests.
 
 ### Run several searches against one snapshot
 

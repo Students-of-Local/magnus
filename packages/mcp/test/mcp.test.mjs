@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
+import { inspect, isDeepStrictEqual } from "node:util";
 import http from "node:http";
 import { readFileSync, mkdtempSync, rmSync, writeFileSync, readdirSync, mkdirSync, symlinkSync, chmodSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { constants, tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -1852,9 +1854,9 @@ start = pathlib.Path("local.rs").read_text("utf8").split('const START: &str = r#
 # Windows receives the full concatenated program, including the per-tool prelude.
 def with_prelude(name):
     return pathlib.Path(f"local/{name}.py").read_text("utf8") + "\\n" + source
-programs = {"table": with_prelude("table_dates"), "dataset": with_prelude("collect"), "coverage": source}
+programs = {"table": with_prelude("table_dates"), "dataset": with_prelude("collect"), "coverage": with_prelude("coverage")}
 for tool, program in programs.items():
-    args = ["python3", "-I", "-c", start, program, tool, "--help"]
+    args = ["python3"] + (["-B"] if tool == "coverage" else []) + ["-I", "-c", start, program, tool, "--help"]
     windows = [arg.replace("\\n", "\\r\\n") for arg in args]
     assert len(subprocess.list2cmdline(windows).encode("utf-16-le")) // 2 + 1 <= 32000, tool
 sys.argv = ["lss local table"]
@@ -2128,6 +2130,8 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   const gaps = check(opts,[a,b,c,c],1);
   assert.deepEqual(gaps.duplicate_examples,[[1,3],[1,4]]);
   assert.deepEqual(gaps.required_missing,[2,0]);
+  assert.deepEqual(gaps.required_missing_examples,[[3,4],[]]);
+  assert.deepEqual(check(opts,[a,b],0).required_missing_examples,[[],[]]);
   assert.equal(gaps.duplicate_rows,2);
   for(const field of ["identity","group"]) {
     assert.equal(gaps[field].cross_split,1);
@@ -2145,12 +2149,94 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   assert.equal(bad.identity.missing,1);
   assert.equal(bad.group.missing,1);
   const key = {identity:"/id"};
+  assert.match(check({},[{id:1}],2).error,/ms local coverage -- --help/);
+  const help = spawnSync(exe,["local","coverage","--","--help"],{cwd:root,encoding:"utf8",timeout:6000});
+  assert.equal(help.status,0);
+  assert.match(help.stdout,/required_missing_examples/);
+  assert.equal(check(key,[{id:1}],0).required_missing_examples,undefined);
+  const need = {...key,required:["/SENTINEL","/value"]};
+  const sparse = [0,false,null,[],{},"  ",null,null,"ok",null].map((value,i)=>
+    ({id:i+1,SENTINEL:i===2 ? null : "ok",value}));
+  const fieldGaps = check(need,sparse,1);
+  assert.deepEqual(fieldGaps.required_missing,[1,7]);
+  assert.deepEqual(fieldGaps.required_missing_examples,[[3],[3,4,5,6,7]]);
+  const allMissing = Array.from({length:8},(_,id)=>({id}));
+  assert.deepEqual(check(need,allMissing,1).required_missing,[8,8]);
+  check(need,allMissing.map(r=>JSON.stringify(r)).join("\n")+'\n{"SENTINEL":',2);
+  const manifestGaps = check({...need,manifest:{rows:2}},
+    [1,2,{id:1,value:false},{id:2,SENTINEL:"ok"}],1);
+  assert.deepEqual(manifestGaps.required_missing_examples,[[1],[2]]);
+  for(const [format,sep] of [["csv",","],["tsv","\t"]]) {
+    const data = 'id,SENTINEL,value\nA,"first\nrecord",\nB,,0\nC,,\n'.replaceAll(",",sep);
+    assert.deepEqual(check({...need,format},data,1).required_missing_examples,[[2,3],[1,3]]);
+  }
   check({...key,format:"csv"},'id,label\n"A","a\nb"\nB,c\n',0);
   check({...key,format:"tsv"},"id\tname\nA\tSENTINEL\nB\tok\n",0);
   for(const raw of ["","[]","null",'{"id":1,"id":2}', '{"id":1}\n{"SENTINEL":', '{"id":1}\n[]']) check(key,raw,2);
   for(const extra of [{expect:true},{bad:1},{identity:"~bad"},{required:["/x","/x"]},{split:"/s",splits:["x","x"]},
       {splits:["x"]},{identity:"/"+"x".repeat(8192)}]) check({...key,...extra},[{id:1}],2);
   check({...key,format:"csv"},"id,id\nA,B\n",2);
+  // Unique IDs can conceal repeated examples, even across evaluation splits.
+  const byContent = {...key, content:["/text","/items/0"], label:"/a~1b/~0", split:"/part"};
+  const sample = (id,answer,part) => ({id, text:"SENTINEL", items:[{a:0,b:false}],
+    "a/b":{"~":answer},part});
+  const examples = [sample(1,null,null),sample(2,0,"train"),sample(3,false,"test")];
+  examples[2].items[0] = {b:false,a:0};
+  assert.equal(check(key,examples,0).content,undefined);
+  const detected = check(byContent,examples,1);
+  assert.equal(detected.duplicate_rows,0);
+  assert.deepEqual(detected.content,{distinct:1,missing:0,duplicate_rows:2,duplicate_examples:[[1,2],[1,3]],
+    cross_split:1,cross_split_examples:[[2,3]],missing_labels:1,conflicting_labels:1,
+    conflicting_label_examples:[[2,3]]});
+  const repeated = check(byContent,[...examples,sample(4,1,"third"),sample(5,2,"fourth")],1);
+  assert.equal(repeated.content.conflicting_labels,1);
+  assert.equal(repeated.content.cross_split,1);
+  const separate = check(byContent,[sample(1,"A",null),sample(2,null,"train"),
+    sample(3,"B","train"),sample(4,"B","test")],1).content;
+  assert.deepEqual(separate.conflicting_label_examples,[[1,3]]);
+  assert.deepEqual(separate.cross_split_examples,[[2,4]]);
+  const single = sample(1,false,"train");
+  assert.equal(check(byContent,[single],0).content.distinct,1);
+  assert.equal(check(byContent,[sample(1," ","train")],1).content.missing_labels,1);
+  assert.equal(check(byContent,[{...single,items:[]}],1).content.missing,1);
+  const incomplete = check(byContent,[{}, {...single,text:null}, {...single,id:2,text:{}}],1).content;
+  assert.deepEqual([incomplete.missing,incomplete.missing_labels,incomplete.distinct],[3,1,0]);
+  const noID = check(byContent,[single,sample(null,0,"test")],1);
+  assert.equal(noID.identity.missing,1);
+  assert.equal(noID.content.conflicting_labels,1);
+  const fields = {...key,content:["/x","/y"]};
+  const unique = [["ab","c"],["a","bc"],[false,0],[0,false],["0",false],[[1,2],0],[[2,1],0]];
+  const distinct = check(fields,unique.map(([x,y],id)=>({x,y,id})),0).content;
+  assert.equal(distinct.distinct,unique.length);
+  assert.equal(distinct.conflicting_labels,undefined);
+  const repeatedGroups = Array.from({length:14},(_,i)=>({...sample(i,i>=7,i<7?"train":"test"),text:String(i%7)}));
+  const capped = check(byContent,repeatedGroups,1).content;
+  assert.equal(capped.duplicate_rows,7);
+  assert.equal(capped.conflicting_labels,7);
+  for(const k of ["duplicate_examples","cross_split_examples","conflicting_label_examples"])
+    assert.deepEqual(capped[k],[[1,8],[2,9],[3,10],[4,11],[5,12]]);
+  for(const format of ["csv","tsv"]) {
+    const table = "id,x,y,z\n1,SENTINEL,A,yes\n2,SENTINEL,A,no\n".replaceAll(",",format==="csv"?",":"\t");
+    assert.deepEqual(check({...fields,format,label:"/z"},table,1).content.conflicting_label_examples,[[1,2]]);
+  }
+  const manifestContent = check({...fields,manifest:{rows:2},label:"/z"},
+    [1,2,{id:1,x:"SENTINEL",y:1,z:[0]},{id:2,x:"SENTINEL",y:1,z:[0]}],1);
+  assert.equal(manifestContent.manifest.matched,2);
+  assert.equal(manifestContent.content.conflicting_labels,0);
+  assert.deepEqual(manifestContent.content.duplicate_examples,[[1,2]]);
+  const twelve = Array.from({length:12},(_,i)=>"/"+i);
+  check({...key,content:twelve},[{id:1,...twelve},{id:2,...twelve,11:"other"}],0);
+  const last = check(fields,[{id:1,x:"same",y:1},{id:2,x:"same",y:2},{id:3,x:"same",y:2}],1).content;
+  assert.equal(last.distinct,2);
+  assert.equal(last.duplicate_rows,1);
+  assert.deepEqual(last.duplicate_examples,[[2,3]]);
+  for(const content of [[],null,"/x",[""],["bad"],["/x~2"],[false],["/x","/x"],["/x/y","/x"],[...twelve,"/extra"]])
+    check({...key,content},[single],2);
+  for(const label of [null,false,"","x","/x","/y/0","/~2"])
+    check({...fields,label},[single],2);
+  check({...key,label:"/answer"},[single],2);
+  check({...key,content:["/x~1y/0"],label:"/x~1y"},[single],2);
+  check(fields,'{"id":1,"x":2,"y":3}\n{"id":2,"x":"SENTINEL","x":9}\n',2);
   // A distinct count alone cannot catch a substitution.
   const ids = {...key, expect:2, manifest:{rows:2}};
   assert.equal(check({...key,expect:2},[{id:1},{id:3}],0).manifest,undefined);
@@ -2372,8 +2458,257 @@ test("private save sends names only to the trusted loopback SOCKS listener", asy
   assert.deepEqual(names,["first.invalid","second.invalid","blocked.invalid","deny.invalid"]);
 });
 
+function fixtureFailure(label, error, signal, completion = false) {
+  let code;
+  try { code = error?.code; } catch { /* A thrown value need not be a Node error. */ }
+  const reason = typeof signal === "string" && Object.hasOwn(constants.signals, signal) ? signal
+    : typeof code === "string" && (Object.hasOwn(constants.errno, code) || (completion && code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER"))
+      ? code : "subprocess failed";
+  return new Error(`${label}: ${reason}`);
+}
+
+// Even execFile can throw before it has a child or a callback to report the failure.
+function launchFixture(label, launch) {
+  try {
+    return launch();
+  } catch (error) {
+    throw fixtureFailure(label, error);
+  }
+}
+
+// Synchronous children block Node's test timers. Give the child itself a deadline.
+function offlineFixture(label, command, args, options = {}) {
+  const result = launchFixture(label, () =>
+    childProcess.spawnSync(command, args, { timeout: 10000, ...options, killSignal: "SIGKILL" }));
+  if (result.error || result.signal) {
+    throw fixtureFailure(label, result.error, result.error ? undefined : result.signal);
+  }
+  return result;
+}
+
+// Node assertion diffs and JSON parse errors can include raw child output.
+function fixtureJson(label, { stdout, stderr }, forbidden, rejection = false) {
+  if (stderr.length || forbidden.test(stdout)) throw new Error(`${label}: unexpected output`);
+  let data;
+  try {
+    data = JSON.parse(stdout);
+  } catch {
+    throw new Error(`${label}: invalid JSON`);
+  }
+  if (rejection && (!data || Object.keys(data).length !== 1 || !Object.hasOwn(data, "error"))) {
+    throw new Error(`${label}: invalid rejection`);
+  }
+  return data;
+}
+
+// Keep the call site in the stack, but never attach either operand to a
+// failed assertion. Even valid JSON can contain unexpected private values.
+function fixtureAssertions(label) {
+  return {
+    ok: assert.ok,
+    rejects: async (pending, pattern) => {
+      try {
+        await pending;
+      } catch (error) {
+        if (error instanceof Error && typeof error.message === "string" && pattern.test(error.message)) return;
+      }
+      throw new Error(`${label}: unexpected outcome`);
+    },
+    equal: (value, expected, name = label) => assert.ok(Object.is(value, expected), name),
+    deepEqual: (value, expected) => assert.ok(isDeepStrictEqual(value, expected), label),
+    match: (value, pattern) => assert.ok(typeof value === "string" && pattern.test(value), label),
+  };
+}
+
+async function overflowFixture(label, command, args, input, timeout = 10000) {
+  return historyFixture(label, command, args, input, false, timeout);
+}
+
+async function historyFixture(label, command, args, input, ok, timeout = 10000) {
+  const bytes = Buffer.isBuffer(input) ? input : Buffer.from(input);
+  const boundary = 8 * 1024 * 1024 + 1;
+  const reply = await new Promise((resolve, reject) => {
+    let sent = false;
+    let failed = false;
+    const onExit = (err, stdout, stderr) => {
+      // Only execFile's deadline sends a signal from this parent. A
+      // self-terminated child has a signal but does not set killed.
+      if (err?.killed && err.signal === "SIGKILL" && err.code === null) {
+        reject(new Error(`${label}: ETIMEDOUT`));
+      } else if (err?.signal || err?.killed || typeof err?.code === "string") {
+        reject(fixtureFailure(label, err, err.signal, true));
+      } else if (ok ? err != null : err?.code !== 2) {
+        reject(new Error(`${label}: expected ${ok ? "success" : "rejection"}`));
+      } else if (!sent || failed) {
+        reject(new Error(`${label}: write failed`));
+      } else {
+        resolve({ stdout, stderr });
+      }
+    };
+    const child = launchFixture(label, () =>
+      childProcess.execFile(command, args, { timeout, killSignal: "SIGKILL" }, onExit));
+    if (!child.stdin) return; // A failed launch reports its code through the callback.
+    // The reader stops after limit + 1. Require that entire write to finish.
+    // Closing the remaining pipe can report different errors on Windows and
+    // Unix. Let the exit callback distinguish a timeout from a real rejection.
+    child.stdin.on("error", () => {
+      if (!sent) failed = true;
+    });
+    child.stdin.write(bytes.subarray(0, boundary), err => {
+      if (err) return;
+      sent = true;
+      child.stdin.end(bytes.subarray(boundary));
+    });
+  });
+  return fixtureJson(label, reply, /SENTINEL/, !ok);
+}
+
+test("offline fixture failures never include raw output", () => {
+  for (const [stdout, stderr, message] of [
+    ['{"error":"SENTINEL private"}', "", "unexpected output"],
+    ['{"error":"failed"}', "private", "unexpected output"],
+    ["private", "", "invalid JSON"],
+    ['{"private":"failed"}', "", "invalid rejection"],
+  ]) {
+    assert.throws(() => fixtureJson("history", { stdout, stderr }, /SENTINEL/, true),
+      { message: "history: " + message });
+  }
+});
+
+test("offline fixture comparisons suppress unexpected values in valid JSON", () => {
+  const config = fixtureJson("private config", {
+    stdout: '{"args":["unexpected"],"env":{"key":"unexpected"}}', stderr: "",
+  }, /SENTINEL/);
+  const check = fixtureAssertions("private config");
+  assert.throws(() => check.deepEqual(config.args, ["expected"]), { message: "private config" });
+  assert.throws(() => check.deepEqual(config.env, {}), { message: "private config" });
+  const history = fixtureJson("history", {
+    stdout: '{"sha256":"unexpected","safety_notice":"unexpected"}', stderr: "",
+  }, /SENTINEL/);
+  const fields = fixtureAssertions("history");
+  assert.throws(() => fields.equal(history.sha256, "expected"), { message: "history" });
+  for (const notice of [history.safety_notice, ["UNTRUSTED"]]) {
+    assert.throws(() => fields.match(notice, /UNTRUSTED/), { message: "history" });
+  }
+});
+
+test("private lookup rejection diagnostics withhold the original error", async () => {
+  const check = fixtureAssertions("private config");
+  const expected = /Private search failed/;
+  await check.rejects(Promise.reject(new Error("Private search failed")), expected);
+  for (const probe of [() => Promise.resolve("PRIVATE details"), () => Promise.reject(new Error("unexpected PRIVATE details"))]) {
+    await assert.rejects(check.rejects(probe(), expected), { message: "private config: unexpected outcome" });
+  }
+});
+
+test("offline fixture launch exceptions fail immediately without reflecting input", async t => {
+  const marker = "injected-private-launch-data";
+  let failure;
+  const fail = () => { throw failure; };
+  t.mock.method(childProcess, "spawnSync", fail);
+  t.mock.method(childProcess, "execFile", fail);
+  for (const [thrown, code] of [
+    [Object.assign(new Error(marker), { code: "ENOENT" }), "ENOENT"],
+    [Object.assign(new Error(marker), { code: marker }), "subprocess failed"],
+    [Object.assign(new Error(marker), { code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER" }), "subprocess failed"],
+    [marker, "subprocess failed"],
+    [{ get code() { throw marker; } }, "subprocess failed"],
+  ]) {
+    failure = thrown;
+    for (const run of [
+      () => offlineFixture("launch probe", marker, [marker]),
+      () => overflowFixture("launch probe", marker, [marker], marker),
+    ]) {
+      const message = await Promise.race([
+        Promise.resolve().then(run).then(() => undefined, error => error?.message),
+        new Promise(resolve => setImmediate(resolve)),
+      ]);
+      assert.ok(message === "launch probe: " + code, "unexpected launch diagnostic or delay");
+    }
+  }
+});
+
+test("offline fixture reports an output limit only after launch", async () => {
+  await assert.rejects(overflowFixture("output probe", process.execPath,
+    ["-e", 'process.stdout.write("x".repeat(2 * 1024 * 1024))'], ""),
+    { message: "output probe: ERR_CHILD_PROCESS_STDIO_MAXBUFFER" });
+});
+
+test("offline fixture spawn errors are distinct from deadline expiration", async () => {
+  const root = mkdtempSync(path.join(tmpdir(), "lss-no-reader-"));
+  try {
+    await assert.rejects(overflowFixture("missing reader", path.join(root, "absent"), [], ""), {
+      message: "missing reader: ENOENT",
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("offline fixture early signals are distinct from deadline expiration", { skip: process.platform === "win32" }, async () => {
+  await assert.rejects(overflowFixture("early signal", process.execPath,
+    ["-e", 'process.kill(process.pid, "SIGKILL")'], ""), { message: "early signal: SIGKILL" });
+});
+
+function checkRecovery(result) {
+  const check = fixtureAssertions("recovery probe");
+  check.equal(result.status, 0);
+  check.equal(result.stdout, "ok");
+}
+
+test("offline fixture recovery withholds unexpected stdout", () => {
+  const marker = "unexpected-private-stdout";
+  let clean = false;
+  try {
+    checkRecovery({ status: 0, stdout: "ok " + marker });
+  } catch (error) {
+    clean = error.message === "recovery probe" && error.actual === false && error.expected === true
+      && !inspect(error, { showHidden: true, depth: null }).includes(marker);
+  }
+  assert.ok(clean, "unexpected recovery diagnostic");
+});
+
+test("offline fixture deadlines stop blocked pipes and leave the next command usable", async t => {
+  const probe = t.mock.method(childProcess, "spawnSync");
+  // This independent child timer also ends the test if the parent deadline regresses.
+  const stalled = `
+    process.on("SIGTERM", () => {});
+    process.stderr.write("PRIVATE fixture output");
+    setTimeout(() => process.exit(2), 4000);
+  `;
+  assert.throws(
+    () => offlineFixture("history timeout probe", process.execPath, ["-e", stalled],
+      { input: Buffer.alloc(9 * 1024 * 1024, 42), timeout: 250 }),
+    { message: "history timeout probe: ETIMEDOUT" },
+  );
+  const asyncProbe = t.mock.method(childProcess, "execFile");
+  await assert.rejects(
+    overflowFixture("overflow probe", process.execPath, ["-e", stalled], Buffer.alloc(9 * 1024 * 1024), 250),
+    { message: "overflow probe: ETIMEDOUT" },
+  );
+  assert.equal(asyncProbe.mock.calls[0].arguments[2].timeout, 250);
+  assert.equal(asyncProbe.mock.calls[0].arguments[2].killSignal, "SIGKILL");
+  const reply = 'process.stdout.write(JSON.stringify({error:"expected"}));';
+  await assert.rejects(
+    overflowFixture("wrong status", process.execPath, ["-e", reply], ""),
+    { message: "wrong status: expected rejection" },
+  );
+  assert.equal(asyncProbe.mock.calls[1].arguments[2].timeout, 10000);
+  await overflowFixture("early reader", process.execPath, ["-e", reply + "process.exitCode=2"], "");
+  await assert.rejects(
+    overflowFixture("short reader", process.execPath, ["-e", reply + "process.exitCode=2"], Buffer.alloc(9 * 1024 * 1024)),
+    { message: "short reader: write failed" },
+  );
+  const next = offlineFixture("recovery probe", process.execPath, ["-e", "process.stdout.write('ok')"], { encoding: "utf8" });
+  checkRecovery(next);
+  const [blocked, recovered] = probe.mock.calls;
+  assert.equal(recovered.arguments[2].timeout, 10000);
+  assert.equal(blocked.arguments[2].killSignal, "SIGKILL");
+  if (process.platform !== "win32") assert.equal(blocked.result.signal, "SIGKILL");
+});
+
 test("private profile accepts only piped queries and never falls back to the daemon", { skip: process.platform === "win32" }, async () => {
-  const { execFileSync, spawnSync } = await import("node:child_process");
+  const assert = fixtureAssertions("private config");
   const { privateLookup } = await import("../dist/private.js");
   const dir = mkdtempSync(path.join(tmpdir(), "private-profile-"));
   const binary = path.join(dir, "fixture");
@@ -2384,11 +2719,13 @@ test("private profile accepts only piped queries and never falls back to the dae
     await new Promise(resolve => daemon.listen(0, "127.0.0.1", resolve));
     const env = { ...process.env, LSS_BIN: binary, LSS_PRIVATE_TOR_PORT: "9150", LSS_CONFIG: "SENTINEL",
       LSS_SERVER_TOKEN: "SENTINEL", LSS_SERVER_URL: "http://127.0.0.1:" + daemon.address().port };
-    const config = JSON.parse(execFileSync(process.execPath, [cliEntry, "--private-search", "--print-config"], {env}));
+    const printed = offlineFixture("private config", process.execPath, [cliEntry, "--private-search", "--print-config"], { env });
+    assert.equal(printed.status, 0);
+    const config = fixtureJson("private config", printed, /SENTINEL/);
     const entry = config.mcpServers["local-studio-search"];
     assert.deepEqual(entry.args, [cliEntry, "--private-search"]);
     assert.deepEqual(entry.env, { LSS_BIN: binary, LSS_PRIVATE_TOR_PORT: "9150" });
-    assert.equal(spawnSync(process.execPath, [...entry.args, "--compact", "--print-config"]).status, 1);
+    assert.equal(offlineFixture("private options", process.execPath, [...entry.args, "--compact", "--print-config"]).status, 1);
     writeFileSync(binary, `#!${process.execPath}
 const q = require("node:fs").readFileSync(0, "utf8");
 require("node:fs").appendFileSync(process.argv[1]+".calls", "x");
@@ -2409,7 +2746,7 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
     for (const args of [{query:"SENTINEL"}, {query:"huge"}, {query:"SENTINEL",source:"SENTINEL"}]) {
       const r = await call(args);
       assert.ok(r.isError);
-      assert.doesNotMatch(JSON.stringify(r), /SENTINEL/);
+      assert.ok(!JSON.stringify(r).includes("SENTINEL"), "private reply echoed input");
     }
     await assert.rejects(privateLookup(binary, {query:"hang"}, 250), /Private search failed/);
     const count = () => readFileSync(binary + ".calls", "utf8").length;
@@ -2417,7 +2754,7 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
     for (const extra of [{kind:"onion"},{sources:["news"]}]) {
       const denied = await call({query:"SENTINEL 雪🐾", ...extra});
       assert.ok(denied.isError);
-      assert.doesNotMatch(JSON.stringify(denied), /SENTINEL/);
+      assert.ok(!JSON.stringify(denied).includes("SENTINEL"), "private reply echoed input");
     }
     assert.ok((await call({query:"\ud800"})).isError);
     assert.equal(count(), before);
@@ -2450,7 +2787,7 @@ else if (q !== "SENTINEL 雪🐾" || process.argv.slice(2).join(" ") !== "privat
 });
 
 test("offline mentions verifies scopes before exporting any text", async t => {
-  const {spawnSync} = await import("node:child_process");
+  const assert = fixtureAssertions("mentions");
   const {copyFileSync} = await import("node:fs");
   const root = mkdtempSync(path.join(tmpdir(),"mentions-"));
   t.after(() => rmSync(root,{recursive:true,force:true}));
@@ -2467,14 +2804,11 @@ test("offline mentions verifies scopes before exporting any text", async t => {
   const query = {phrases:["C++","Café","A & B","Atlas Studio"]};
   const run = (pages, code=0, flags=["--export"], config=query) => {
     const input = [config,...pages].map(page=>typeof page==="string"?page:JSON.stringify(page)).join("\n");
-    const r = spawnSync(exe,["local","mentions",...flags],{cwd:root,input,encoding:"utf8",timeout:8000,
+    const r = offlineFixture("mentions", exe,["local","mentions",...flags],{cwd:root,input,encoding:"utf8",timeout:8000,
       env,maxBuffer:3*1024*1024});
-    assert.equal(r.status,code,r.error?.message ?? r.stdout.slice(0,200));
-    assert.equal(r.stderr,"");
-    assert.doesNotMatch(r.stdout,/sentinel|https?:|traceback/i);
-    const result = JSON.parse(r.stdout);
-    if (code===2) assert.deepEqual(Object.keys(result),["error"]);
-    else assert.equal(result.sample,true);
+    assert.equal(r.status, code, "mentions");
+    const result = fixtureJson("mentions", r, /sentinel|https?:|traceback/i, code === 2);
+    if (code !== 2) assert.equal(result.sample,true);
     return result;
   };
   const v="abcdefghijk", other="ABCDEFGHIJK", scope={videoId:v,textFormat:"plainText"};
@@ -2582,19 +2916,39 @@ test("offline mentions verifies scopes before exporting any text", async t => {
   assert.deepEqual(readdirSync(root),[binary]);
 });
 
+test("private offline preservation survives source loss and storage failures", {skip: process.platform === "win32"}, async () => {
+  const result = offlineFixture("preservation", "python3",
+    ["-IB", path.resolve(here, "../../../scripts/test-preserve.py"), resolveLssBinary()], { timeout: 120000 });
+  assert.equal(result.status, 0, "preservation suite");
+});
+
 test("pinned local history distinguishes observations, claims and people", async t => {
-  const {spawnSync} = await import("node:child_process");
+  const assert = fixtureAssertions("history");
+  const sync = childProcess.spawnSync;
+  const oversized = (args, options) => {
+    const { input } = (Array.isArray(args) ? options : args) ?? {};
+    return input != null && Buffer.byteLength(input) > 128 * 1024;
+  };
+  // spawnSync accepts both (command, options) and (command, args, options).
+  for (const args of [[], [[]]]) {
+    assert.equal(oversized(...args, { input: Buffer.alloc(128 * 1024) }), false);
+    assert.equal(oversized(...args, { input: Buffer.alloc(128 * 1024 + 1) }), true);
+  }
+  t.mock.method(childProcess, "spawnSync", (...call) => {
+    if (oversized(call[1], call[2])) throw new Error("large history input requires asynchronous delivery");
+    return sync(...call);
+  });
   const {createHash} = await import("node:crypto");
   const sha = input => createHash("sha256").update(input).digest("hex");
   const run = (input, ok = true, pin = sha(input)) => {
-    const p = spawnSync(resolveLssBinary(),["local","provenance","--history",pin],{input,encoding:"utf8"});
-    assert.equal(p.status,ok ? 0 : 2,p.stdout.slice(0,120));
-    assert.doesNotMatch(p.stdout + p.stderr,/SENTINEL/);
-    const result = JSON.parse(p.stdout);
-    if (!ok) assert.deepEqual(Object.keys(result),["error"]);
-    else {
-      assert.equal(result.sha256,sha(input));
-      assert.match(result.safety_notice,/UNTRUSTED/);
+    const label = `history (${Buffer.byteLength(input)} bytes)`;
+    const p = offlineFixture(label, resolveLssBinary(), ["local","provenance","--history",pin], {input,encoding:"utf8"});
+    assert.equal(p.status, ok ? 0 : 2, label);
+    const result = fixtureJson(label, p, /SENTINEL/, !ok);
+    if (ok) {
+      const fields = fixtureAssertions(label);
+      fields.equal(result.sha256, sha(input));
+      fields.match(result.safety_notice, /UNTRUSTED/);
     }
     return result;
   };
@@ -2651,15 +3005,33 @@ test("pinned local history distinguishes observations, claims and people", async
   }
   run(lines([first]).replace('"name":"J. Reed"','"name":"SENTINEL","name":"J. Reed"'),false);
   run(lines([obs(first.seen,{name:"SENTINEL","@type":"Unknown"})]));
-  run(lines([obs(first.seen,{...article,headline:"SENTINEL".repeat(17000)})]),false);
+  // Keep large stdin writes out of spawnSync, including the 136,580-byte rejection.
+  const largeHistory = async (input, ok) => {
+    const pin = sha(input);
+    const result = await historyFixture(
+      `history (${Buffer.byteLength(input)} bytes)`, resolveLssBinary(),
+      ["local", "provenance", "--history", pin], input, ok,
+    );
+    if (ok) {
+      assert.equal(result.sha256, pin);
+      assert.match(result.safety_notice, /UNTRUSTED/);
+    }
+    return result;
+  };
+  await largeHistory(lines([obs(first.seen,{...article,headline:"SENTINEL".repeat(17000)})]), false);
   const large = Array.from({length:9},(_,i)=>{
     const row = obs("2020-01-0"+(i+1)+"T00:00:00Z",article);
     const s = lines([row]);
     return s.replace("SENTINEL","x".repeat(1024*1024 - s.length + 8));
   });
-  run(large.slice(0,8).join(""));
-  run(large.join(""),false);
-  run(" "+large.slice(0,8).join(""),false);
+  const exact = large.slice(0,8).join("");
+  await largeHistory(exact, true);
+  // The reader stops at 8 MiB + 1. With a longer pipe, a write can still
+  // be pending when it exits. Observe the CLI exit separately from the writer.
+  const overflow = large.join("");
+  const label = `history (${Buffer.byteLength(overflow)} bytes)`;
+  await overflowFixture(label, resolveLssBinary(), ["local", "provenance", "--history", sha(overflow)], overflow);
+  await largeHistory(" " + exact, false);
   const rows = Array.from({length:129},(_,i)=>obs(new Date(1000*i).toISOString().replace(".000",""),{}));
   run(lines(rows.slice(0,128)));
   run(lines(rows),false);
@@ -2667,7 +3039,7 @@ test("pinned local history distinguishes observations, claims and people", async
     dateModified:["2020-02-02"],author:Array(129).fill({...person,name:["Name"],birthDate:["1901"],
       alumniOf:[{name:["School"]}]})},"x".repeat(1<<20));
   many.page.json_ld.push(...Array(513).fill({}));
-  const full = run(lines([many]));
+  const full = await largeHistory(lines([many]), true);
   const record = full.pages[url][0];
   assert.equal(record.skipped,514);
   const byline = record.claims[0];
@@ -2681,7 +3053,7 @@ test("pinned local history distinguishes observations, claims and people", async
 });
 
 test("verified copy never replaces a destination or publishes mismatched input", {skip:process.platform==="win32"}, async t => {
-  const {spawnSync} = await import("node:child_process");
+  const assert = fixtureAssertions("verified copy");
   const {createHash} = await import("node:crypto");
   const {statSync,realpathSync} = await import("node:fs");
   const dir = realpathSync(mkdtempSync(path.join(tmpdir(),"verified-")));
@@ -2690,10 +3062,10 @@ test("verified copy never replaces a destination or publishes mismatched input",
   const sha = createHash("sha256").update(raw).digest("hex");
   const file = path.join(dir,"raw");
   const copy = (dest,input,ok = false) => {
-    const p = spawnSync(resolveLssBinary(),["local","provenance","--copy",sha,dest],{input,encoding:"utf8"});
-    assert.equal(p.status,ok ? 0 : 2,p.stdout);
-    if (ok) assert.equal(JSON.parse(p.stdout).bytes,raw.length);
-    else assert.deepEqual(Object.keys(JSON.parse(p.stdout)),["error"]);
+    const p = offlineFixture("verified copy", resolveLssBinary(),["local","provenance","--copy",sha,dest],{input,encoding:"utf8"});
+    assert.equal(p.status, ok ? 0 : 2, "verified copy");
+    const result = fixtureJson("verified copy", p, /SENTINEL/, !ok);
+    if (ok) assert.equal(result.bytes, raw.length);
   };
   copy(file,"other");
   assert.deepEqual(readdirSync(dir),[]);
@@ -2713,7 +3085,7 @@ test("verified copy never replaces a destination or publishes mismatched input",
 });
 
 test("offline provenance separates platform hints, publisher claims and package declarations", { skip: process.platform === "win32" }, async t => {
-  const { spawnSync } = await import("node:child_process");
+  const assert = fixtureAssertions("site provenance");
   const dir = mkdtempSync(path.join(tmpdir(), "site-audit-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const audit = path.join(dir, "audit");
@@ -2731,18 +3103,15 @@ exec(start)
 ' "$@"
 `, { mode: 0o700 });
   const env = { ...process.env, AUDIT_PYTHON: process.env.LSS_LOCAL_PYTHON || "python3", LSS_LOCAL_PYTHON: audit };
-  assert.equal(spawnSync(audit, ["-I", "-c", "import socket; socket.socket()"], { env }).status, 67);
+  assert.equal(offlineFixture("socket control", audit, ["-I", "-c", "import socket; socket.socket()"], { env }).status, 67);
   const run = (obj, ok = true) => {
     const input = typeof obj === "string" ? obj : JSON.stringify(obj);
-    const p = spawnSync(resolveLssBinary(), ["local", "provenance"], { input, env, encoding: "utf8", timeout: 5000 });
+    const p = offlineFixture("site provenance", resolveLssBinary(), ["local", "provenance"], { input, env, encoding: "utf8", timeout: 5000 });
     assert.equal(p.signal, null);
     assert.equal(p.status, ok ? 0 : 2);
-    assert.equal(p.stderr, "");
     assert.ok(Buffer.byteLength(p.stdout) <= 32768);
-    assert.doesNotMatch(p.stdout, /PRIVATE|https?:|script>/i);
-    const report = JSON.parse(p.stdout);
+    const report = fixtureJson("site provenance", p, /PRIVATE|https?:|script>/i, !ok);
     if (ok) assert.match(report.safety_notice, /UNTRUSTED/);
-    else assert.deepEqual(Object.keys(report), ["error"]);
     return report;
   };
   const org = (name, sameAs = []) => ({ publisher: { name, sameAs, parentOrganization: { name: "Foundation" } } });
@@ -2803,20 +3172,17 @@ exec(start)
 });
 
 test("offline audit locates possible disclosures without repeating any input", { skip: process.platform === "win32" }, async t => {
-  const { spawnSync } = await import("node:child_process");
+  const assert = fixtureAssertions("audit");
   const dir = mkdtempSync(path.join(tmpdir(), "audit-"));
   t.after(() => rmSync(dir, {recursive:true, force:true}));
   const binary = resolveLssBinary();
   function run(input, args = [], fail = false) {
-    const p = spawnSync(binary, ["local", "audit", ...args], {
+    const p = offlineFixture("audit", binary, ["local", "audit", ...args], {
       input, encoding:"utf8", cwd:dir, env:{PATH:process.env.PATH, HOME:dir}, timeout:10000,
     });
     assert.equal(p.status,fail ? 2 : 0);
-    assert.equal(p.stderr,"");
-    assert.doesNotMatch(p.stdout,/CANARY|private-value|PRIVATE KEY|secret\.example|raw_field|query_data/);
     assert.ok(Buffer.byteLength(p.stdout) < 16384);
-    const out = JSON.parse(p.stdout);
-    if (fail) assert.deepEqual(Object.keys(out), ["error"]);
+    const out = fixtureJson("audit", p, /CANARY|private-value|PRIVATE KEY|secret\.example|raw_field|query_data/, fail);
     assert.deepEqual(readdirSync(dir),[]);
     return out;
   }
@@ -2858,19 +3224,17 @@ test("offline audit locates possible disclosures without repeating any input", {
 });
 
 test("offline traces search reviewed exports without exposing raw events", { skip: process.platform === "win32" }, async t => {
-  const { spawnSync } = await import("node:child_process");
+  const assert = fixtureAssertions("traces");
   const { chmodSync, existsSync, linkSync, statSync, symlinkSync, unlinkSync } = await import("node:fs");
   const binaryPath = resolveLssBinary();
   const dir = mkdtempSync(path.join(tmpdir(), "traces-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const db = path.join(dir, "PRIVATE ?#.db");
   function run(op, input, fail = false, file = db) {
-    const p = spawnSync(binaryPath, ["local", "traces", op, file], { input, encoding: "utf8", timeout: 10000 });
-    assert.equal(p.status, fail ? 2 : 0, p.stdout);
-    assert.equal(p.stderr, "");
-    assert.doesNotMatch(p.stdout, /PRIVATE|CANARY/);
+    const p = offlineFixture("traces", binaryPath, ["local", "traces", op, file], { input, encoding: "utf8", timeout: 10000 });
+    assert.equal(p.status, fail ? 2 : 0, "traces");
     assert.ok(Buffer.byteLength(p.stdout) <= 16384);
-    const data = JSON.parse(p.stdout);
+    const data = fixtureJson("traces", p, /PRIVATE|CANARY/);
     assert.equal(!!data.error, fail);
     return data;
   }

@@ -1,4 +1,5 @@
 pub mod browser;
+pub mod follow;
 pub mod markdown;
 mod recovery;
 

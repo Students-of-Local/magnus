@@ -78,6 +78,8 @@ enum Commands {
     Bytes(bytes::Args),
     /// Read static UTF-8 HTML from stdin offline. No browser, scripts or network access.
     Page(page::Args),
+    /// Follow public HTML links and GET search forms from a JSON plan on stdin.
+    Follow,
     /// Collect JSON, JSONL, CSV or TSV from stdin into a private JSONL dataset. See docs/datasets.md.
     #[command(disable_help_flag = true)]
     Collect {
@@ -1290,6 +1292,10 @@ async fn run(cli: Cli) -> Result<()> {
     }
 
     match cli.command {
+        Commands::Follow => {
+            let result = lss_core::crawl::follow::run(&cfg.network, std::io::stdin()).await?;
+            println!("{result}");
+        }
         Commands::CheckSource
         | Commands::KeyHelp { .. }
         | Commands::SiteRoute

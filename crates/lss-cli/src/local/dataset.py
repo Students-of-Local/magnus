@@ -52,7 +52,11 @@ def arguments():
     p.add_argument("output", help="new JSONL file in a trusted directory with mode 0700")
     p.add_argument("--source", required=True, help="short source label, no secrets")
     p.add_argument("--license", help="reported license label, unverified")
-    p.add_argument("--format", choices=("json", "jsonl", "csv", "tsv"), default="json")
+    formats = ("json", "jsonl", "csv", "tsv")
+    if "inventory" in globals():
+        formats += ("text",)
+        link_options(p)
+    p.add_argument("--format", choices=formats, default="json")
     p.add_argument("--rows", type=pointer, help="array pointer per JSON document, e.g. /hits")
     p.add_argument("--field", action="append", default=[], help="required projection, e.g. title=/title/0")
     p.add_argument("--expect", type=int, help="expected number of input records before deduplication")
@@ -100,16 +104,16 @@ class Input:
         self.total = self.size = 0
         self.partial = False
 
-    def decode(self, raw, limit):
+    def decode(self, raw, limit, bom=True):
         self.total += len(raw)
         self.size += len(raw)
         require(self.total <= 1024 * MIB and self.size <= limit, "Input or record too large. Split the source.")
         self.digest.update(raw)
-        return raw.decode("utf-8-sig" if self.total == len(raw) else "utf-8")
+        return raw.decode("utf-8-sig" if bom and self.total == len(raw) else "utf-8")
 
-    def lines(self):
+    def lines(self, bom=True):
         while raw := sys.stdin.buffer.readline(MIB + 1):
-            yield self.decode(raw, MIB)
+            yield self.decode(raw, MIB, bom)
 
     def table_lines(self, delimiter):
         # csv.reader(strict=True) accepts stray quotes inside unquoted cells.
@@ -156,6 +160,9 @@ class Input:
                 self.partial |= incomplete(doc)
             elif isinstance(doc, list):
                 self.partial |= any(incomplete(item) for item in doc if isinstance(item, dict))
+            if getattr(args, "links", False):
+                yield doc
+                continue
             if args.rows:
                 doc = select(doc, args.rows)
                 require(isinstance(doc, list), "Row path must select an array.")
@@ -401,6 +408,11 @@ COVERAGE_HELP = """Pipe a JSON line followed by JSONL objects, CSV or TSV.
 {"identity":"/id","split":"/split","group":"/series","required":["/label"]}
 Use format "csv" or "tsv" for a table with a header. Add expect for distinct
 identities, splits for expected partition names, source_partial for a receipt.
+For each required field, required_missing counts all gaps. In the same order,
+required_missing_examples lists the first five missing data record numbers
+per field, starting at 1 after the request, manifest and table header.
+Add content ["/question","/choices"] to check repeats independently of IDs.
+Optionally add label "/answer" to compare labels for the same content.
 Add manifest {"rows":2,"field":"/skill","minimum":1} and pipe one JSON string
 or integer per expected value before the data. The field defaults to identity.
 Exit 0 passed configured checks, 1 found gaps, 2 rejected the input."""
@@ -481,52 +493,19 @@ class Manifest:
                     unexpected_rows=self.unexpected, unexpected_examples=self.unexpected_examples)
 
 
-class Occurrences:
-    """One entry per distinct key. Remember the first valid split, not every pair."""
-    def __init__(self):
-        self.seen = {}
-        self.missing = self.repeats = self.overlap = 0
-        self.conflicts = []
-        self.duplicates = []
-
-    def add(self, key, part, row):
-        if key is None:
-            self.missing += 1
-            return
-        first = self.seen.get(key)
-        if first is None:
-            self.seen[key] = [row, part, row]
-            return
-        self.repeats += 1
-        if len(self.duplicates) < 5:
-            self.duplicates.append([first[0], row])
-        if part is None or first[1] == -1:
-            return
-        if first[1] is None:
-            first[1:] = [part, row]
-        elif part != first[1]:
-            self.overlap += 1
-            first[1] = -1
-            if len(self.conflicts) < 5:
-                self.conflicts.append([first[2], row])
-
-    def summary(self):
-        return dict(distinct=len(self.seen), missing=self.missing, cross_split=self.overlap,
-                    cross_split_examples=self.conflicts)
-
-
 def coverage():
     if sys.argv[1:] == ["--help"]:
         print(COVERAGE_HELP)
         return
-    bad = "Check ms local coverage --help and supply a valid request."
+    bad = "Check ms local coverage -- --help and supply a valid request."
     require(len(sys.argv) == 1 and not sys.stdin.isatty() and sys.version_info >= (3, 11), bad)
     if os.name == "posix":
         require(os.get_blocking(sys.stdin.fileno()), "Supply a blocking input stream.")
     line = sys.stdin.buffer.readline(8193)
     require(len(line) <= 8192 and line.endswith(b"\n"), bad)
     req = json.loads(line.decode(), object_pairs_hook=unique, parse_constant=number)
-    keys = {"identity", "split", "group", "required", "splits", "expect", "format", "source_partial", "manifest"}
+    keys = {"identity", "split", "group", "required", "splits", "expect", "format", "source_partial", "manifest",
+            "content", "label"}
     require(isinstance(req, dict) and "identity" in req and req.keys() <= keys, bad)
     encode(req)  # Reject unmatched Unicode surrogates.
     fmt = req.get("format", "jsonl")
@@ -535,7 +514,7 @@ def coverage():
     expect = req.get("expect")
     require(type(partial) is bool and ("expect" not in req or
             (type(expect) is int and 1 <= expect <= 250000)), bad)
-    for key, limit in [("splits", 64), ("required", 12)]:
+    for key, limit in [("splits", 64), ("required", 12), ("content", 12)]:
         if key in req:
             items = req[key]
             require(isinstance(items, list) and 1 <= len(items) <= limit and
@@ -548,9 +527,12 @@ def coverage():
             paths[key] = pointer(req[key])
     required = [pointer(x) for x in req.get("required", [])]
     missing = [0] * len(required)
+    missing_examples = [[] for _ in required]
     expected = req.get("splits", [])
     partitions = {key: i for i, key in enumerate(expected)}
     counts = [0] * len(expected)
+    require("label" not in req or ("content" in req and isinstance(req["label"], str)), bad)
+    content = Content(req, bad) if "content" in req else None
     manifest = Manifest(req["manifest"], req["identity"]) if "manifest" in req else None
     identities, groups = Occurrences(), Occurrences()
     source = Input()
@@ -578,30 +560,39 @@ def coverage():
             key = identity if manifest.path == paths["identity"] else fingerprint(field(row, manifest.path))
             manifest.add(key, rows, identity is not None and identity not in identities.seen)
         identities.add(identity, part, rows)
+        if content:
+            content.add(row, part, rows)
         if "group" in paths:
             groups.add(fingerprint(field(row, paths["group"])), part, rows)
         for i, path in enumerate(required):
             if not present(field(row, path)):
                 missing[i] += 1
+                if missing[i] <= 5:
+                    missing_examples[i].append(rows)
     require(rows, "Supply at least one record.")
     mismatch = expect is not None and expect != len(identities.seen)
     clean = not (source.partial or partial or identities.missing or identities.repeats or mismatch
                  or groups.missing or groups.overlap or unassigned or unknown or 0 in counts or any(missing))
-    result = dict(clean=clean, rows=rows, source_partial=source.partial or partial,
+    result = dict(rows=rows, source_partial=source.partial or partial,
                   identity=identities.summary(), count_mismatch=mismatch,
                   duplicate_rows=identities.repeats, duplicate_examples=identities.duplicates,
                   required_missing=missing)
+    if required:
+        result["required_missing_examples"] = missing_examples
     if "split" in paths:
         result.update(split_missing=unassigned, unexpected_split_rows=unknown,
                       expected_split_counts=counts, observed_splits=sum(bool(x) for x in counts)
                       + len(partitions) - len(expected))
     if "group" in paths:
         result["group"] = groups.summary()
+    if content:
+        result["content"] = content.summary()
+        clean &= not (content.items.missing or content.items.repeats or content.missing_labels)
     if manifest:
         report = manifest.summary()
         result["manifest"] = report
         clean &= report["matched"] == report["expected"] and not (manifest.invalid or manifest.unexpected)
-        result["clean"] = clean
+    result["clean"] = clean
     output = encode(result) + b"\n"
     require(len(output) <= MAX_REPLY, "Coverage report exceeds the output limit.")
     sys.stdout.buffer.write(output)
