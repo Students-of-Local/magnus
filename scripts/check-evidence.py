@@ -977,6 +977,10 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertTrue(model["items"][2]["missing"])
         self.assertEqual(model["items"][2]["parent"], "@F@")
         page = render(tree)
+        self.assertIn(b'li li:not(:last-child):after{top:36px;bottom:0}', page)
+        self.assertNotIn(b'li li:after{top:36px;bottom:0}', page)
+        self.assertIn(b'<article class="family"><small>FAMC ', page)
+        self.assertEqual(page.count(b'fit-content(32%)'), 2)
         for token in (b"Partial view", b"Ada Example", b"Unresolved link", b"FAMC", b"@M@"):
             self.assertIn(token, page)
         self.load("notes", b"Field <script>test</script>\n", "notes")
