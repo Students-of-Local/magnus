@@ -1,3 +1,4 @@
+pub(super) mod identifiers;
 use reqwest::Client;
 use scraper::{Html, Selector};
 use serde_json::Value;
@@ -103,6 +104,14 @@ pub async fn search_openalex(
         urlencoding_component(query),
         limit.clamp(1, 25)
     );
+    let exact = if books_only {
+        None
+    } else {
+        identifiers::doi(query)
+    };
+    if let Some(id) = &exact {
+        url = identifiers::paper_url(id);
+    }
     if books_only {
         url.push_str("&filter=type:book,is_oa:true");
     }
@@ -129,6 +138,9 @@ pub async fn search_openalex(
         source_name: "openalex".to_string(),
         message: e.to_string(),
     })?;
+    if let Some(id) = exact {
+        return Ok(identifiers::paper(val, &id, limit));
+    }
     Ok(parse_openalex_json(&val, limit, books_only))
 }
 
@@ -642,11 +654,16 @@ pub async fn search_openlibrary(
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
-    let url = format!(
-        "https://openlibrary.org/search.json?q={}&limit={}",
-        urlencoding_component(query),
-        limit.clamp(1, 25)
-    );
+    let exact = identifiers::book(query);
+    let url = if let Some(id) = &exact {
+        format!("https://openlibrary.org/isbn/{id}.json")
+    } else {
+        format!(
+            "https://openlibrary.org/search.json?q={}&limit={}",
+            urlencoding_component(query),
+            limit.clamp(1, 25)
+        )
+    };
     let resp = client
         .get(&url)
         .header("Accept", "application/json")
@@ -656,6 +673,9 @@ pub async fn search_openlibrary(
             provider: "openlibrary".to_string(),
             message: e.to_string(),
         })?;
+    if exact.is_some() && resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(vec![]);
+    }
     if !resp.status().is_success() {
         return Err(LssError::Upstream {
             provider: "openlibrary".to_string(),
@@ -666,6 +686,9 @@ pub async fn search_openlibrary(
         source_name: "openlibrary".to_string(),
         message: e.to_string(),
     })?;
+    if let Some(id) = exact {
+        return Ok(identifiers::edition(&val, &id, limit));
+    }
     let mut hits = Vec::new();
     if let Some(docs) = val.get("docs").and_then(|v| v.as_array()) {
         for doc in docs.iter().take(limit) {

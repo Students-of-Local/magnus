@@ -471,6 +471,17 @@ python3 -I scripts/lss-records --lss target/release/lss bitcoin 4a5e1e4baab89f3a
 - Index reads SP500 or NASDAQCOM from [FRED](https://fred.stlouisfed.org/). Omit the date for a recent window. No interpolation, price targets or live quotes.
 - Bitcoin accepts one public mainnet address or transaction ID. [Blockstream](https://blockstream.info/) receives the lookup. A transaction's total output includes possible change. An address can represent part of a wallet. Neither proves identity.
 
+## Look up a DOI or ISBN
+
+Use one public identifier at a time. Frontier sends a recognized DOI to OpenAlex or an ISBN to Open Library. It checks the returned identifier before showing a record.
+
+```sh
+ms search --sources builtin:frontier --no-cache --json -- "https://doi.org/10.1038/sdata.2016.18"
+ms search --sources builtin:frontier --no-cache --json -- "ISBN: 978-0-262-03384-8"
+```
+
+A bare DOI or `doi:` works with letters, digits and `-._()/` in the suffix. Use a contiguous ISBN-10 or ISBN-13, or prefix a spaced number with `ISBN:`. ISBN-10 lookups use the equivalent 978 number. Check the title and publisher too. A catalog can group multiple bindings, and a record does not guarantee a download. For a title search, use words without an identifier prefix.
+
 ## Find a card in an unindexed census reel
 
 For the 1920 US census, look up a [Soundex surname code](https://www.archives.gov/research/census/soundex). The first command sends only the state series and fixed catalog options to Internet Archive. The second works offline for any sorted Archive scan.
