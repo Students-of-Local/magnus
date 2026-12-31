@@ -194,6 +194,45 @@ class PlaceClues(unittest.TestCase):
 
 
 class Index(unittest.TestCase):
+    def test_gedcom_event_filters_before_paging(self):
+        decoys = [
+            "1 BIRT\n2 DATE 1880\n1 BURI\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1880\n1 BIRT\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1880\n2 SOUR @S@\n3 PLAC São Miguel",
+            "1 BIRT\n2 DATE 18\n3 CONC 80\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1879\n3 CONT 1880\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1880\n2 PLAC São Mi\n3 CONC guel",
+            "1 BIRT\n2 DATE 11880\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1880\n2 PLAC São Miguelito",
+            "1 BIRT\n2 DATE 1880\n2 PLAC São\n3 CONT Miguel",
+        ]
+        records = [f"0 @D{i}@ INDI\n1 NAME Ada Ada Ada\n{d}\n" for i, d in enumerate(decoys)]
+        records += [f"0 @I{i}@ INDI\n1 NAME Ada\n1 BIRT\n2 DATE ABT 1880\n2 PLAC São-Miguel, Island\n"
+                    for i in range(2)]
+        tree = "0 HEAD\n" + "".join(records) + "0 @F@ FAM\n1 MARR\n2 DATE 1880\n2 PLAC São Miguel\n0 TRLR"
+        self.load("gedcom", tree.encode())
+        flags = ["--local", "--source", "gedcom", "--event", "BIRT", "--year", "1880",
+                 "--place", "sao miguel", "--limit", "1"]
+        ranked = self.cli("search", "Ada", *flags)
+        self.assertEqual(ranked["hits"][0]["locator"], "@I0@")
+        first = self.cli("search", "Ada", *flags, "--order", "index")
+        last = self.cli("search", "Ada", *flags, "--order", "index", "--after", str(first["next_after"]))
+        self.assertEqual([page["hits"][0]["locator"] for page in (first, last)], ["@I0@", "@I1@"])
+        self.assertFalse(last["more"])
+        self.assertIn("ABT 1880", self.cli("show", "tree", last["hits"][0]["locator"])["record"])
+        many = self.cli("search-many", *flags, doc=["Ada", "missing"])
+        self.assertEqual(many[0]["hits"], ranked["hits"])
+        self.assertFalse(many[1]["hits"])
+        query = dict(query="Miguel", source="gedcom", event="MARR", year="1880")
+        def stream(**changes):
+            return self.cli("search-stream", doc=json.dumps({**query, **changes}).encode() + b"\n")
+        self.assertEqual(stream()["hits"][0]["locator"], "@F@")
+        for bad in [dict(source="csv"), dict(event=None), dict(place=None), dict(year=1880),
+                    dict(event="NAME"), dict(place="!!!"), dict(year="188")]:
+            self.assertEqual(stream(**bad), {"error": "invalid_request"})
+        self.cli("search", "Ada", "--local", "--source", "gedcom", "--year", "1880", ok=False)
+        self.cli("search", "Ada", "--event", "BIRT", ok=False)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
