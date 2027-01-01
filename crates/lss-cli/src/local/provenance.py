@@ -318,6 +318,18 @@ UNITS = frozenset("unit apartment apt suite ste flat".split())
 RESIDENTIAL = frozenset("cottage residence".split())
 # In an ambiguous label, prefer withholding the name. Only recognize
 # complete forms, never a prefix that could hide a trailing address.
+REGION = re.compile(
+    r" (?:alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|"
+    r"hawaii|idaho|illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland|massachusetts|"
+    r"michigan|minnesota|mississippi|missouri|montana|nebraska|nevada|new hampshire|new jersey|"
+    r"new mexico|new york|north carolina|north dakota|ohio|oklahoma|oregon|pennsylvania|rhode island|"
+    r"south carolina|south dakota|tennessee|texas|utah|vermont|virginia|washington|west virginia|"
+    r"wisconsin|wyoming|district of columbia|alberta|british columbia|manitoba|new brunswick|"
+    r"newfoundland and labrador|northwest territories|nova scotia|nunavut|ontario|prince edward island|"
+    r"quebec|saskatchewan|yukon|suffolk|auckland)(?: state)?$"
+)
+COUNTRY = re.compile(r" (?:usa|u s a|united states(?: of america)?|canada|england|uk|united kingdom|new zealand)$")
+LANDMARK = re.compile(r" (?:national volcanic monument|national monument|national park|state park|historic district)$")
 REGION_CODES = frozenset("""
     AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO
     MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY
@@ -349,12 +361,16 @@ NUMBER = re.compile(
 def named_component(tokens, words):
     # Match the full component, allowing a trailing region code. Keep
     # ambiguous Saint abbreviations bound to the name on both sides.
-    end = len(tokens)
-    if end and tokens[end - 1] == "USA":
-        end -= 1
+    name = COUNTRY.sub("", " ".join(words))
+    end = name.count(" ") + 1
     if end > 2 and tokens[end - 1] in REGION_CODES:
-        end -= 1
-    words = words[:end]
+        name = name.rsplit(" ", 1)[0]
+    else:
+        name = REGION.sub("", name)
+    name = LANDMARK.sub("", name)
+    if name in {"cottage grove", "cottage lake", "cottage city"}:
+        return True
+    words = name.split()
     if len(words) == 3 and words[1] == "st":
         if f"{words[0]}-{words[2]}" in SAINT_PLACES:
             return True
@@ -367,7 +383,7 @@ def named_component(tokens, words):
         return True
     if len(words) == 3 and words[1] in ("mile", "miles"):
         return words[2] in ("bridge", "falls", "island", "lake", "beach", "creek", "canyon")
-    return " ".join(words) in {
+    return name in {
         "one tree hill", "two medicine lake", "one world trade center",
         "one world trade centre", "one canada square",
     }
@@ -395,16 +411,13 @@ def place_label(name):
     if POSTAL.search(folded):
         return False
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
-    # A residential qualifier can apply across a comma. A named venue
-    # such as an opera house does not make a different component a street.
-    residence = any(t.lower() in RESIDENTIAL for part in components for t in part)
-    if residence and NUMBER.search(folded):
-        return False
-    for tokens in components:
+    # Residential qualifiers are unsafe with or without punctuation.
+    # Check them before interpreting CT as a state instead of Court.
+    for index, tokens in enumerate(components):
         words = [t.lower() for t in tokens]
         if named_component(tokens, words):
             continue
-        if any(NUMBER.fullmatch(w) for w in words):
+        if any(w in RESIDENTIAL or NUMBER.fullmatch(w) for w in words):
             return False
         for i, word in enumerate(words):
             following = words[i + 1] if i + 1 < len(words) else ""
@@ -412,9 +425,12 @@ def place_label(name):
                 return False
             if word not in STREET_TERMS:
                 continue
-            if tokens[i] == "CT" and following in ("", "usa"):
-                continue
-            if residence and RESIDENTIAL.isdisjoint(words):
+            if tokens[i] == "CT":
+                # CT qualifies a locality only at the end, optionally
+                # followed by a country. A further city suggests Court.
+                tail = words[i + 1:] + [w.lower() for part in components[index + 1:] for w in part]
+                if not tail or COUNTRY.fullmatch(" " + " ".join(tail)):
+                    continue
                 return False
             if not i:
                 continue
@@ -441,6 +457,10 @@ def work_places(node, claim, pointer):
                     append_claim(claim, field, dict(name=name, pointer=source))
 
 
+CREDIT_ROLES = frozenset(("author", "editor", "maintainer", "publisher", "copyrightHolder",
+                          "artist", "creator", "composer", "director"))
+
+
 def claims(value, path, inherited, record, profiles):
     types = WORKS + ("WebPage", "Person")
     for node, pointer in items(value, path):
@@ -448,10 +468,10 @@ def claims(value, path, inherited, record, profiles):
             record["skipped"] += 1
             continue
         known = inherited or "@context" in node
-        if "@graph" in node:
-            claims(node["@graph"], pointer + "/@graph", known, record, profiles)
         supported = [kind for kind in kinds(node) if kind in types]
         if not known or not supported:
+            if "@graph" in node:
+                claims(node["@graph"], pointer + "/@graph", known, record, profiles)
             record["skipped"] += 1
             continue
         claim = dict(pointer=pointer, type=supported[0] if len(supported) == 1 else supported)
@@ -462,15 +482,19 @@ def claims(value, path, inherited, record, profiles):
             person_details(node, claim, pointer)
         elif any(kind in WORKS for kind in supported):
             work_places(node, claim, pointer)
-        append_claim(record, "claims", claim)
-        for role in ("self", "author", "editor", "maintainer", "publisher", "copyrightHolder",
-                     "artist", "creator", "composer", "director"):
-            if role != "self" and role not in node:
-                continue
-            if role == "self":
+        # A Person's own link precedes its members. Interleave nested
+        # graphs with credits in source order. Ignore any literal "self" key.
+        for role in itertools.chain((None,), node):
+            if role is None:
+                role = "self"
                 members = [(node, pointer)]
-            else:
+            elif role == "@graph":
+                claims(node[role], pointer + "/@graph", known, record, profiles)
+                continue
+            elif role in CREDIT_ROLES:
                 members = items(node[role], pointer + "/" + role)
+            else:
+                continue
             for person, location in members:
                 entry = person if isinstance(person, dict) else {"name": person}
                 link = profile(entry)
@@ -486,6 +510,7 @@ def claims(value, path, inherited, record, profiles):
                         person_details(entry, member, location)
                     if len(member) > 1:
                         append_claim(claim, role, member)
+        append_claim(record, "claims", claim)
 
 
 def observation(line, index, profiles):

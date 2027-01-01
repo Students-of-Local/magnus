@@ -2993,6 +2993,10 @@ test("pinned local history distinguishes observations, claims and people", async
     "One Tree Hill, Auckland","Two Medicine Lake, Montana","One World Trade Center, New York",
     "Seven Mile Bridge, Florida","Nine Mile Falls","Three Mile Island","Four Corners","Two Harbors, MN",
     "Three Rivers CT USA","Seven Hills OH","Bay St. Louis MS","Thousand Islands","Twenty-Nine Palms",
+    "East St. Louis Illinois","East St. Louis, Illinois","Bury St Edmunds Suffolk",
+    "Mount St. Helens National Volcanic Monument","Mount St. Helens National Volcanic Monument Washington",
+    "Thousand Oaks California","Thousand Oaks, California","Seven Hills Ohio","Three Rivers Connecticut",
+    "Fort St. John British Columbia","New Haven CT, USA","Cottage Grove Oregon",
     "Three Rivers, CT","Cottage Grove, OR","Court House, VA","Road Town, BVI"];
   const excluded = [
     ...["Main Street","Downing Street","Market Street","Market St.","Elm Road","Maple Ave"].flatMap(
@@ -3003,6 +3007,10 @@ test("pinned local history distinguishes observations, claims and people", async
     "Ten Elm Mdws","Ten Elm Spgs","One World Trade Center Road","One Tree Hill Rd","Seven Mile Bridge Drive",
     "Bay St. Louis Street","One Bay St. Louis","Main St. Paul","Bay St. Louis Apt B",
     "Downing Street London","Ten Elm Cove, Springfield","One Oak Trace, Springfield","Ten Main CT",
+    ...["Place","CT","Ct","Way","Court","Grove","Meadows"].flatMap(
+      suffix=>["The Cottage Main "+suffix+", Ontario","The Cottage, Main "+suffix+", Springfield"]),
+    "The Cottage, MAIN CT, Springfield, IL","Main CT, Springfield","Residence Elm Place",
+    "Mount St. Helens National Volcanic Monument Rd","Thousand Oaks Road California",
     "Royal Opera House, Main Street, London","The Cottage, Main Place, Ontario",
     ...["Cove","Cv","Trace","Trce","Cir","Circle","Cres","Crescent","Ter","Terr","Terrace","Ct","Court","Ln","Lane"].flatMap(
       suffix=>["One Main "+suffix+" NW, Springfield","Ten Elm "+suffix+", Ottawa"]),
@@ -3049,6 +3057,16 @@ test("pinned local history distinguishes observations, claims and people", async
     [1,"director",graph+"1",graph+"1/director","2020-01-02T02:00:00+00:00"],
     [2,"author",graph+"0",graph+"0/author","2020-01-01T23:30:00+00:00"],
     ...["creator","composer"].map(role=>[2,role,graph+"1",graph+"1/"+role,"2020-01-01T23:30:00+00:00"])
+  ]);
+  const ordered = obs(first.seen,{"@type":"Movie",director:person,self:person,
+    "@graph":[{"@type":"Book",editor:person,author:person}],creator:[person,[null,person]],artist:person});
+  const root = graph+"0";
+  assert.deepEqual(run(lines([ordered])).profiles[id].map(e=>[e.role,e.claim_pointer,e.pointer]),[
+    ["director",root,root+"/director"],
+    ["editor",root+"/@graph/0",root+"/@graph/0/editor"],
+    ["author",root+"/@graph/0",root+"/@graph/0/author"],
+    ["creator",root,root+"/creator/0"],["creator",root,root+"/creator/1/1"],
+    ["artist",root,root+"/artist"]
   ]);
   const [earlier,later] = credits.pages[url];
   assert.equal(earlier.claims[0].datePublished,"2019-01-02");
