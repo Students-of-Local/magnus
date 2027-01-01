@@ -2660,6 +2660,31 @@ mod tests {
     }
 
     #[test]
+    fn derivative_media_needs_matching_intent_for_a_format_boost() {
+        let mut original = mk_hit(
+            "Orion launch footage",
+            "https://agency.example/launch",
+            "hn",
+            "web",
+        );
+        original.score = 0.9;
+        for modifier in ["hoax", "commentary", "parody", "trailer", "remix"] {
+            let typed = mk_hit(
+                &format!("Orion launch {modifier}"),
+                "https://archive.example/work",
+                "archive_video",
+                "creative_asset",
+            );
+            let mut hits = vec![typed.clone(), original.clone()];
+            frontier::order("Orion launch footage", &mut hits);
+            assert_eq!(hits[0].url, original.url);
+            assert_eq!(hits[1].url, typed.url);
+            frontier::order(&format!("Orion launch {modifier} footage"), &mut hits);
+            assert_eq!(hits[0].url, typed.url);
+        }
+    }
+
+    #[test]
     fn frontier_matches_credits_once_without_guessing_identity() {
         let mut work = mk_hit(
             "Garden",

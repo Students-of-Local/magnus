@@ -196,6 +196,25 @@ fn direct_work(hit: &SearchHit, terms: &HashSet<String>, title: &str) -> bool {
         }
         _ => return false,
     };
+    // A catalog can hold a discussion or a derivative alongside the work.
+    // Leave these searchable at their ordinary rank unless explicitly sought.
+    if [
+        "hoax",
+        "parody",
+        "spoof",
+        "commentary",
+        "remix",
+        "reenactment",
+        "trailer",
+        "reaction",
+        "debunked",
+        "simulation",
+    ]
+    .iter()
+    .any(|word| !terms.contains(*word) && super::contains_term(title, word))
+    {
+        return false;
+    }
     let credit = hit.author.as_deref().unwrap_or_default().to_lowercase();
     let mut subject = false;
     let mut medium = false;
