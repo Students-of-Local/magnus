@@ -1,11 +1,14 @@
 use super::*;
 
 fn compact(raw: &str) -> String {
-    raw.replace(|c: char| c == '-' || c.is_whitespace(), "")
+    raw.chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .take(14) // Keep one excess character so oversized codes always fail.
+        .collect()
 }
 
 fn isbn(raw: &str) -> Option<String> {
-    if raw.len() > 40 || raw.starts_with('-') || raw.ends_with('-') {
+    if raw.starts_with('-') || raw.ends_with('-') {
         return None;
     }
     let code = compact(raw).to_ascii_uppercase();
@@ -74,13 +77,11 @@ pub(crate) fn doi(query: &str) -> Option<String> {
     .then(|| id.to_owned())
 }
 
-// ISBN-10 and ISBN-13 can share a checksum-valid ten-digit prefix.
-// Choose the longest syntactically applicable group before validating it.
+// A valid ISBN-10 can also be the prefix of a mistyped ISBN-13. A complete
+// 978/979 group wins, but do not split a title token such as "100,000 Years".
 fn isbn_with_title(raw: &str) -> bool {
-    // Only a digit or check character can finish a candidate. Separators
-    // never move the boundary, even when the raw spelling exceeds 40 bytes.
     let mut code = String::with_capacity(13);
-    let mut candidate = None;
+    let mut short_title = false;
     for (i, c) in raw.char_indices() {
         if c.is_whitespace() || c == '-' {
             continue;
@@ -89,36 +90,32 @@ fn isbn_with_title(raw: &str) -> bool {
             break;
         }
         code.push(c);
+        if !matches!(code.len(), 10 | 13) {
+            continue;
+        }
         let (prefix, rest) = raw.split_at(i + 1);
-        match code.len() {
-            10 => {
-                if rest.starts_with(char::is_whitespace) {
-                    candidate = Some((prefix, rest));
-                }
-                // ISBN-10 ending in X cannot prefix a longer ISBN.
-                if code.contains('x') {
-                    break;
-                }
-            }
-            13 => {
-                // A full group followed by punctuation still takes precedence
-                // over the shorter prefix. A numeric title like 1984 does not.
-                if !rest.starts_with(char::is_alphanumeric)
-                    && (c == 'x' || code.starts_with("978") || code.starts_with("979"))
-                {
-                    candidate = Some((prefix, rest));
-                }
+        let separated = rest.starts_with(char::is_whitespace);
+        let words = rest.chars().any(char::is_alphanumeric);
+        if code.len() == 10 {
+            short_title = separated && words && isbn(prefix).is_some();
+            if code.ends_with('x') {
                 break;
             }
-            _ if c == 'x' => break,
-            _ => {}
+            continue;
         }
+        // An X in a purported three-character continuation cannot be an
+        // ISBN-13 check digit. An ordinary word starting with X is a title.
+        if &code[10..] == "xxx" {
+            break;
+        }
+        if (separated || !words)
+            && (code.starts_with("978") || code.starts_with("979") || code.ends_with('x'))
+        {
+            return separated && words && isbn(prefix).is_some();
+        }
+        break;
     }
-    candidate.is_some_and(|(prefix, title)| {
-        isbn(prefix).is_some()
-            && title.starts_with(char::is_whitespace)
-            && title.chars().any(char::is_alphanumeric)
-    })
+    short_title
 }
 
 pub(crate) fn source(query: &str) -> Result<Option<&'static str>> {
@@ -205,11 +202,7 @@ pub(super) fn paper(mut data: Value, requested: &str, limit: usize) -> Vec<Searc
     for row in rows {
         row["doi"] = Value::from(url.clone());
     }
-    let mut hits = parse_openalex_json(&data, limit.min(1), false);
-    for h in &mut hits {
-        h.meta.insert("doi".into(), Value::from(url.clone()));
-    }
-    hits
+    parse_openalex_json(&data, limit.min(1), false)
 }
 
 #[cfg(test)]
@@ -220,6 +213,9 @@ mod tests {
     #[test]
     fn malformed_catalog_queries_whitespace() {
         for gap in [27, 28, 31, 128] {
+            let valid = format!("ISBN: 9780306404{}153", " ".repeat(gap));
+            assert_eq!(source(&valid).unwrap(), Some("openlibrary"));
+            assert!(source(&format!("{valid} optics")).unwrap().is_none());
             for (prefix, tail) in [("9780306404", "157"), ("0306406152", "12X")] {
                 let query = format!("ISBN: {prefix}{}{tail}", " ".repeat(gap));
                 assert!(source(&query).is_err(), "{query:?}");
@@ -247,6 +243,8 @@ mod tests {
             "ISBN: 0306406152 12X!",
             "ISBN: 978 0 306 404 157",
             "ISBN: 978 0 306 404 157 optics",
+            "ISBN: 978 0 306 404 1X7",
+            "ISBN: 978 0 306 404 X57",
         ] {
             assert!(source(q).is_err(), "{q:?}");
         }
@@ -259,11 +257,17 @@ mod tests {
             "ISBN: 0306406152 - 1984",
             "ISBN: 080442957X - optics",
             "ISBN: 9780306404 1984",
+            "ISBN: 9780306404 - 300: Rise of an Empire",
+            "ISBN: 9780306404 300: Rise of an Empire",
+            "ISBN: 9780306404 100,000 Years",
+            "ISBN: 9780306404 100-Year-Old Man",
+            "ISBN: 9780306404 1-9-8-4",
             "ISBN: 0-8044-2957-X 300",
             "ISBN: 0306406152 300",
             "ISBN: 080442957X 451",
             "ISBN: 080442957X 1-2-3",
             "ISBN: 080442957X XXX",
+            "ISBN: 9780306404 XXX",
             "ISBN: 9780306404 153 optics",
             "ISBN: 9780306406157 XXX",
             "ISBN: 978-0-306-40615-7 1-2-3",
@@ -337,6 +341,11 @@ mod tests {
         assert!(edition(&v, "9790306406156", 1).is_empty());
         assert!(edition(&v, id, 0).is_empty());
         assert!(edition(&v, "9780262033848", 1).is_empty());
+        let spaced = "9\u{2009}7\u{2009}8\u{2009}0\u{2009}3\u{2009}0\u{2009}6\u{2009}4\u{2009}0\u{2009}6\u{2009}1\u{2009}5\u{2009}7";
+        assert_eq!(book(&format!("ISBN: {spaced}")).as_deref(), Some(id));
+        v["isbn_10"] = json!([]);
+        v["isbn_13"] = json!([spaced]);
+        assert_eq!(edition(&v, id, 1).len(), 1);
         let only = json!({"title":"Test","key":"/books/OL45M","isbn_13":["9790306406156","9780306406157"]});
         assert_eq!(edition(&only, "9790306406156", 1).len(), 1);
         assert_eq!(edition(&only, &book("0306406152").unwrap(), 1).len(), 1);
