@@ -310,12 +310,18 @@ STREET_TERMS = STREET_SUFFIX.union("""
     woods wood bridge brg station sta extension ext private pvt common cmn
     ranch rnch tunnel tunl line strand strip promenade rise pike turn track trak
     passage psge glen gln glade glde mill ml villa via ramp roadstead
+    pine pne shore shr branch br neck nck fork frk isle island
+    peak bay bayou byu cliff clf inlet port prt estate est
+    mount mountain mtn gap cape cpe dam ferry fry
 """.split())
+STREET_FORMS = STREET_TERMS.union(
+    term + ("es" if term.endswith(("ch", "sh", "x")) else "s") for term in STREET_TERMS
+)
 DIRECTIONS = frozenset("""
     n s e w ne nw se sw north south east west northeast northwest southeast southwest
 """.split())
 UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse".split())
-RESIDENTIAL = UNITS.union({"cottage", "residence"})
+RESIDENTIAL = frozenset({"cottage", "residence"})
 # In an ambiguous label, prefer withholding the name. Only recognize
 # complete forms, never a prefix that could hide a trailing address.
 REGION = re.compile(
@@ -368,7 +374,8 @@ def named_component(tokens, words):
     else:
         name = REGION.sub("", name)
     name = LANDMARK.sub("", name)
-    if name in {"cottage grove", "cottage lake", "cottage city", "flat rock", "flat top"}:
+    if name in {"lake district", "cottage grove", "cottage lake", "cottage city", "flat rock", "flat top",
+                "sault ste marie", "ste genevieve", "ste anne"}:
         return True
     words = name.split()
     if len(words) == 3 and words[1] == "st":
@@ -411,23 +418,27 @@ def place_label(name):
     if POSTAL.search(folded):
         return False
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
-    # Pair premises and street evidence across the whole label. An
-    # apartment code may be a word, and a comma need not separate it
-    # from the street. A cottage name alone can describe a landmark.
-    residential = any(t.lower() in RESIDENTIAL for part in components for t in part)
+    if [t.lower() for part in components for t in part] in (["apt"], ["apt", "france"]):
+        return True
+    # Classify each component first. A locality such as Cottage Grove
+    # contributes neither a dwelling nor a street to its neighbors.
+    dwelling = street = False
     for index, tokens in enumerate(components):
         words = [t.lower() for t in tokens]
         if named_component(tokens, words):
             continue
-        if any(NUMBER.fullmatch(w) for w in words):
+        # Unit identifiers can be arbitrary words, even without a known
+        # street suffix. A named cottage needs separate street evidence.
+        if not UNITS.isdisjoint(words) or any(NUMBER.fullmatch(w) for w in words):
             return False
-        if residential and tokens != ["CT"]:
-            if any(w in STREET_TERMS or (w.endswith("s") and w[:-1] in STREET_TERMS) for w in words):
-                return False
+        if not RESIDENTIAL.isdisjoint(words):
+            dwelling = True
         for i, word in enumerate(words):
             following = words[i + 1] if i + 1 < len(words) else ""
-            if word in UNITS and following and (len(following) <= 2 or word in {"apartment", "suite", "unit"}):
-                return False
+            # Lake District and Lane County start with geographic terms.
+            # Only a suffix following a name supplies street evidence.
+            if word == "broadway" or (i and word in STREET_FORMS):
+                street = True
             if word not in STREET_TERMS:
                 continue
             if tokens[i] == "CT":
@@ -445,7 +456,7 @@ def place_label(name):
                 continue
             if word in STREET_SUFFIX:
                 return False
-    return True
+    return not (dwelling and street)
 
 
 def work_places(node, claim, pointer):
