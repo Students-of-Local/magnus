@@ -867,6 +867,25 @@ A precise public query can replace Hacker News with one direct lookup. Try `Pyth
 
 Both `search` and `research` wait for all six provider outcomes within their individual timeouts. The route skips the search response cache, custom presets and automatic follow-up searches. Research can still read pages and use configured reranking. Results without a matching word drop out, except when both query and result contain non-ASCII text. These possible segmentation mismatches rank last. More distinct matching words rank first, followed by different hosts within a tie. Provider counts precede filtering. No index verifies truth or completeness.
 
+#### Find a work and check its credit
+
+```bash
+ms search --sources builtin:frontier --limit 6 --json -- "Hokusai woodblock art"
+ms search --sources builtin:frontier --limit 6 --json -- "Apollo 11 footage"
+ms search --sources builtin:frontier --limit 6 --json -- "Lincoln quotations"
+ms search --sources builtin:frontier --limit 6 --json -- "robin bird recordings"
+```
+
+Frontier uses two of its six slots for likely sources. Paintings and photographs go to Wikimedia Commons and Openverse. Film searches use Internet Archive and Commons. Audio searches use Internet Archive and Openverse. For a query like `Hokusai woodblock art`, image catalogs can search just `Hokusai woodblock`. For an unambiguous, unquoted format request, Frontier favors media whose title or credit matches the full subject. At equal coverage, labels such as commentary, trailer, remix or hoax in a title or description lower the rank unless requested. Check each record for authenticity and rights. For quotations or lyrics, try the title and creator to find catalog leads from Project Gutenberg and the Library of Congress. For public posts, use compact search with `kind: social`. Check the cited page before attributing a work. A matching credit can belong to a different person with the same name.
+
+To build a timeline, keep each record’s URL, credited name, work or post title, date and supporting passage together. Label dates and places by what the record documents, such as an exhibition, collection or publication. A museum location does not establish where the artist lived. Keep conflicting records separate.
+
+For text you already have permission to compare, pipe your query and one source per line to [offline quotation search](docs/local.md). It returns matching byte ranges without sending the words to public indexes.
+
+```bash
+printf '%s\n' '{"query":"the lantern stood beside the garden gate"}' '{"text":"At dusk the lantern stood beside the garden gate."}' | ms local quotes
+```
+
 #### Check new papers, public reporting and place names
 
 Use each source alone. The full MCP search accepts the same name in its `sources` array. These searches skip the result cache, automatic follow-up queries and model reranking. Research and highlights can still open links. Check diagnostics before treating an empty list as an empty sample.
