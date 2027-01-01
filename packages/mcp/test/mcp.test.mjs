@@ -2980,7 +2980,8 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
   const address = "Flat Two, Ten Downing Mews, London";
   const localities = ["East Village, New York","West Village, New York","East River Park, New York","Box Hill, Victoria","Box Canyon, California",
-    "Rue de Rivoli, Paris","Avenida Paulista, São Paulo","Calle Mayor, Madrid","Avenida dos Aliados, Porto",
+    ...["Rue d'Assas","Rue d'Argenteuil","Rue d'Aboukir","Avenue d'Italie","Place d'Italie"].flatMap(r=>[r+", Paris",r.replace("'","’")+", Paris"]),
+    "Central Park NYC","Central Park, Edmonton AB","Rue de Rivoli, Paris","Avenida Paulista, São Paulo","Calle Mayor, Madrid","Avenida dos Aliados, Porto",
     "Storgatan, Stockholm","Kerkstraat, Amsterdam","Camino Real, Madrid","Rua Nova, Lisboa","Rua dos Fanqueiros, Lisboa","Kirkeveien, Oslo",
     "North Cascades National Park, Washington","Gateway Arch St. Louis MO","Fire Island, NY","Valley of Fire State Park, Nevada",
     "Gateway Arch, St. Louis, MO","Rose House, Mountlake Terrace, WA","New Haven CT","New Haven, CT","East St. Louis","Mount St. Helens","Montréal",
@@ -3021,6 +3022,7 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["New Haven","Hartford","New London"].flatMap(city=>[" CT",", CT"," CT, US",", CT, USA"].map(state=>"Rose Cottage, "+city+state)),
     "Three Rivers, CT","Cottage Grove, OR","Court House, VA","Road Town, BVI"];
   const excluded = [" ", ".", ",", "'", "---", "’", ", .-'",
+    ...["Casilla de Correo","Casilla de Correos","Casilla Postal","Casillero Postal"].map(box=>box+" ABC, Buenos Aires"),
     "Kerkstraat tachtig, Amsterdam","Kerkstraat drieëntachtig, Amsterdam","Storgatan trettio, Stockholm","Storgatan-en-Stockholm",
     "Storgatan sjuttiofem, Stockholm","Camino Real doscientos, Madrid","Postfach zwölf, Berlin","Main St. Louis MO","Rua Nova dezoito, Lisboa",
     "Rua Nova dez, Lisboa","GPO Box ABC, Sydney","G.P.O. Box ABC, Sydney","Locked Bag ABC, Sydney","Camino Real dos, Madrid",
@@ -3029,12 +3031,10 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["College Place","Federal Way","Mountlake Terrace"].map(name=>"Building A, Old "+name+", Seattle, WA"),
     ...["Main Street","Downing Street","Market Street","Market St.","Elm Road","Maple Ave"].flatMap(name=>[name+" Springfield",name+", Springfield"]),
     ...["Bay St. Toronto","Lake St Chicago","Lake St. Chicago","East St. London"].flatMap(name=>[name,name.replace(/ (\w+)$/,", $1")]),
-    ...["Meadow","Meadows","Spring","Springs","Pine","Pines","Shore","Shores","Branch","Branches",
-      "Ferry","Ferries"].flatMap(suffix=>["NW","South","N.E."].map(dir=>"Elm "+suffix+" "+dir+", Springfield")),
+    ..."Meadow Meadows Spring Springs Pine Pines Shore Shores Branch Branches Ferry Ferries".split(" ").flatMap(s=>["NW","South","N.E."].map(d=>"Elm "+s+" "+d+", Springfield")),
     "Elm Meadows, NW, Springfield","Main Meadows South","The Cottage, Avenue of the Americas, New York",
     "The Cottage, Avenue Montaigne, Paris","Rose Cottage, New Haven CT, Springfield","The Cottage, Old Mill CT","Rose Cottage, New Haven Ct",
-    ...["Elm Meadows","Elm Meadow","Broadway","Avenue of the Americas"].flatMap(street=>
-      ["NW","N.W.","North West","North-West","South-West","NE"].flatMap(dir=>
+    ...["Elm Meadows","Elm Meadow","Broadway","Avenue of the Americas"].flatMap(street=>["NW","N.W.","North West","North-West","South-West","NE"].flatMap(dir=>
         [" ",", "].flatMap(before=>[" ",", "].map(after=>street+before+dir+after+"New York")))),
     ...["NW","N.W.","North-West","North West"].flatMap(dir=>["Broadway","Main Place","Elm Meadows"].flatMap(
       street=>[dir+" "+street+", Portland, OR",dir+", "+street+", Portland, OR",street+" "+dir+", Portland, OR"])),
@@ -3045,17 +3045,16 @@ test("pinned local history distinguishes observations, claims and people", async
     "東京都新宿区西新宿二ノ八ノ一","東京都新宿区西新宿二丁目八番一号","東京都新宿区西新宿二の八の一","臺北市中正區中山南路一號","Edificio A, Via Roma, Roma",
     "Rue de Rivoli douze, Paris","Avenida Paulista dez, São Paulo","Calle Mayor dos, Madrid","North Park Road, San Diego, CA",
     ...["Hauptstraße","Lindenweg","Rue de Rivoli","Avenida Paulista","Calle Mayor"].flatMap(road=>[road+" NW, Berlin","NW "+road+", Berlin"]),
-    ...["Building A","The Cottage","Tower A","Rose House","Rose Lodge","Gebäude A","Haus A","Edificio A"].flatMap(premise=>
-      ["Via Roma, Rome","Main Place, Springfield","Hauptstraße, Berlin","Hauptstrasse, Berlin","Elm Harbor, Springfield","Elm Harbour, Springfield"]
-        .map(street=>premise+", "+street)),
+    ...["Halle AA","Halle H","Halle PH","Building A","The Cottage","Tower A","Rose House","Rose Lodge","Gebäude A","Haus A","Edificio A"].flatMap(premise=>
+      ["Via Roma, Rome","Main Place, Springfield","Hauptstraße, Berlin","Hauptstrasse, Berlin","Elm Harbor, Springfield","Elm Harbour, Springfield",
+       "Rue d'Assas, Paris","Place d’Italie, Paris"].map(street=>premise+", "+street)),
     "Elm Grove S.W.","Main Place S","Ten Main CT","East River Park Road, New York","Sydney Opera House, Main Place, Sydney Harbor",
     ...["CT","Ct","C.T."].flatMap(ct=>["NW MAIN "+ct,"NW MAIN "+ct+", USA","Main "+ct+" NW"]),
     "Elm Meadows, N.W., Springfield","Downtown Bay St. Toronto","Downtown Main St. Paul","Downtown East St. Louis Road","Grand Island NE, Springfield",
     "Ten Elm Meadows, Springfield","Ten Elm Springs, Springfield","One Elm, London","Ten, Elm Meadows","Ten Elm Mdws","Ten Elm Spgs",
     "One World Trade Center Road","One Tree Hill Rd","Seven Mile Bridge Drive","Bay St. Louis Street","One Bay St. Louis","Main St. Paul",
     "Bay St. Louis Apt B","Downing Street London","Ten Elm Cove, Springfield","One Oak Trace, Springfield",
-    ...["Place","CT","Ct","Way","Court","Grove","Meadows"].flatMap(
-      suffix=>["The Cottage Main "+suffix+", Ontario","The Cottage, Main "+suffix+", Springfield"]),
+    ...["Place","CT","Ct","Way","Court","Grove","Meadows"].flatMap(s=>["The Cottage Main "+s+", Ontario","The Cottage, Main "+s+", Springfield"]),
     ...["Apartment","Flat","Suite","Unit","Apt.","Ste.","Building","Bldg","Bldg.","Block","House","Tower"].flatMap(unit=>["A","AA","PH","Upper"].flatMap(
       code=>[unit+" "+code+", Main Place, Springfield",unit+" "+code+" Elm Meadows, Ontario"])),
     ...["Pine","Pines","Shore","Shores","Branch","Branches","Isle","Neck","Fork","Meadows"].flatMap(
@@ -3064,7 +3063,7 @@ test("pinned local history distinguishes observations, claims and people", async
     "Apartment AA, Main Place, Ontario","The Cottage, Main CT, US","The Cottage, MAIN CT, Springfield, IL","Main CT, Springfield","Residence Elm Place",
     "Mount St. Helens National Volcanic Monument Rd","Thousand Oaks Road California","Royal Opera House, Main Street, London",
     "The Cottage, Main Place, Ontario",...["Rural Route","RR","R.R.","HC","RFD"].flatMap(route=>[route+" A, Box ABC, Springfield","Box ABC, "+route+" A, Springfield"]),
-    ...["Building A","Palace B","Warehouse A","Halle H"].flatMap(unit=>["Harbor","Harbour","Bay","River"].flatMap(w=>[
+    ...["Building A","Palace B","Warehouse A","Halle H","Halle AA","Halle PH","Atelier AB","Halle, AA"].flatMap(unit=>["Harbor","Harbour","Bay","River"].flatMap(w=>[
       unit+", Elm "+w+", Springfield","Elm Opera House, "+unit+", Elm "+w+", Springfield","Elm Opera House, Elm "+w+", "+unit])),
     ...["Cove","Cv","Trace","Trce","Cir","Circle","Cres","Crescent","Ter","Terr","Terrace","Ct","Court","Ln","Lane"].flatMap(
       suffix=>["One Main "+suffix+" NW, Springfield","Ten Elm "+suffix+", Ottawa"]),
@@ -3095,10 +3094,8 @@ test("pinned local history distinguishes observations, claims and people", async
       {"@type":["Place","PostalAddress"],name:"SENTINEL"},address,{"@type":"Place",name:address}]},
     {"@type":["Person","Photograph"],name:"Alex",locationCreated:"SENTINEL"},
     {"@type":"WebPage",locationCreated:"SENTINEL",dateCreated:"1900",datePublished:"1901",dateModified:"1902"});
-  const types = ["CreativeWork","VisualArtwork","Sculpture","Photograph",
-    "ImageObject","VideoObject","AudioObject","MusicRecording","MusicComposition","ScholarlyArticle"];
-  const post = obs("2020-01-01T23:30:00Z", {"@type":"SocialMediaPosting",author:person,
-    datePublished:"2019-01-02",contentLocation:"Berlin"});
+  const types = "CreativeWork VisualArtwork Sculpture Photograph ImageObject VideoObject AudioObject MusicRecording MusicComposition ScholarlyArticle".split(" ");
+  const post = obs("2020-01-01T23:30:00Z", {"@type":"SocialMediaPosting",author:person,datePublished:"2019-01-02",contentLocation:"Berlin"});
   post.page.json_ld[0]["@graph"].push({"@type":types,creator:person,composer:person});
   const credits = run(lines([artwork,post])), graph = "/page/json_ld/0/@graph/", root = graph+"0";
   assert.deepEqual(credits.profiles[id].map(e=>[e.line,e.role,e.claim_pointer,e.pointer,e.seen_utc]),[
