@@ -2980,8 +2980,12 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
   const address = "Flat Two, Ten Downing Mews, London";
   const localities = ["New Haven CT","New Haven, CT","East St. Louis","Mount St. Helens",
-    "Montréal","Montre\u0301al","Thousand Oaks, CA","Seven Hills, Ohio"];
-  const excluded = ["Main St NW, Washington, DC","The Cottage, Main St. West, Toronto",
+    "Montréal","Montre\u0301al","Thousand Oaks, CA","Seven Hills, Ohio",
+    "Federal Way","Federal Way, WA","College Place, WA","Crescent City, CA","Downtown, Thousand Oaks, CA",
+    "California, Thousand Oaks","Ohio, Seven Hills","दिल्ली","Sydney Opera House"];
+  const excluded = ["One Main St NW Washington DC","One Main St NW, Washington DC","Main St NW Washington DC",
+    "One College Place, WA","Ten Park Way","One Main Crescent, Ottawa","Ten Elm Circle","One Main St. N.E. Washington",
+    "One Main St Springfield","Ｏｎｅ Main Way","\u0301Orphan","A \u0301B","Main St NW, Washington, DC","The Cottage, Main St. West, Toronto",
     "The Cottage, Main St W, Hamilton, ON","Main St. N.E.","Main St.W","One Infinite Loop","Broadway Ct","Market St., Springfield",
     "Twenty-One Broadway","The Cottage, Two Old Mill","One Main Street, Springfield",address];
   const fields = ["locationCreated","contentLocation","spatialCoverage"];

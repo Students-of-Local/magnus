@@ -289,17 +289,23 @@ WORKS = ("Article", "NewsArticle", "BlogPosting", "SocialMediaPosting", "Book",
          "MusicComposition", "Movie", "ScholarlyArticle")
 
 
-# Treat the ambiguous "St" as a street suffix only at a component
-# boundary or before a direction. Keep "East St. Louis" and "New Haven CT".
+# Street abbreviations can also mean Saint or Connecticut. A direction
+# can precede the locality with or without a separating comma.
 DIRECTION = r"(?:[ns]\.? *[ew]|[nsew]|(?:north|south)(?:[ -]?(?:east|west))?|east|west)\.?"
 ADDRESS = re.compile(
     r"\b(?:street|road|rd|avenue|ave|drive|dr|lane|ln|boulevard|blvd|court|terrace|"
-    r"parkway|pkwy|highway|hwy|way|circle|crescent|suite|apartment|apt|unit|flat|mews|"
+    r"parkway|pkwy|highway|hwy|suite|apartment|apt|unit|flat|mews|"
     r"rue|calle|avenida|p[. ]*o[. ]*box|post office box)\b|"
-    r"\w[ .-]+(?:st|(?!(?-i:CT) *(?:,|$))ct|place|pl)(?:\.?(?= *(?:,|$))|"
-    r"(?:\. *|[ -]+)" + DIRECTION + r"(?= *(?:,|$)))",
-    re.IGNORECASE,
+    r"\w[ .-]+(?:st|(?!(?-i:CT) *(?:,|$))ct|pl)\.?(?= *(?:,|$))|"
+    r"\w[ .-]+(?:st|ct|pl|place|way|circle|crescent)(?:\. *|[ -]+)"
+    + DIRECTION + r"(?=[ ,]|$)", re.IGNORECASE,
 )
+# Ambiguous terms such as "Way" and "Place" need a second address cue.
+STREET_TERM = re.compile(
+    r"\b(?:st|ct|pl|place|way|circle|crescent|broadway|loop|close|walk|square|row|"
+    r"trail|box|plaza|grove|alley|path|route|expressway|turnpike)\b", re.IGNORECASE,
+)
+PREMISES = re.compile(r"\b(?:house|cottage|building|residence)\b", re.IGNORECASE)
 NUMBER = re.compile(
     r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
     r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
@@ -312,18 +318,26 @@ def place_label(name):
         return False
     # Validate a copy. Preserve the literal spelling at its original pointer.
     text = unicodedata.normalize("NFC", name)
-    if not any(c.isalpha() for c in text) or not all(c.isalpha() or c in " .,-'’" for c in text):
-        return False
-    if ADDRESS.search(text):
-        return False
-    # Number words occur in city names too. Require another address signal.
-    if NUMBER.search(text):
-        if re.search(r"\b(?:broadway|loop|close|walk|square|row|trail|box|house|cottage)\b",
-                     text, re.IGNORECASE):
+    attached = False
+    for c in text:
+        if c.isalpha():
+            attached = True
+        elif c in " .,-'’":
+            attached = False
+        elif not (attached and unicodedata.category(c) in ("Mn", "Mc")):
             return False
-        if any(NUMBER.match(part.strip()) for part in text.split(",")[1:]):
-            return False
-    return True
+    if not any(c.isalpha() for c in text):
+        return False
+    # Compare on a folded copy so accents and full-width spellings cannot
+    # split street tokens. The JSON pointer still refers to the input text.
+    folded = "".join(c for c in unicodedata.normalize("NFKD", text)
+                     if not unicodedata.category(c).startswith("M"))
+    if ADDRESS.search(folded):
+        return False
+    premises = PREMISES.search(folded)
+    if NUMBER.search(folded):
+        return not (premises or STREET_TERM.search(folded))
+    return not (premises and "," in folded and STREET_TERM.search(folded))
 
 
 def work_places(node, claim, pointer):
