@@ -3057,9 +3057,10 @@ test("pinned local history distinguishes observations, claims and people", async
     "Twenty-One Broadway","The Cottage, Two Old Mill","One Main Street, Springfield",address];
   const fields = ["locationCreated","contentLocation","spatialCoverage"];
   const labels = [...excluded,...localities].flatMap(name=>[name,{"@type":"Place",name}]);
-  const example = obs(first.seen,{"@type":"Painting",...Object.fromEntries(fields.map(f=>[f,labels]))});
-  const checked = run(lines([example])).pages[url][0].claims[0];
+  // Keep each synchronous input below 128 KiB while checking every label against every field.
   for (const field of fields) {
+    const example = obs(first.seen,{"@type":"Painting",[field]:labels});
+    const checked = run(lines([example])).pages[url][0].claims[0];
     const prefix = checked.pointer+"/"+field+"/";
     assert.deepEqual(checked[field],localities.flatMap((name,i)=>{
       const index = 2*(excluded.length+i);
