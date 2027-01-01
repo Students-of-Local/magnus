@@ -316,7 +316,20 @@ STREET_TERMS = STREET_SUFFIX.union("""
 """.split())
 STREET_FORMS = STREET_TERMS.union(
     term + ("es" if term.endswith(("ch", "sh", "x")) else "s") for term in STREET_TERMS
-)
+).union({"ferries"})
+# A road type can also precede the street name. Don't include landforms
+# (Lake Geneva) or a leading Saint abbreviation (St. Louis).
+STREET_PREFIX = STREET_SUFFIX.difference({"st"}).union({
+    "place", "way", "route", "rte", "circle", "crescent", "terrace",
+    "square", "plaza", "alley", "broadway", "expressway", "turnpike", "promenade",
+})
+# With a dwelling in the label, a trailing CT can still mean Court.
+# Only exempt complete locality names in that ambiguous form.
+CT_LOCALITIES = frozenset({
+    "new haven", "west haven", "east haven", "north haven", "hartford", "west hartford",
+    "east hartford", "stamford", "new london", "bridgeport", "greenwich", "waterbury",
+    "norwalk", "danbury", "new britain", "milford", "fairfield", "middletown",
+})
 DIRECTIONS = frozenset("""
     n s e w ne nw se sw north south east west northeast northwest southeast southwest
 """.split())
@@ -374,8 +387,10 @@ def named_component(tokens, words):
     else:
         name = REGION.sub("", name)
     name = LANDMARK.sub("", name)
-    if name in {"lake district", "cottage grove", "cottage lake", "cottage city", "flat rock", "flat top",
-                "sault ste marie", "ste genevieve", "ste anne"}:
+    if name in {
+        "lake district", "lane county", "court house", "road town", "cottage grove", "cottage lake",
+        "cottage city", "flat rock", "flat top", "sault ste marie", "ste genevieve", "ste anne",
+    }:
         return True
     words = name.split()
     if len(words) == 3 and words[1] == "st":
@@ -435,25 +450,30 @@ def place_label(name):
             dwelling = True
         for i, word in enumerate(words):
             following = words[i + 1] if i + 1 < len(words) else ""
-            # Lake District and Lane County start with geographic terms.
-            # Only a suffix following a name supplies street evidence.
-            if word == "broadway" or (i and word in STREET_FORMS):
-                street = True
-            if word not in STREET_TERMS:
+            if word not in STREET_FORMS:
                 continue
             if tokens[i] == "CT":
-                # CT qualifies a locality only at the end, optionally
-                # followed by a country. A further city suggests Court.
                 tail = words[i + 1:] + [w.lower() for part in components[index + 1:] for w in part]
-                if not tail or COUNTRY.fullmatch(" " + " ".join(tail)):
-                    continue
-                return False
-            if not i:
+                if tail and not COUNTRY.fullmatch(" " + " ".join(tail)):
+                    return False
+                if i and " ".join(words[:i]) not in CT_LOCALITIES:
+                    street = True
                 continue
+            if word == "st" and i and words[i - 1] == "of" and following in SAINT_NAMES:
+                continue
+            if not i:
+                if word == "broadway" or (following and word in STREET_PREFIX):
+                    if following in DIRECTIONS or words[-1] in DIRECTIONS:
+                        return False
+                    street = True
+                continue
+            street = True
             if following in DIRECTIONS:
                 return False
-            if word == "st" and words[i - 1] == "of" and following in SAINT_NAMES:
-                continue
+            if not following and index + 1 < len(components):
+                qualifier = components[index + 1]
+                if len(qualifier) == 1 and qualifier[0].lower() in DIRECTIONS and qualifier[0] not in REGION_CODES:
+                    return False
             if word in STREET_SUFFIX:
                 return False
     return not (dwelling and street)

@@ -3004,12 +3004,20 @@ test("pinned local history distinguishes observations, claims and people", async
     "Flat Top, WV","Flat Rock CT","Cottage Grove, CT","Sault Ste. Marie, Ontario",
     "Dove Cottage, Grasmere, Lake District","Cottage Grove, Lane County, Oregon",
     "Rose Cottage, Lake Geneva","Dove Cottage, Lake District National Park","Flat Rock, Lane County, Oregon",
+    "Rose Cottage, Lane County, Oregon","Rose Cottage, St. Louis","Rose Cottage, Road Town, BVI",
+    ...["New Haven","Hartford","New London"].flatMap(city=>[" CT",", CT"," CT, US",", CT, USA"].map(
+      state=>"Rose Cottage, "+city+state)),
     "Three Rivers, CT","Cottage Grove, OR","Court House, VA","Road Town, BVI"];
   const excluded = [
     ...["Main Street","Downing Street","Market Street","Market St.","Elm Road","Maple Ave"].flatMap(
       name=>[name+" Springfield",name+", Springfield"]),
     ...["Bay St. Toronto","Lake St Chicago","Lake St. Chicago","East St. London"].flatMap(
       name=>[name,name.replace(/ (\w+)$/,", $1")]),
+    ...["Meadow","Meadows","Spring","Springs","Pine","Pines","Shore","Shores","Branch","Branches",
+      "Ferry","Ferries"].flatMap(suffix=>["NW","South","N.E."].map(dir=>"Elm "+suffix+" "+dir+", Springfield")),
+    "Avenue of the Americas NW, New York","Elm Meadows, NW, Springfield","Main Meadows South",
+    "The Cottage, Avenue of the Americas, New York","The Cottage, Avenue Montaigne, Paris",
+    "Rose Cottage, New Haven CT, Springfield","The Cottage, Old Mill CT","Rose Cottage, New Haven Ct",
     "Ten Elm Meadows, Springfield","Ten Elm Springs, Springfield","One Elm, London","Ten, Elm Meadows",
     "Ten Elm Mdws","Ten Elm Spgs","One World Trade Center Road","One Tree Hill Rd","Seven Mile Bridge Drive",
     "Bay St. Louis Street","One Bay St. Louis","Main St. Paul","Bay St. Louis Apt B",
