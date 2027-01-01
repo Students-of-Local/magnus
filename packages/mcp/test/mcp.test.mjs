@@ -2979,7 +2979,7 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.deepEqual(result.profiles[id].map(e=>[e.line,e.role]),[[1,"author"],[2,"self"],[3,"author"],[4,"author"],[5,"author"]]);
   assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
   const address = "Flat Two, Ten Downing Mews, London";
-  const localities = [
+  const localities = ["East Village, New York","West Village, New York","East River Park, New York","Box Hill, Victoria",
     "Storgatan, Stockholm","Kerkstraat, Amsterdam","Camino Real, Madrid","Rua Nova, Lisboa","Rua dos Fanqueiros, Lisboa","Kirkeveien, Oslo",
     "North Cascades National Park, Washington","Gateway Arch St. Louis MO","Fire Island, NY","Valley of Fire State Park, Nevada",
     "Gateway Arch, St. Louis, MO","Rose House, Mountlake Terrace, WA","New Haven CT","New Haven, CT","East St. Louis","Mount St. Helens","Montréal",
@@ -3013,8 +3013,8 @@ test("pinned local history distinguishes observations, claims and people", async
     "Downtown St. Paul, MN","Grand Island NE","Grand Island, NE","Grand Island NE, U.S.","Federal Way, WA, U.S.","Elm Grove, West Virginia",
     "Rose Cottage, Street, Somerset","Empire State Building, New York, NY","Central Park, New York, N.Y.","Central Park, New York, NY",
     "West Point, New York","North Island, New Zealand","Hyde Park, Sydney, New South Wales, Australia","Building A, University Campus",
-    ...["Bennelong Point","Circular Quay"].map(place=>"Sydney Opera House, "+place+", Sydney, New South Wales, Australia"),
-    "Rose Cottage, Lane County, Oregon","Rose Cottage, St. Louis","Rose Cottage, Road Town, BVI",
+    ...["Bennelong Point","Circular Quay","Sydney Harbor","Sydney Harbour"].map(place=>"Sydney Opera House, "+place+", Sydney, New South Wales, Australia"),
+    "Rose Cottage, Lane County, Oregon","Rose Cottage, St. Louis","Rose Cottage, Road Town, BVI","Sydney Opera House, Sydney Harbor, Australia",
     ...["New Haven","Hartford","New London"].flatMap(city=>[" CT",", CT"," CT, US",", CT, USA"].map(state=>"Rose Cottage, "+city+state)),
     "Three Rivers, CT","Cottage Grove, OR","Court House, VA","Road Town, BVI"];
   const excluded = [" ", ".", ",", "'", "---", "’", ", .-'",
@@ -3022,7 +3022,7 @@ test("pinned local history distinguishes observations, claims and people", async
     "Storgatan sjuttiofem, Stockholm","Camino Real doscientos, Madrid","Postfach zwölf, Berlin","Main St. Louis MO","Rua Nova dezoito, Lisboa",
     "Rua Nova dez, Lisboa","GPO Box ABC, Sydney","G.P.O. Box ABC, Sydney","Locked Bag ABC, Sydney","Camino Real dos, Madrid",
     "Rua dos Fanqueiros oito, Lisboa","Lindenvej fire, Copenhagen",...["sju","åtte","åttifire","etthundreogåtte"].map(n=>"Kirkeveien "+n+", Oslo"),
-    ...[" ","  ","-","."].flatMap(sep=>["Post Office"+sep+"Box ABC, Boston","Boîte"+sep+"postale douze, Paris"]),
+    ...[" ","  ","-","."].flatMap(sep=>["Post Office"+sep+"Box ABC, Boston","Boîte"+sep+"postale douze, Paris","Postal"+sep+"Box ABC, Boston"]),
     ...["College Place","Federal Way","Mountlake Terrace"].map(name=>"Building A, Old "+name+", Seattle, WA"),
     ...["Main Street","Downing Street","Market Street","Market St.","Elm Road","Maple Ave"].flatMap(name=>[name+" Springfield",name+", Springfield"]),
     ...["Bay St. Toronto","Lake St Chicago","Lake St. Chicago","East St. London"].flatMap(name=>[name,name.replace(/ (\w+)$/,", $1")]),
@@ -3044,7 +3044,7 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["Hauptstraße","Lindenweg"].flatMap(road=>[road+" NW, Berlin","NW "+road+", Berlin"]),
     ...["Building A","The Cottage","Tower A","Rose House","Rose Lodge","Gebäude A","Haus A","Edificio A"].flatMap(premise=>
       ["Via Roma, Rome","Main Place, Springfield","Hauptstraße, Berlin","Hauptstrasse, Berlin"].map(street=>premise+", "+street)),
-    "Elm Grove S.W.","Main Place S","Ten Main CT",
+    "Elm Grove S.W.","Main Place S","Ten Main CT","East River Park Road, New York","Sydney Opera House, Main Place, Sydney Harbor",
     ...["CT","Ct","C.T."].flatMap(ct=>["NW MAIN "+ct,"NW MAIN "+ct+", USA","Main "+ct+" NW"]),
     "Elm Meadows, N.W., Springfield","Downtown Bay St. Toronto","Downtown Main St. Paul","Downtown East St. Louis Road","Grand Island NE, Springfield",
     "Ten Elm Meadows, Springfield","Ten Elm Springs, Springfield","One Elm, London","Ten, Elm Meadows","Ten Elm Mdws","Ten Elm Spgs",

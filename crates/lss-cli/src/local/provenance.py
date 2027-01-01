@@ -334,13 +334,13 @@ VENUES = PREMISES.union("uptown midtown downtown park plaza museum square garden
 GEOGRAPHY = frozenset("""rivers hills oaks lakes forks springs bridges falls islands peaks pines cities corners points palms harbors harbours sisters
     dials mountains valleys beaches rocks cliffs wells canyons ponds parks trees meadows creeks bays""".split())
 CJK_NUMBER = "[〇零一二三四五六七八九十百千万萬壱壹弐贰貳参參叁肆伍陸陆柒捌玖拾佰仟廿卅两兩]"
-POSTAL = re.compile(r"\b(?:rue|calle|avenida|(?:(?:[a-z] ?)?p ?o|post ?office) ?(?:box|drawer)|p ?o ?b|post ?fach|"
-                    r"(?:locked|private|post ?office|postal) ?(?:mail ?)?bag|private ?mail ?box|poste ?restante|"
-                    r"post ?(?:bus|boks|box|ilokero|lagernd)|boite ?postale|casella ?postale|apartado|caixa ?postal|case ?postale)\b|"
+POSTAL = re.compile(r"\b(?:rue|calle|avenida|(?:(?:(?:[a-z] ?)?p ?o|post(?:al)?(?: ?office)?|locked|private)(?: ?mail)?|mail|letter) ?(?:box(?:es)?|drawer|bag|bin)|"
+                    r"p ?[om] ?b|parcel ?locker|lock ?box|general delivery|mail ?stop|poste ?restante|post ?(?:fach|bus|boks|ilokero|lagernd)|"
+                    r"boite ?(?:postale|aux lettres)|casella ?postale|apartado|caixa ?postal|case ?postale)\b|私書箱|邮政信箱|郵政信箱|"
                     rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之] *{CJK_NUMBER})", re.I)
-QUALIFIER = re.compile(r"\b(?:(?:north|south|east|west) (?:point|island|river|bend|meadow|bay|fork|shore|lake|hill)|"
-                       r"south lake tahoe|federal way|college place|mountlake terrace|lincoln center|grand island|"
-                       r"circular quay|bennelong point|covent garden|tower bridge(?: london)?|lake district|^lane county|"
+QUALIFIER = re.compile(r"\b(?:(?:north|south|east|west) (?:point|island|river|bend|meadow|bay|fork|shore|lake|hills?|village|heights|valley|harbou?r|beach|end|side)"
+                       r"(?: park| gardens| bridge| reserve| preserve| waterfront)?|south lake tahoe|federal way|college place|mountlake terrace|"
+                       r"lincoln center|grand island|circular quay|bennelong point|covent garden|tower bridge(?: london)?|lake district|^lane county|"
                        r"^(?:court house|road town|cottage (?:grove|lake|city)|flat (?:rock|top)|sault ste marie|ste (?:genevieve|anne)))$")
 # Match whole number words, including inflections and compound hundreds.
 DE = r"(?:ein|zwei|drei|vier|fue?nf|sechs|sieben|acht|neun)"
@@ -426,14 +426,13 @@ def place_label(name):
         words = [t.lower() for t in tokens]
         # Strip the country and region once for both locality and landmark recognition.
         local = COUNTRY.sub("", " ".join(words))
-        end = local.count(" ") + 1
-        landmark = local.rsplit(" ", 1)[0] if end > 2 and tokens[end - 1] in REGION_CODES else REGION.sub("", local)
+        last = local.count(" ")
+        landmark = local.rsplit(" ", 1)[0] if last >= 2 and tokens[last] in REGION_CODES else REGION.sub("", local)
         count = address_prefix(landmark, words, area[start:])
         for i, word in enumerate(words[:-1]):
             if word not in {"north", "south", "east", "west"} or (i and not LANDMARK.search(" ".join(words[:i]))):
                 continue
-            j = start + i
-            tail = area[j + 2:]
+            j, tail = start + i, area[start + i + 2:]
             state = len(tail) == 1 and flat[j + 2] in REGION_CODES and tail != ["ct"] or REGION.fullmatch(" " + " ".join(tail))
             if LANDMARK.search(landmark) or (j and state and words[i + 1] not in DIRECTIONS and words[i + 1] not in STREET_FORMS):
                 directions.discard(j)
@@ -467,6 +466,8 @@ def place_label(name):
                 if directional or (tail and not COUNTRY.fullmatch(" " + " ".join(tail))):
                     return False
                 street |= bool(i and " ".join(words[:i]) not in CT_LOCALITIES)
+                continue
+            if word in {"harbor", "bay", "river"} and i and re.fullmatch(r"(.+) opera house \1", " ".join(area[:start + i])):
                 continue
             if word == "st" and i and words[i - 1] == "of" and following in SAINT_NAMES:
                 continue
