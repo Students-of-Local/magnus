@@ -333,12 +333,14 @@ SAINT_PLACES = frozenset("""bay-louis bury-edmunds fort-james fort-john lake-cla
     port-joe port-lucie port-john cape-george fort-george""".split())
 SAINT_NAMES = frozenset("""albans andrews augustine catherine clair cloud david edmunds francis george helens james john joseph
     lawrence louis lucia lucie luke mark martin mary michael michel paul peter petersburg thomas vincent""".split())
-VENUES = PREMISES.union("uptown midtown downtown park plaza museum square garden gardens bridge station theater theatre gallery library center centre hall cathedral".split())
+VENUES = PREMISES.union("uptown midtown downtown park plaza museum square garden gardens bridge station theater theatre gallery library center centre hall cathedral "
+                        "arch stadium memorial monument palace chapel university arena airport opera abbey basilica aquarium courthouse zoo amphitheater lighthouse castle".split())
 GEOGRAPHY = frozenset("""rivers hills oaks lakes forks springs bridges falls islands peaks pines cities corners points
     palms harbors harbours sisters dials mountains valleys beaches rocks cliffs wells canyons ponds parks trees meadows
     creeks bays""".split())
 CJK_NUMBER = "[〇零一二三四五六七八九十百千万萬壱壹弐贰貳参參叁肆伍陸陆柒捌玖拾佰仟廿卅两兩]"
-POSTAL = re.compile(r"\b(?:rue|calle|avenida|p[. ]*o[. ]*box|post office box)\b|"
+POSTAL = re.compile(r"\b(?:rue|calle|avenida|p[. ]*o[. ]*box|post office box|postfach|"
+                    r"postbus|postboks|postbox|postilokero|boite postale|casella postale|apartado(?: de correos)?|caixa postal|case postale|postlagernd)\b|"
                     rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之] *{CJK_NUMBER})", re.I)
 QUALIFIER = re.compile(r"\b(?:(?:north|south|east|west) (?:point|island|river|bend|meadow|bay|fork|shore|lake|hill)|"
                        r"south lake tahoe|federal way|college place|mountlake terrace|lincoln center|grand island|"
@@ -355,22 +357,26 @@ HOUSE_NUMBER = re.compile(
     r"un|una|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|treize|quatorze|quinze|seize|vingts?|trente|quarante|cinquante|soixante|"
     r"um|dois|dos|tres|cuatro|quatro|cinco|seis|siete|sete|ocho|oito|nueve|diez|dez|once|doce|doze|trece|catorce|"
     r"quince|treze|catorze|dez[ae](?:sseis|ssete|nove)|dieci(?:seis|siete|ocho|nueve)|veint[ei](?:uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)?|"
+    r"ciento|(?:dos|tres|cuatro|seis|sete|ocho|nove)cient[oa]s|quinient[oa]s|duzent[oa]s|trezent[oa]s|(?:quatro|seis|sete|oito|nove)cent[oa]s|quinhent[oa]s|"
     r"vinte|trinta|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|quarenta|cinquenta|sessenta|oitenta|cien|cem|mil|"
-    r"(?:(?:een|twee|drie|vier|vijf|zes|zeven|acht|negen)(?:en|honderd)?|honderd|tien|elf|twaalf|dertien|veertien|twintig|dertig|veertig|tig){1,5}|"
-    r"(?:en|ett|tva|to|fyra|fire|fem|sex|seks|sju|syv|atta|otte|ni|nio|tio|ti|elva|elleve|tolv|tjugo|tyve|tretton|tretten|fjorton|fjorten|"
-    r"femton|femten|sexton|sjutton|arton|nitton|hundra|hundrede|yksi|kaksi|kolme|nelja|viisi|kuusi|seitseman|kahdeksan|yhdeksan|kymmenen|sata|toista|kymmenta){1,6}")
+    r"(?:(?:een|twee|drie|vier|vijf|zes|zeven|acht|negen)(?:en|honderd)?|honderd|tien|elf|twaalf|dertien|veertien|"
+    r"vijftien|zestien|zeventien|achttien|negentien|twintig|dertig|veertig|vijftig|zestig|zeventig|tachtig|negentig|duizend){1,7}|"
+    r"(?:en|ett|tva|to|tre|fyra|fire|fem|sex|seks|sju|syv|atta|otte|ni|nio|tio|ti|elva|elleve|tolv|tjugo|tyve|tretton|tretten|fjorton|fjorten|"
+    r"femton|femten|sexton|seksten|sjutton|sytten|arton|atten|nitton|nitten|trettio|fyrtio|femtio|sextio|sjuttio|attio|nittio|"
+    r"tredive|fyrre|halvtreds|halvfjerds|firs|halvfems|og|tjue|tretti|f[øo]rti|femti|seksti|sytti|atti|nitti|hundra|hundrede?|tusen|tusind|"
+    r"yksi|kaksi|kolme|nelja|viisi|kuusi|seitseman|kahdeksan|yhdeksan|kymmenen|sata|sataa|toista|kymmenta|tuhat){1,7}")
 NUMBERS = frozenset("""zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen
     seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand""".split())
 
 
-def address_prefix(tokens, words, region):
+def address_prefix(tokens, words, area):
     # Strip a geographic suffix without hiding address terms before it.
     name = COUNTRY.sub("", " ".join(words))
     end = name.count(" ") + 1
     name = name.rsplit(" ", 1)[0] if end > 2 and tokens[end - 1] in REGION_CODES else REGION.sub("", name)
     name = LANDMARK.sub("", name)
     if (match := QUALIFIER.search(name)) and not any(map(HOUSE_NUMBER.fullmatch, name[:match.start()].casefold().split())):
-        if match[0] in {"federal way", "college place", "mountlake terrace"} and region not in {"wa", "washington"}:
+        if match[0] in {"federal way", "college place", "mountlake terrace"} and area[len(name.split()):] not in (["wa"], ["washington"]):
             return len(words)
         return len(name[:match.start()].split())
     parts = name.split()
@@ -397,25 +403,21 @@ def direction_context(tokens):
     end = len(words) - int(words[-1:] == ["ct"])
     if end >= 2 and " ".join(words[end - 2:end]) in CT_LOCALITIES:
         del words[end - 2:]
-    return {i for i, word in enumerate(words) if word in DIRECTIONS}, area.rsplit(" ", 1)[-1]
+    return {i for i, word in enumerate(words) if word in DIRECTIONS}, area.split()
 
 
 def place_label(name):
     if not isinstance(name, str) or not 0 < len(name) <= 160:
         return False
-    # Validate a copy. Preserve the literal spelling at its original pointer.
-    text = unicodedata.normalize("NFC", name)
+    # Validate a copy, allowing combining marks only after a letter.
     attached = False
-    for c in text:
-        if c.isalpha():
-            attached = True
-        elif c in " .,-'’":
-            attached = False
-        elif not (attached and unicodedata.category(c) in ("Mn", "Mc")):
+    for c in unicodedata.normalize("NFC", name):
+        if attached and unicodedata.category(c) in ("Mn", "Mc"):
+            continue
+        attached = c.isalpha()
+        if not attached and c not in " .,-'’":
             return False
-    # Fold accents and compatibility forms for comparison only.
-    folded = "".join(c for c in unicodedata.normalize("NFKD", text)
-                     if not unicodedata.category(c).startswith("M"))
+    folded = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.category(c).startswith("M"))
     # Normalize possessives and dotted region codes before looking for compass directions.
     folded = re.sub(r"(?<=\w)['’]s\b", "", folded, flags=re.I)
     folded = re.sub(r"\b([A-Z])\. *([A-Z])\b", lambda m: m[1] + m[2] if m[1] + m[2] in REGION_CODES else m[0], folded)
@@ -425,24 +427,32 @@ def place_label(name):
     flat = [t for part in components for t in part]
     if [t.lower() for t in flat] in (["apt"], ["apt", "france"]):
         return True
-    directions, region = direction_context(flat)
+    directions, area = direction_context(flat)
     candidates, borders, offset = [], set(), 0
     for tokens in components:
         start, offset = offset, offset + len(tokens)
         words = [t.lower() for t in tokens]
-        count = address_prefix(tokens, words, region)
+        count = address_prefix(tokens, words, area[start:])
+        if len(words) >= 2 and words[0] in {"north", "south", "east", "west"}:
+            tail = area[start + 2:]
+            landmark = " ".join(words[:-1]) if tokens[-1] in REGION_CODES else REGION.sub("", " ".join(words))
+            state = len(tail) == 1 and flat[start + 2] in REGION_CODES and tail != ["ct"] or REGION.fullmatch(" " + " ".join(tail))
+            if LANDMARK.search(landmark) or (start and state and words[1] not in DIRECTIONS and words[1] not in STREET_FORMS):
+                directions.discard(start)
         if count < len(words):
             # Only the initial compass word belongs to the matched locality.
             borders.update(range(start - 1, offset + 1))
             directions.discard(start + count)
         if count:
             candidates.append((start, start + count, tokens[:count], words[:count]))
-    # Only unresolved components can supply street or premise evidence.
     dwelling = street = False
     for start, offset, tokens, words in candidates:
         if not UNITS.isdisjoint(words) or not NUMBERS.isdisjoint(words):
             return False
-        dwelling |= any(HOUSE_NUMBER.fullmatch(w.casefold()) for w in words) or not PREMISES.isdisjoint(words)
+        # An interior "en" can join locality names, but still counts beside a road.
+        road = not STREET_FORMS.isdisjoint(words) or any(w.casefold().endswith(ROAD_ENDINGS) for w in words)
+        dwelling |= not PREMISES.isdisjoint(words) or any(HOUSE_NUMBER.fullmatch(w.casefold()) for j, w in enumerate(words)
+                                                         if w != "en" or road or j in (0, len(words) - 1))
         dwelling |= bool(re.fullmatch(r"[a-z]{3,} [a-z]", " ".join(words)))
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
         for i, word in enumerate(words):

@@ -2979,52 +2979,50 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.deepEqual(result.profiles[id].map(e=>[e.line,e.role]),[[1,"author"],[2,"self"],[3,"author"],[4,"author"],[5,"author"]]);
   assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
   const address = "Flat Two, Ten Downing Mews, London";
-  const localities = ["New Haven CT","New Haven, CT","East St. Louis","Mount St. Helens",
-    "Montréal","Montre\u0301al","Thousand Oaks, CA","Seven Hills, Ohio",
-    "Federal Way","Federal Way, WA","College Place, WA","Crescent City, CA","Downtown, Thousand Oaks, CA",
-    "California, Thousand Oaks","Ohio, Seven Hills","दिल्ली","Sydney Opera House",
-    "Flat Rock, NC","Flat Rock, MI","Lane County, Oregon","Mountlake Terrace, WA","Terrace, BC",
-    "Three Rivers CT","Seven Hills CT","Seven Hills, CT","Thousand Oaks CT",
-    "Royal Opera House, Covent Garden, London","Sydney Opera House, Circular Quay, Sydney",
-    "Sydney Opera House, Bennelong Point, Sydney","Opera House, Thousand Oaks, CA",
-    "Crystal Cove","Natchez Trace, Tennessee","Port St. Lucie","Fort St. John","Bay St. Louis",
-    "Bury St Edmunds, Suffolk","Bury St. Edmunds","Cathedral of St. Paul, Minnesota",
-    "Mont St. Michel","Mont Saint Michel","Greater St. Louis","Greater Saint Louis","Lake St. Clair",
-    "One Tree Hill, Auckland","Two Medicine Lake, Montana","One World Trade Center, New York",
-    "Seven Mile Bridge, Florida","Nine Mile Falls","Three Mile Island","Four Corners","Two Harbors, MN",
-    "Three Rivers CT USA","Seven Hills OH","Bay St. Louis MS","Thousand Islands","Twenty-Nine Palms",
-    "East St. Louis Illinois","East St. Louis, Illinois","Bury St Edmunds Suffolk",
-    "Mount St. Helens National Volcanic Monument","Mount St. Helens National Volcanic Monument Washington",
-    "Thousand Oaks California","Thousand Oaks, California","Seven Hills Ohio","Three Rivers Connecticut",
-    "Fort St. John British Columbia","New Haven CT, USA","Cottage Grove Oregon",
+  const localities = [
+    "Storgatan, Stockholm","Kerkstraat, Amsterdam","Camino Real, Madrid","Place de la Rotonde, Aix-en-Provence","Place de la Rotonde, Aix en Provence",
+    "North Cascades National Park, Washington","Yellowstone National Park, West Yellowstone, MT","Gateway Arch St. Louis MO",
+    "Gateway Arch, St. Louis, MO","Rose House, Mountlake Terrace, WA","New Haven CT","New Haven, CT","East St. Louis","Mount St. Helens",
+    "Montréal","Montre\u0301al","Thousand Oaks, CA","Seven Hills, Ohio","Federal Way","Federal Way, WA","College Place, WA","Crescent City, CA",
+    "Downtown, Thousand Oaks, CA","California, Thousand Oaks","Ohio, Seven Hills","दिल्ली","Sydney Opera House","Flat Rock, NC","Flat Rock, MI",
+    "Lane County, Oregon","Mountlake Terrace, WA","Terrace, BC","Three Rivers CT","Seven Hills CT","Seven Hills, CT","Thousand Oaks CT",
+    "Royal Opera House, Covent Garden, London","Sydney Opera House, Circular Quay, Sydney","Sydney Opera House, Bennelong Point, Sydney",
+    "Opera House, Thousand Oaks, CA","Crystal Cove","Natchez Trace, Tennessee","Port St. Lucie","Fort St. John","Bay St. Louis",
+    "Bury St Edmunds, Suffolk","Bury St. Edmunds","Cathedral of St. Paul, Minnesota","Mont St. Michel","Mont Saint Michel","Greater St. Louis",
+    "Greater Saint Louis","Lake St. Clair","One Tree Hill, Auckland","Two Medicine Lake, Montana","One World Trade Center, New York",
+    "Seven Mile Bridge, Florida","Nine Mile Falls","Three Mile Island","Four Corners","Two Harbors, MN","Three Rivers CT USA","Seven Hills OH",
+    "Bay St. Louis MS","Thousand Islands","Twenty-Nine Palms","East St. Louis Illinois","East St. Louis, Illinois","Bury St Edmunds Suffolk",
+    "Mount St. Helens National Volcanic Monument","Mount St. Helens National Volcanic Monument Washington","Thousand Oaks California",
+    "Thousand Oaks, California","Seven Hills Ohio","Three Rivers Connecticut","Fort St. John British Columbia","New Haven CT, USA",
+    "Cottage Grove Oregon",
     ...["US","U.S.","USA","U.S.A.","United States","United States of America"].flatMap(country=>[
       "New Haven, CT, "+country,"New Haven CT, "+country,"East St. Louis IL "+country,
       "East St. Louis Illinois "+country,"Thousand Oaks CA "+country,"Thousand Oaks California "+country]),
-    "Anne Hathaway's Cottage, Stratford-upon-Avon","Dove Cottage, Grasmere","Apt, France",
-    "Flat Top, WV","Flat Rock CT","Cottage Grove, CT","Sault Ste. Marie, Ontario",
-    "Dove Cottage, Grasmere, Lake District","Cottage Grove, Lane County, Oregon",
-    "Rose Cottage, Lake Geneva","Dove Cottage, Lake District National Park","Flat Rock, Lane County, Oregon",
-    "Clara-Zetkin-Park, Leipzig","Hauptstraße, Leipzig","Rose House, Grand Island, NE","Rose Lodge, Grand Island NE","Tower Bridge London",
+    "Anne Hathaway's Cottage, Stratford-upon-Avon","Dove Cottage, Grasmere","Apt, France","Flat Top, WV","Flat Rock CT","Cottage Grove, CT",
+    "Sault Ste. Marie, Ontario","Dove Cottage, Grasmere, Lake District","Cottage Grove, Lane County, Oregon","Rose Cottage, Lake Geneva",
+    "Dove Cottage, Lake District National Park","Flat Rock, Lane County, Oregon","Clara-Zetkin-Park, Leipzig","Hauptstraße, Leipzig",
+    "Rose House, Grand Island, NE","Rose Lodge, Grand Island NE","Tower Bridge London",
     ...["Memorial Park, St. Louis, MO","Memorial Park, East St. Louis, IL","Memorial Park, Thousand Oaks, CA",
       "Howard Park, South Bend, IN","Potawatomi Park, South Bend, Indiana","Memorial Park, North Bay, Ontario"
     ].flatMap(label=>[label,label.replace(", "," "),label.replaceAll(", "," ")]),
-    "Rose House, Federal Way, WA","Rose Lodge, College Place, WA","Metropolitan Opera House, Lincoln Center, New York",
-    "東京","東京都新宿区西新宿","六本木","八王子市","Lindenweg, Berlin","Via Roma, Roma","Haus A, Berlin",
-    "Hauptstraße, Berlin","Rose House, Rome","Rose Lodge, Berlin","Rose House, Lake District",
-    "Queen's Park, Toronto","St. Peter's Square, Vatican City","King’s Cross Station, London","St. James's Park, London",
-    "King’s Park, Perth","Tower Bridge, London","Kruger National Park, South Africa","Elizabeth Park, West Hartford, CT",
-    "South Bend, IN","North Bay, Ontario","East Meadow, NY","Thousand Oaks C.A.","East St. Louis I.L.","West Hartford C.T.",
-    "Downtown East St. Louis, IL","Downtown, East St. Louis, IL","Downtown St. Paul, MN",
-    "Grand Island NE","Grand Island, NE","Grand Island NE, U.S.","Federal Way, WA, U.S.","Elm Grove, West Virginia",
-    "Rose Cottage, Street, Somerset","Empire State Building, New York, NY",
-    "Central Park, New York, N.Y.","Central Park, New York, NY","West Point, New York","North Island, New Zealand",
-    "Hyde Park, Sydney, New South Wales, Australia","Building A, University Campus",
+    "Rose House, Federal Way, WA","Rose Lodge, College Place, WA","Metropolitan Opera House, Lincoln Center, New York","東京","東京都新宿区西新宿","六本木",
+    "八王子市","Lindenweg, Berlin","Via Roma, Roma","Haus A, Berlin","Hauptstraße, Berlin","Rose House, Rome","Rose Lodge, Berlin",
+    "Rose House, Lake District","Queen's Park, Toronto","St. Peter's Square, Vatican City","King’s Cross Station, London",
+    "St. James's Park, London","King’s Park, Perth","Tower Bridge, London","Kruger National Park, South Africa",
+    "Elizabeth Park, West Hartford, CT","South Bend, IN","North Bay, Ontario","East Meadow, NY","Thousand Oaks C.A.","East St. Louis I.L.",
+    "West Hartford C.T.","Downtown East St. Louis, IL","Downtown, East St. Louis, IL","Downtown St. Paul, MN","Grand Island NE",
+    "Grand Island, NE","Grand Island NE, U.S.","Federal Way, WA, U.S.","Elm Grove, West Virginia","Rose Cottage, Street, Somerset",
+    "Empire State Building, New York, NY","Central Park, New York, N.Y.","Central Park, New York, NY","West Point, New York",
+    "North Island, New Zealand","Hyde Park, Sydney, New South Wales, Australia","Building A, University Campus",
     ...["Bennelong Point","Circular Quay"].map(place=>"Sydney Opera House, "+place+", Sydney, New South Wales, Australia"),
     "Rose Cottage, Lane County, Oregon","Rose Cottage, St. Louis","Rose Cottage, Road Town, BVI",
     ...["New Haven","Hartford","New London"].flatMap(city=>[" CT",", CT"," CT, US",", CT, USA"].map(
       state=>"Rose Cottage, "+city+state)),
     "Three Rivers, CT","Cottage Grove, OR","Court House, VA","Road Town, BVI"];
   const excluded = [
+    "Kerkstraat tachtig, Amsterdam","Kerkstraat drieëntachtig, Amsterdam","Storgatan trettio, Stockholm","Storgatan-en-Stockholm","Storgatan sjuttiofem, Stockholm",
+    "Camino Real doscientos, Madrid","Postfach zwölf, Berlin","Main St. Louis MO",
+    ...["College Place","Federal Way","Mountlake Terrace"].map(name=>"Building A, Old "+name+", Seattle, WA"),
     " ", ".", ",", "'", "---", "’", ", .-'",
     ...["Main Street","Downing Street","Market Street","Market St.","Elm Road","Maple Ave"].flatMap(
       name=>[name+" Springfield",name+", Springfield"]),
@@ -3032,9 +3030,8 @@ test("pinned local history distinguishes observations, claims and people", async
       name=>[name,name.replace(/ (\w+)$/,", $1")]),
     ...["Meadow","Meadows","Spring","Springs","Pine","Pines","Shore","Shores","Branch","Branches",
       "Ferry","Ferries"].flatMap(suffix=>["NW","South","N.E."].map(dir=>"Elm "+suffix+" "+dir+", Springfield")),
-    "Avenue of the Americas NW, New York","Elm Meadows, NW, Springfield","Main Meadows South",
-    "The Cottage, Avenue of the Americas, New York","The Cottage, Avenue Montaigne, Paris",
-    "Rose Cottage, New Haven CT, Springfield","The Cottage, Old Mill CT","Rose Cottage, New Haven Ct",
+    "Avenue of the Americas NW, New York","Elm Meadows, NW, Springfield","Main Meadows South","The Cottage, Avenue of the Americas, New York",
+    "The Cottage, Avenue Montaigne, Paris","Rose Cottage, New Haven CT, Springfield","The Cottage, Old Mill CT","Rose Cottage, New Haven Ct",
     ...["Elm Meadows","Elm Meadow","Broadway","Avenue of the Americas"].flatMap(street=>
       ["NW","N.W.","North West","North-West","South-West","NE"].flatMap(dir=>
         [" ",", "].flatMap(before=>[" ",", "].map(after=>street+before+dir+after+"New York")))),
@@ -3051,12 +3048,11 @@ test("pinned local history distinguishes observations, claims and people", async
       ["Via Roma, Rome","Main Place, Springfield","Hauptstraße, Berlin","Hauptstrasse, Berlin"].map(street=>premise+", "+street)),
     "Elm Grove S.W.","Main Place S",
     ...["CT","Ct","C.T."].flatMap(ct=>["NW MAIN "+ct,"NW MAIN "+ct+", USA","Main "+ct+" NW"]),
-    "Elm Meadows, N.W., Springfield","Downtown Bay St. Toronto","Downtown Main St. Paul",
-    "Downtown East St. Louis Road","Grand Island NE, Springfield",
-    "Ten Elm Meadows, Springfield","Ten Elm Springs, Springfield","One Elm, London","Ten, Elm Meadows",
-    "Ten Elm Mdws","Ten Elm Spgs","One World Trade Center Road","One Tree Hill Rd","Seven Mile Bridge Drive",
-    "Bay St. Louis Street","One Bay St. Louis","Main St. Paul","Bay St. Louis Apt B",
-    "Downing Street London","Ten Elm Cove, Springfield","One Oak Trace, Springfield","Ten Main CT",
+    "Elm Meadows, N.W., Springfield","Downtown Bay St. Toronto","Downtown Main St. Paul","Downtown East St. Louis Road",
+    "Grand Island NE, Springfield","Ten Elm Meadows, Springfield","Ten Elm Springs, Springfield","One Elm, London","Ten, Elm Meadows",
+    "Ten Elm Mdws","Ten Elm Spgs","One World Trade Center Road","One Tree Hill Rd","Seven Mile Bridge Drive","Bay St. Louis Street",
+    "One Bay St. Louis","Main St. Paul","Bay St. Louis Apt B","Downing Street London","Ten Elm Cove, Springfield","One Oak Trace, Springfield",
+    "Ten Main CT",
     ...["Place","CT","Ct","Way","Court","Grove","Meadows"].flatMap(
       suffix=>["The Cottage Main "+suffix+", Ontario","The Cottage, Main "+suffix+", Springfield"]),
     ...["Apartment","Flat","Suite","Unit","Apt.","Ste.","Building","Bldg","Bldg.","Block","House","Tower"].flatMap(unit=>["A","AA","PH","Upper"].flatMap(
@@ -3064,14 +3060,13 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["Pine","Pines","Shore","Shores","Branch","Branches","Isle","Neck","Fork","Meadows"].flatMap(
       suffix=>["The Cottage","Rose Cottage","Flat Upper"].map(unit=>unit+", Elm "+suffix+", Springfield")),
     "Flat Upper","Flat Upper, Elm Something, London","Apt, Upper, Main Place","The Cottage, Broadway, Springfield",
-    "Flat AA, Main Place, London","Apartment AA, Main Place, Ontario","The Cottage, Main CT, US",
-    "The Cottage, MAIN CT, Springfield, IL","Main CT, Springfield","Residence Elm Place",
-    "Mount St. Helens National Volcanic Monument Rd","Thousand Oaks Road California",
+    "Flat AA, Main Place, London","Apartment AA, Main Place, Ontario","The Cottage, Main CT, US","The Cottage, MAIN CT, Springfield, IL",
+    "Main CT, Springfield","Residence Elm Place","Mount St. Helens National Volcanic Monument Rd","Thousand Oaks Road California",
     "Royal Opera House, Main Street, London","The Cottage, Main Place, Ontario",
     ...["Cove","Cv","Trace","Trce","Cir","Circle","Cres","Crescent","Ter","Terr","Terrace","Ct","Court","Ln","Lane"].flatMap(
       suffix=>["One Main "+suffix+" NW, Springfield","Ten Elm "+suffix+", Ottawa"]),
-    "One Main Cir NW, Washington, DC","One Main Ter, Springfield","Flat Two, London","Flat B, London",
-    "Ten, Elm Terrace, Springfield","Main Cir NW Washington DC","One Main St NW Washington DC","One Main St NW, Washington DC","Main St NW Washington DC",
+    "One Main Cir NW, Washington, DC","One Main Ter, Springfield","Flat Two, London","Flat B, London","Ten, Elm Terrace, Springfield",
+    "Main Cir NW Washington DC","One Main St NW Washington DC","One Main St NW, Washington DC","Main St NW Washington DC",
     "One College Place, WA","Ten Park Way","One Main Crescent, Ottawa","Ten Elm Circle","One Main St. N.E. Washington",
     "One Main St Springfield","Ｏｎｅ Main Way","\u0301Orphan","A \u0301B","Main St NW, Washington, DC","The Cottage, Main St. West, Toronto",
     "The Cottage, Main St W, Hamilton, ON","Main St. N.E.","Main St.W","One Infinite Loop","Broadway Ct","Market St., Springfield",
@@ -3079,8 +3074,7 @@ test("pinned local history distinguishes observations, claims and people", async
   const labels = [...excluded,...localities].flatMap(name=>[name,{"@type":"Place",name}]);
   // Keep each synchronous input below 128 KiB while checking every label against every field.
   for (const field of ["locationCreated","contentLocation","spatialCoverage"]) {
-    const example = obs(first.seen,{"@type":"Painting",[field]:labels});
-    const checked = run(lines([example])).pages[url][0].claims[0];
+    const checked = run(lines([obs(first.seen,{"@type":"Painting",[field]:labels})])).pages[url][0].claims[0];
     const prefix = checked.pointer+"/"+field+"/";
     assert.deepEqual(checked[field],localities.flatMap((name,i)=>{
       const index = 2*(excluded.length+i);
@@ -3106,8 +3100,7 @@ test("pinned local history distinguishes observations, claims and people", async
   const post = obs("2020-01-01T23:30:00Z", {"@type":"SocialMediaPosting",author:person,
     datePublished:"2019-01-02",contentLocation:"Berlin"});
   post.page.json_ld[0]["@graph"].push({"@type":types,creator:person,composer:person});
-  const credits = run(lines([artwork,post]));
-  const graph = "/page/json_ld/0/@graph/";
+  const credits = run(lines([artwork,post])), graph = "/page/json_ld/0/@graph/";
   assert.deepEqual(credits.profiles[id].map(e=>[e.line,e.role,e.claim_pointer,e.pointer,e.seen_utc]),[
     [1,"artist",graph+"0",graph+"0/artist/1","2020-01-02T02:00:00+00:00"],
     [1,"director",graph+"1",graph+"1/director","2020-01-02T02:00:00+00:00"],
@@ -3118,17 +3111,15 @@ test("pinned local history distinguishes observations, claims and people", async
     "@graph":[{"@type":"Book",editor:person,author:person}],creator:[person,[null,person]],artist:person});
   const root = graph+"0";
   assert.deepEqual(run(lines([ordered])).profiles[id].map(e=>[e.role,e.claim_pointer,e.pointer]),[
-    ["director",root,root+"/director"],
-    ...["editor","author"].map(role=>[role,root+"/@graph/0",root+"/@graph/0/"+role]),
-    ["creator",root,root+"/creator/0"],["creator",root,root+"/creator/1/1"],
-    ["artist",root,root+"/artist"]
+    ["director",root,root+"/director"], ...["editor","author"].map(role=>[role,root+"/@graph/0",root+"/@graph/0/"+role]),
+    ["creator",root,root+"/creator/0"],["creator",root,root+"/creator/1/1"],["artist",root,root+"/artist"]
   ]);
   const [earlier,later] = credits.pages[url];
   assert.deepEqual([earlier.claims[0].datePublished,earlier.claims[0].contentLocation[0].name],["2019-01-02","Berlin"]);
   assert.deepEqual(earlier.claims[1].type,types);
   const painting = later.claims[0];
   assert.equal(painting.dateCreated,"1911");
-  const claimAt = (name,path)=>({name,pointer:graph+"0/"+path});
+  const claimAt = (name,path)=>({name,pointer:root+"/"+path});
   assert.deepEqual(Object.keys(credits.profiles),[id]);
   assert.deepEqual(painting.artist[0],claimAt("J. Reed","artist/0"));
   assert.equal(JSON.stringify(credits).includes("SENTINEL"),false);
@@ -3139,8 +3130,7 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.deepEqual(painting.contentLocation,[claimAt("Kyoto","contentLocation")]);
   assert.deepEqual(painting.spatialCoverage,[claimAt("Lyon","spatialCoverage/name/0"),claimAt("Lyons","spatialCoverage/name/2")]);
   assert.deepEqual(later.claims.map(c=>c.type),["Painting","Movie",["Person","Photograph"],"WebPage"]);
-  const page = later.claims[3];
-  assert.deepEqual([page.dateCreated,page.datePublished,page.dateModified],["1900","1901","1902"]);
+  assert.deepEqual(["dateCreated","datePublished","dateModified"].map(key=>later.claims[3][key]),["1900","1901","1902"]);
   for (const claim of later.claims.slice(1)) assert.equal(claim.locationCreated,undefined);
   run(input.replace("SENTINEL","edited"),false,sha(input));
   const author = {...person,"@type":["Person"],birthDate:"1901",affiliation:"College",alumniOf:{name:"School"}};
