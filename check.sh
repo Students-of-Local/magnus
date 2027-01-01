@@ -5,7 +5,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$ROOT_DIR"
 
 # Skip debug symbols on hosted runners. Keep dev assertions and the release profile.
-if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+if [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]; then
   export CARGO_PROFILE_DEV_DEBUG="${CARGO_PROFILE_DEV_DEBUG:-0}"
 fi
 
@@ -30,7 +30,13 @@ fi
 evidence_pid=""
 if [[ "$OSTYPE" != msys* && "$OSTYPE" != cygwin* && "$OSTYPE" != win32* ]]; then
   echo "==> Offline evidence imports and search"
-  python3 -I scripts/check-evidence.py &
+  (
+    python3 -I scripts/check-evidence.py || {
+      status=$?
+      echo "Offline evidence failed (exit $status)" >&2
+      exit "$status"
+    }
+  ) &
   evidence_pid=$!
   # On an early SDK failure, reap the other suite and preserve the SDK exit code.
   trap 'wait "$evidence_pid" || :' EXIT
