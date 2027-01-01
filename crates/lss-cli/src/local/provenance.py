@@ -439,6 +439,8 @@ def place_label(name):
             attached = False
         elif not (attached and unicodedata.category(c) in ("Mn", "Mc")):
             return False
+    if not any(c.isalpha() for c in text):
+        return False
     # Compare on a folded copy so accents and full-width spellings cannot
     # split street tokens. The JSON pointer still refers to the input text.
     folded = "".join(c for c in unicodedata.normalize("NFKD", text)
