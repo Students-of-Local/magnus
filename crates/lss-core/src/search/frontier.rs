@@ -1,6 +1,7 @@
 //! Explicit cross-index discovery. Never expand the configured public presets here.
 use super::{SearchHit, Url, is_stopword};
 use crate::error::{LssError, Result};
+use std::cmp::Ordering;
 use std::collections::HashSet;
 
 pub(crate) fn selected(raw: &[String]) -> bool {
@@ -167,9 +168,9 @@ pub(super) fn catalog_query<'a>(source: &str, query: &'a str) -> &'a str {
 
 // Only infer a medium from a typed result. All remaining subject terms must
 // occur in its title or credit. Descriptions may mention unrelated works.
-fn direct_work(hit: &SearchHit, terms: &HashSet<String>, title: &str) -> bool {
+fn media_preference(hit: &SearchHit, terms: &HashSet<String>, title: &str) -> Ordering {
     if hit.category != "creative_asset" {
-        return false;
+        return Ordering::Equal;
     }
     if hit.source == "wikimedia"
         && !hit
@@ -178,7 +179,7 @@ fn direct_work(hit: &SearchHit, terms: &HashSet<String>, title: &str) -> bool {
             .and_then(|v| v.as_str())
             .is_some_and(|v| v.starts_with("image/"))
     {
-        return false;
+        return Ordering::Equal;
     }
     let cues: &[&str] = match hit.source.as_str() {
         "openverse" | "wikimedia" => &[
@@ -194,10 +195,13 @@ fn direct_work(hit: &SearchHit, terms: &HashSet<String>, title: &str) -> bool {
         "archive_audio" | "openverse_audio" => {
             &["recording", "recordings", "audio", "song", "songs"]
         }
-        _ => return false,
+        _ => return Ordering::Equal,
     };
+    if !cues.iter().any(|word| terms.contains(*word)) {
+        return Ordering::Equal;
+    }
     // A catalog can hold a discussion or a derivative alongside the work.
-    // Leave these searchable at their ordinary rank unless explicitly sought.
+    // Prefer other matches at equal coverage unless the modifier was sought.
     if [
         "hoax",
         "parody",
@@ -206,28 +210,31 @@ fn direct_work(hit: &SearchHit, terms: &HashSet<String>, title: &str) -> bool {
         "remix",
         "reenactment",
         "trailer",
-        "reaction",
         "debunked",
         "simulation",
     ]
     .iter()
     .any(|word| !terms.contains(*word) && super::contains_term(title, word))
     {
-        return false;
+        return Ordering::Less;
     }
     let credit = hit.author.as_deref().unwrap_or_default().to_lowercase();
     let mut subject = false;
-    let mut medium = false;
     for term in terms {
         if cues.contains(&term.as_str()) {
-            medium = true;
-        } else if super::contains_term(title, term) || super::contains_term(&credit, term) {
+            continue;
+        }
+        if super::contains_term(title, term) || super::contains_term(&credit, term) {
             subject = true;
         } else {
-            return false;
+            return Ordering::Equal;
         }
     }
-    medium && subject
+    if subject {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
 }
 
 // Count distinct whole terms once. Within a coverage band, give each host
@@ -282,12 +289,20 @@ pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
             let named = host.split(['.', '-']).any(|label| {
                 label.len() >= 3 && terms.contains(label) && super::contains_term(&title, label)
             });
-            let direct = paper.is_none() && direct_work(&hit, &terms, &title);
+            let preference = if paper.is_some() {
+                Ordering::Equal
+            } else {
+                media_preference(&hit, &terms, &title)
+            };
             Some((
-                if direct { terms.len() } else { count },
+                if preference.is_gt() {
+                    terms.len()
+                } else {
+                    count
+                },
                 host,
                 hit,
-                (direct, named),
+                (preference, named),
             ))
         })
         .collect();

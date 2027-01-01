@@ -2669,12 +2669,15 @@ mod tests {
         );
         original.score = 0.9;
         for modifier in ["hoax", "commentary", "parody", "trailer", "remix"] {
-            let typed = mk_hit(
+            let mut typed = mk_hit(
                 &format!("Orion launch {modifier}"),
                 "https://archive.example/work",
                 "archive_video",
                 "creative_asset",
             );
+            // Even a better scored derivative can mention the entire topic.
+            typed.snippet = "Orion launch footage".into();
+            typed.score = 1.;
             let mut hits = vec![typed.clone(), original.clone()];
             frontier::order("Orion launch footage", &mut hits);
             assert_eq!(hits[0].url, original.url);
