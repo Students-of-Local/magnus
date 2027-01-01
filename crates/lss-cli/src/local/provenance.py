@@ -283,13 +283,12 @@ def profile(node):
     return None
 
 
-CREDIT_ROLES = frozenset("author editor maintainer publisher copyrightHolder artist creator composer director".split())
+CREDIT_FIELDS = frozenset("@graph author editor maintainer publisher copyrightHolder artist creator composer director".split())
 WORKS = tuple("""Article NewsArticle BlogPosting SocialMediaPosting Book CreativeWork VisualArtwork Painting Sculpture
     Photograph ImageObject VideoObject AudioObject MusicRecording MusicComposition Movie ScholarlyArticle""".split())
 
 # Ambiguous suffixes like Terrace need a premise or a compass direction.
-STREET_SUFFIX = frozenset("""st street rd road av ave avenue dr drive ln lane blvd boulevard ct court pkwy parkway hwy highway pl
-    cir cres ter terr mews""".split())
+STREET_SUFFIX = frozenset("st street rd road av ave avenue dr drive ln lane blvd boulevard ct court pkwy parkway hwy highway pl cir cres ter terr mews".split())
 ROAD_TYPES = frozenset("strasse straße weg gasse platz via viale piazza vicolo corso strada rue calle rua avenida travessa camino paseo chemin quai".split())
 NORDIC_ROADS = tuple("gatan gata vagen vag veien vei veg vegen vej gade gaden gate gaten".split())
 ROAD_ENDINGS = NORDIC_ROADS + tuple("strasse str weg gasse platz allee damm steig chaussee straat laan plein gracht steeg straatje kuja tie katu".split())
@@ -447,12 +446,10 @@ def place_label(name):
     opera_sites = set(re.findall(r"\b(\w+) opera house\b", " ".join(area)))
     # Look for identifiers before punctuation splitting so French elisions remain attached.
     dwelling = bool(re.search(r"\b[a-z]{3,}[ -]+[a-z]\b(?!['’.]\w)", folded, re.I))
-    # A hall code can double as a region or preposition. Look for independent
-    # street evidence below, without exempting short codes like DE or IN.
+    # Even regional codes like DE can identify a hall when paired with a street.
     for match in re.finditer(r"\b(?:halle?|atelier|pabellon|sala|salle|annexe|paviljoen)([ .,-]+)(\w+)\b(?!['’]\w)", folded, re.I):
         sep, code = match.groups()
-        # Distinguish "Halle, Marktplatz" and a venue followed by a locality
-        # ("Royal Albert Hall, Kensington Gardens") from a separate unit.
+        # Allow "Halle, Marktplatz" and "Royal Albert Hall, Kensington Gardens".
         if "," in sep and len(code) > 3:
             venue = folded[:match.start()].rsplit(",", 1)[-1].strip()
             if code.casefold().endswith(ROAD_ENDINGS) or (venue and code.istitle() and re.match(r" +[A-Z][a-z]", folded[match.end():])):
@@ -532,16 +529,14 @@ def claims(value, path, inherited, record, profiles):
         elif any(kind in WORKS for kind in supported):
             work_places(node, claim, pointer)
         # Visit the profile first, then interleave nested graphs and credits in source order.
-        for role in itertools.chain((None,), node):
-            if role is None:
-                role, members = "self", [(node, pointer)]
-            elif role == "@graph":
+        for role in itertools.chain(("self",), (key for key in node if key in CREDIT_FIELDS)):
+            if role == "@graph":
                 claims(node[role], pointer + "/@graph", known, record, profiles)
                 continue
-            elif role in CREDIT_ROLES:
-                members = items(node[role], pointer + "/" + role)
+            if role == "self":
+                members = [(node, pointer)]
             else:
-                continue
+                members = items(node[role], pointer + "/" + role)
             for person, location in members:
                 entry = person if isinstance(person, dict) else {"name": person}
                 link = profile(entry)

@@ -2978,7 +2978,6 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.deepEqual(Object.keys(result.profiles),[id]);
   assert.deepEqual(result.profiles[id].map(e=>[e.line,e.role]),[[1,"author"],[2,"self"],[3,"author"],[4,"author"],[5,"author"]]);
   assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
-  const address = "Flat Two, Ten Downing Mews, London";
   const localities = ["East Village, New York","West Village, New York","East River Park, New York","Box Hill, Victoria","Box Canyon, California",
     ...["Rue d'Assas","Rue d'Argenteuil","Rue d'Aboukir","Avenue d'Italie","Place d'Italie"].flatMap(r=>[r+", Paris",r.replace("'","’")+", Paris"]),
     "Central Park NYC","Central Park, Edmonton AB","Rue de Rivoli, Paris","Avenida Paulista, São Paulo","Calle Mayor, Madrid","Avenida dos Aliados, Porto",
@@ -3076,8 +3075,9 @@ test("pinned local history distinguishes observations, claims and people", async
     "Main Cir NW Washington DC","One Main St NW Washington DC","One Main St NW, Washington DC","Main St NW Washington DC","One College Place, WA",
     "Ten Park Way","One Main Crescent, Ottawa","Ten Elm Circle","One Main St. N.E. Washington","One Main St Springfield","Ｏｎｅ Main Way","\u0301Orphan",
     "A \u0301B","Main St NW, Washington, DC","The Cottage, Main St. West, Toronto","The Cottage, Main St W, Hamilton, ON","Main St. N.E.","Main St.W",
-    "One Infinite Loop","Broadway Ct","Market St., Springfield","Twenty-One Broadway","The Cottage, Two Old Mill","One Main Street, Springfield",address];
-  const labels = [...excluded,...localities].flatMap(name=>[name,{"@type":"Place",name}]);
+    "One Infinite Loop","Broadway Ct","Market St., Springfield","Twenty-One Broadway","The Cottage, Two Old Mill","One Main Street, Springfield","Flat Two, Ten Downing Mews, London"];
+  const asPlaces = name=>[name,{"@type":"Place",name}];
+  const labels = [...excluded,...localities].flatMap(asPlaces);
   // Keep each synchronous input below 128 KiB while checking every label against every field.
   for (const field of ["locationCreated","contentLocation","spatialCoverage"]) {
     const checked = run(lines([obs(first.seen,{"@type":"Painting",[field]:labels})])).pages[url][0].claims[0];
@@ -3085,18 +3085,16 @@ test("pinned local history distinguishes observations, claims and people", async
     assert.deepEqual(checked[field],localities.flatMap((name,i)=>["","/name"].map(
       (suffix,j)=>({name,pointer:prefix+(2*(excluded.length+i)+j)+suffix}))));
   }
-  const places = ["New Haven, CT","East St. Louis","Mount St. Helens"];
+  const places = ["Paris","New Haven, CT","East St. Louis","Mount St. Helens"];
   const artwork = obs("2020-01-01T20:00:00-06:00", {
     "@type":"Painting", name:"Garden", artist:[{name:"J. Reed"},person], dateCreated:"1911",
-    locationCreated:[{"@type":["Place"],name:"São Paulo",address:"SENTINEL"}, "Paris",...places],
+    locationCreated:[{"@type":["Place"],name:"São Paulo",address:"SENTINEL"},...places],
     contentLocation:"Kyoto", spatialCoverage:{"@type":["Place","City"],name:["Lyon",null,"Lyons"],geo:"SENTINEL"}
   });
   artwork.page.json_ld[0]["@graph"].push(
-    {"@type":"Movie",name:"The Bridge",director:person,locationCreated:[
+    {"@type":"Movie",name:"The Bridge",director:person,locationCreated:[...excluded.flatMap(asPlaces),
       {"@type":"Person",name:"SENTINEL"}, "48.85, 2.35", {"@type":"Place",name:"12 Main Street"},
-      {"@type":["Place","Person"],name:"SENTINEL"},"One Main Street, Springfield",
-      {"@type":"Place",name:"One Main Street, Springfield"},"Market St., Springfield","Twenty-One Broadway",
-      {"@type":["Place","PostalAddress"],name:"SENTINEL"},address,{"@type":"Place",name:address}]},
+      {"@type":["Place","Person"],name:"SENTINEL"},{"@type":["Place","PostalAddress"],name:"SENTINEL"}]},
     {"@type":["Person","Photograph"],name:"Alex",locationCreated:"SENTINEL"},
     {"@type":"WebPage",locationCreated:"SENTINEL",dateCreated:"1900",datePublished:"1901",dateModified:"1902"});
   const types = "CreativeWork VisualArtwork Sculpture Photograph ImageObject VideoObject AudioObject MusicRecording MusicComposition ScholarlyArticle".split(" ");
@@ -3123,10 +3121,8 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.deepEqual(Object.keys(credits.profiles),[id]);
   assert.deepEqual(painting.artist[0],claimAt("J. Reed","artist/0"));
   assert.equal(JSON.stringify(credits).includes("SENTINEL"),false);
-  assert.deepEqual(painting.locationCreated,[
-    claimAt("São Paulo","locationCreated/0/name"),claimAt("Paris","locationCreated/1"),
-    ...places.map((name,i)=>claimAt(name,"locationCreated/"+(i+2)))
-  ]);
+  assert.deepEqual(painting.locationCreated,[claimAt("São Paulo","locationCreated/0/name"),
+    ...places.map((name,i)=>claimAt(name,"locationCreated/"+(i+1)))]);
   assert.deepEqual(painting.contentLocation,[claimAt("Kyoto","contentLocation")]);
   assert.deepEqual(painting.spatialCoverage,[claimAt("Lyon","spatialCoverage/name/0"),claimAt("Lyons","spatialCoverage/name/2")]);
   assert.deepEqual(later.claims.map(c=>c.type),["Painting","Movie",["Person","Photograph"],"WebPage"]);
