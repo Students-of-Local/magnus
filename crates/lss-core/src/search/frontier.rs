@@ -36,41 +36,82 @@ pub(super) const MEDIA: [Medium; 3] = [
     },
 ];
 
-const QUOTES: [char; 3] = ['"', '“', '”'];
+struct Intent {
+    sources: [&'static str; 2],
+    cue: Option<&'static str>,
+}
 
-// Only unquoted cues select catalogs. Text requests such as film quotations
-// seek references. For conflicting formats, leave both slots to general search.
-fn media(query: &str) -> Option<&'static Medium> {
-    if query.starts_with(['\'', '‘']) && query.ends_with(['\'', '’']) {
-        return None;
+// Pair quotation marks at word boundaries. Apostrophes inside words and
+// unmatched marks do not conceal the rest of the query.
+fn unquoted(query: &str) -> (Vec<&str>, bool) {
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut open = None;
+    for (i, c) in query.char_indices() {
+        if let Some((begin, end)) = open {
+            if c == end && !query[i + c.len_utf8()..].starts_with(char::is_alphanumeric) {
+                parts.push(&query[start..begin]);
+                start = i + c.len_utf8();
+                open = None;
+            }
+        } else if !query[..i].ends_with(char::is_alphanumeric) {
+            open = match c {
+                '"' | '\'' => Some((i, c)),
+                '‘' => Some((i, '’')),
+                '“' => Some((i, '”')),
+                _ => None,
+            };
+        }
     }
+    let quoted = !parts.is_empty();
+    parts.push(&query[start..]);
+    (parts, quoted)
+}
+
+fn media(query: &str) -> Option<Intent> {
     let lower = query.to_ascii_lowercase();
-    let tokens: Vec<_> = lower
-        .split(QUOTES)
-        .step_by(2)
+    let (parts, quoted) = unquoted(&lower);
+    let tokens: Vec<_> = parts
+        .into_iter()
         .flat_map(|s| s.split(|c: char| !c.is_alphanumeric()))
         .filter(|w| !w.is_empty())
         .collect();
-    let any = |set: &str| set.split_whitespace().any(|word| tokens.contains(&word));
-    if any("lyrics")
-        || (any("quote quotes quotation quotations")
-            && !any("stock stocks price market insurance ticker"))
-    {
-        return Some(&Medium {
-            sources: ["gutenberg", "loc"],
-            cues: "",
-        });
+    let mut selected: Option<Intent> = None;
+    let mut conflict = false;
+    for (i, &token) in tokens.iter().enumerate() {
+        let before = &tokens[..i];
+        let commercial = matches!(
+            before,
+            ["price"]
+                | [.., "stock" | "stocks" | "market" | "insurance" | "ticker"]
+                | [.., "stock" | "share" | "market", "price"]
+        );
+        if token == "lyrics"
+            || (matches!(token, "quote" | "quotes" | "quotation" | "quotations") && !commercial)
+        {
+            return Some(Intent {
+                sources: ["gutenberg", "loc"],
+                cue: None,
+            });
+        }
+        if token == "art" && before.ends_with(&["state", "of", "the"]) {
+            continue;
+        }
+        // Only the final format word can stand for the medium. Earlier
+        // words may be part of the subject, as in "Art Bell photos".
+        for medium in &MEDIA {
+            if let Some(cue) = medium.cues.split_whitespace().find(|&w| w == token) {
+                conflict |= selected
+                    .as_ref()
+                    .is_some_and(|m| m.sources != medium.sources);
+                selected = Some(Intent {
+                    sources: medium.sources,
+                    cue: (!quoted).then_some(cue),
+                });
+            }
+        }
     }
-    let generic = tokens
-        .windows(4)
-        .any(|w| w == ["state", "of", "the", "art"]);
-    let mut matches = MEDIA.iter().filter(|m| {
-        m.cues
-            .split_whitespace()
-            .any(|cue| (cue != "art" || !generic) && tokens.contains(&cue))
-    });
-    let first = matches.next()?;
-    matches.next().is_none().then_some(first)
+    selected.filter(|_| !conflict)
 }
 
 pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
@@ -206,7 +247,7 @@ fn media_preference(
     hit: &SearchHit,
     terms: &HashSet<String>,
     title: &str,
-    medium: &Medium,
+    medium: &Intent,
 ) -> Ordering {
     if hit.category != "creative_asset" || !medium.sources.contains(&hit.source.as_str()) {
         return Ordering::Equal;
@@ -235,7 +276,7 @@ fn media_preference(
     }
     let mut subject = false;
     for term in terms {
-        if medium.cues.split_whitespace().any(|cue| cue == term) {
+        if medium.cue == Some(term) {
             continue;
         }
         if !super::contains_term(title, term)
@@ -244,7 +285,9 @@ fn media_preference(
         {
             return Ordering::Equal;
         }
-        subject = true;
+        subject |= !MEDIA
+            .iter()
+            .any(|m| m.cues.split_whitespace().any(|cue| cue == term));
     }
     if subject {
         Ordering::Greater
@@ -257,8 +300,6 @@ fn media_preference(
 // one result before showing its next. Keep the original scores and provenance.
 pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
     let paper = super::archives::papers::lookup(query);
-    let format =
-        media(query).filter(|m| !m.cues.is_empty() && paper.is_none() && !query.contains(QUOTES));
     let mut terms = words(query);
     terms.retain(|w| {
         !is_stopword(w)
@@ -270,6 +311,7 @@ pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
     if terms.is_empty() {
         terms = words(query);
     }
+    let format = media(query).filter(|m| m.cue.is_some() && paper.is_none());
     let mut rows: Vec<_> = hits
         .drain(..)
         .filter_map(|hit| {
@@ -307,7 +349,7 @@ pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
             let named = host.split(['.', '-']).any(|label| {
                 label.len() >= 3 && terms.contains(label) && super::contains_term(&title, label)
             });
-            let preference = format.map_or(Ordering::Equal, |medium| {
+            let preference = format.as_ref().map_or(Ordering::Equal, |medium| {
                 media_preference(&hit, &terms, &title, medium)
             });
             Some((

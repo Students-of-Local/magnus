@@ -2685,6 +2685,44 @@ mod tests {
     }
 
     #[test]
+    fn frontier_preserves_names_and_quoted_titles_in_media_queries() {
+        let raw = ["builtin:frontier".into()];
+        for (q, expected) in [
+            ("Vincent Price quotations", ["gutenberg", "loc"]),
+            (
+                "Oscar Wilde quotations about the stock market",
+                ["gutenberg", "loc"],
+            ),
+            ("car insurance quote", ["openalex", "arxiv"]),
+            ("price quote", ["openalex", "arxiv"]),
+            ("state of the art digital art", ["wikimedia", "openverse"]),
+            (
+                "'Modern American Art' film",
+                ["archive_video", "wikimedia_video"],
+            ),
+            (
+                "‘Modern American Art’ film",
+                ["archive_video", "wikimedia_video"],
+            ),
+            ("Monet 'American Art'", ["openalex", "arxiv"]),
+            ("O'Connor's portraits", ["wikimedia", "openverse"]),
+            (
+                "'O’Connor’s Art' film",
+                ["archive_video", "wikimedia_video"],
+            ),
+            ("Vincent Price ‘Fine Art’ quotations", ["gutenberg", "loc"]),
+        ] {
+            assert_eq!(&frontier::plan(&raw, q).unwrap()[4..], expected, "{q}");
+        }
+        let q = "Art Bell recordings";
+        let full = mk_hit(q, "https://b.org", "hn", "web");
+        let partial = mk_hit("Bell", "https://a.org", "archive_audio", "creative_asset");
+        let mut hits = vec![partial, full.clone()];
+        frontier::order(q, &mut hits);
+        assert_eq!(hits[0].url, full.url);
+    }
+
+    #[test]
     fn frontier_media_intent_needs_a_subject_and_an_unambiguous_format() {
         let mut asset = mk_hit(
             "Water Lilies",
@@ -2696,18 +2734,50 @@ mod tests {
         web.score = 1.;
         for medium in &frontier::MEDIA {
             for cue in medium.cues.split_whitespace() {
-                asset.source = medium.sources[1].into();
                 web.title = format!("Monet {cue}");
-                for credited in [false, true] {
-                    asset.author = credited.then(|| "Monet".into());
-                    asset.snippet = web.title.clone();
-                    let mut hits = vec![web.clone(), asset.clone()];
-                    frontier::order(&web.title, &mut hits);
-                    assert_eq!(hits[0].url == asset.url, credited, "{cue}");
+                for source in medium.sources {
+                    asset.source = source.into();
+                    for mime in [None, Some("application/pdf"), Some("image/png")] {
+                        asset.meta.clear();
+                        if let Some(value) = mime {
+                            asset.meta.insert("mime".into(), value.into());
+                        }
+                        for credited in [false, true] {
+                            asset.author = credited.then(|| "Monet".into());
+                            asset.snippet = web.title.clone();
+                            let mut hits = vec![web.clone(), asset.clone()];
+                            frontier::order(&web.title, &mut hits);
+                            let boost =
+                                credited && (source != "wikimedia" || mime == Some("image/png"));
+                            assert_eq!(hits[0].url == asset.url, boost, "{cue} {source} {mime:?}");
+                        }
+                    }
                 }
             }
         }
+        for name in ["Art Bell", "O'Connor", "O’Connor"] {
+            web.title = format!("{name} photos");
+            asset.source = "openverse".into();
+            asset.author = Some(name.into());
+            asset.snippet.clear();
+            let mut hits = vec![web.clone(), asset.clone()];
+            frontier::order(&web.title, &mut hits);
+            assert_eq!(hits[0].url, asset.url, "{name}");
+        }
         for (query, src, title) in [
+            ("Art Bell photos", "openverse", "Church Bell"),
+            ("Art Garfunkel portraits", "openverse", "Garfunkel"),
+            ("Art Deco photographs", "openverse", "Deco"),
+            (
+                "Monet 'Modern American Art'",
+                "openverse",
+                "Monet Modern American",
+            ),
+            (
+                "Monet ‘Modern American Art’",
+                "openverse",
+                "Monet Modern American",
+            ),
             ("Apollo audio video", "archive_video", "Apollo audio"),
             ("Apollo photos recordings", "archive_audio", "Apollo photos"),
             ("audio video", "archive_video", "audio"),
