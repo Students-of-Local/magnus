@@ -3006,7 +3006,7 @@ test("pinned local history distinguishes observations, claims and people", async
       "Howard Park, South Bend, IN","Potawatomi Park, South Bend, Indiana","Memorial Park, North Bay, Ontario"].flatMap(
       label=>[label,label.replace(", "," "),label.replaceAll(", "," ")]),
     "Rose House, Federal Way, WA","Rose Lodge, College Place, WA","Metropolitan Opera House, Lincoln Center, New York","東京","東京都新宿区西新宿","六本木","八王子市",
-    "Lindenweg, Berlin","Via Roma, Roma","Haus A, Berlin","Hauptstraße, Berlin","Rose House, Rome","Rose Lodge, Berlin","Rose House, Lake District",
+    "Buckingham Palace, St. James’s Park, London","Wohnung, Berlin","Appartement, Paris","Lindenweg, Berlin","Via Roma, Roma","Haus A, Berlin","Hauptstraße, Berlin","Rose House, Rome","Rose Lodge, Berlin","Rose House, Lake District",
     "Queen's Park, Toronto","St. Peter's Square, Vatican City","King’s Cross Station, London","St. James's Park, London","King’s Park, Perth",
     "Tower Bridge, London","Kruger National Park, South Africa","Elizabeth Park, West Hartford, CT","South Bend, IN","North Bay, Ontario",
     "East Meadow, NY","Thousand Oaks C.A.","East St. Louis I.L.","West Hartford C.T.","Downtown East St. Louis, IL","Downtown, East St. Louis, IL",
@@ -3026,6 +3026,8 @@ test("pinned local history distinguishes observations, claims and people", async
   const excluded = [" ", ".", ",", "'", "---", "’", ", .-'",
     ...["Halle","Messe Halle","Main Halle","Exhibition Hall"].flatMap(name=>[name+", Upper Hauptstraße, Berlin",name+", Upper Main Place, Springfield"]),
     ...["Square","Park","Gardens","Green","Plaza"].flatMap(s=>["Building A, Old Hall "+s+", Springfield","Old Hall "+s+", Building A, Springfield"]),
+    ...["Lincoln Center","Grand Island","Covent Garden","Tower Bridge","Bennelong Point","Circular Quay"].map(s=>"Building A, Old "+s+", Springfield"),
+    "Абонентский ящик пять, Москва","Почтовый ящик АБВ, Москва","Rosenhof, Wohnung zwölf, Berlin","Appartement douze, Paris",
     "Ленина, дом пять, Москва","Ленина, д. пять, Москва","Ленина, дом пять, квартира семь, Москва","Ленина, кв. семь, Москва",
     ...["улица","ул.","проспект","пер."].flatMap(road=>[road+" Ленина, дом пять, Москва",road+" Ленина, д. пять, Москва",road+" Ленина пять, Москва"]),
     ..."dez onze doze treze catorze quatorze quinze dezasseis dezesseis dezassete dezessete dezoito dezanove dezenove".split(" ").map(n=>"Rua Nova "+n+", Lisboa"),
@@ -3064,19 +3066,18 @@ test("pinned local history distinguishes observations, claims and people", async
     "Ten Elm Meadows, Springfield","Ten Elm Springs, Springfield","One Elm, London","Ten, Elm Meadows","Ten Elm Mdws","Ten Elm Spgs",
     "One World Trade Center Road","One Tree Hill Rd","Seven Mile Bridge Drive","Bay St. Louis Street","One Bay St. Louis","Main St. Paul",
     "Bay St. Louis Apt B","Downing Street London","Ten Elm Cove, Springfield","One Oak Trace, Springfield",
-    ...["Place","CT","Ct","Way","Court","Grove","Meadows"].flatMap(s=>["The Cottage Main "+s+", Ontario","The Cottage, Main "+s+", Springfield"]),
+    ...["Place","CT","Ct","Way","Court","Grove","Meadows"].flatMap(s=>["The Cottage Main "+s+", Ontario","The Cottage, Main "+s+", Springfield",
+      "Exhibition Hall, Park "+s+", Springfield","Exhibition Hall, Gardens "+s+", Springfield"]),
     ...["Apartment","Flat","Suite","Unit","Apt.","Ste.","Building","Bldg","Bldg.","Block","House","Tower"].flatMap(unit=>["A","AA","PH","Upper"].flatMap(
       code=>[unit+" "+code+", Main Place, Springfield",unit+" "+code+" Elm Meadows, Ontario"])),
-    ...["Pine","Pines","Shore","Shores","Branch","Branches","Isle","Neck","Fork","Meadows"].flatMap(
-      suffix=>["The Cottage","Rose Cottage","Flat Upper"].map(unit=>unit+", Elm "+suffix+", Springfield")),
+    ..."Pine Pines Shore Shores Branch Branches Isle Neck Fork Meadows".split(" ").flatMap(s=>["The Cottage","Rose Cottage","Flat Upper"].map(u=>u+", Elm "+s+", Springfield")),
     "Flat Upper","Flat Upper, Elm Something, London","Apt, Upper, Main Place","The Cottage, Broadway, Springfield","Flat AA, Main Place, London",
     "Apartment AA, Main Place, Ontario","The Cottage, Main CT, US","The Cottage, MAIN CT, Springfield, IL","Main CT, Springfield","Residence Elm Place",
     "Mount St. Helens National Volcanic Monument Rd","Thousand Oaks Road California","Royal Opera House, Main Street, London",
     "The Cottage, Main Place, Ontario",...["Rural Route","RR","R.R.","HC","RFD"].flatMap(route=>[route+" A, Box ABC, Springfield","Box ABC, "+route+" A, Springfield"]),
     ...["Building A","Palace B","Warehouse A","Halle H","Halle AA","Halle PH","Atelier AB","Halle, AA"].flatMap(unit=>["Harbor","Harbour","Bay","River"].flatMap(w=>[
       unit+", Elm "+w+", Springfield","Elm Opera House, "+unit+", Elm "+w+", Springfield","Elm Opera House, Elm "+w+", "+unit])),
-    ...["Cove","Cv","Trace","Trce","Cir","Circle","Cres","Crescent","Ter","Terr","Terrace","Ct","Court","Ln","Lane"].flatMap(
-      suffix=>["One Main "+suffix+" NW, Springfield","Ten Elm "+suffix+", Ottawa"]),
+    ..."Cove Cv Trace Trce Cir Circle Cres Crescent Ter Terr Terrace Ct Court Ln Lane".split(" ").flatMap(s=>["One Main "+s+" NW, Springfield","Ten Elm "+s+", Ottawa"]),
     "One Main Cir NW, Washington, DC","One Main Ter, Springfield","Flat Two, London","Flat B, London","Ten, Elm Terrace, Springfield",
     "Main Cir NW Washington DC","One Main St NW Washington DC","One Main St NW, Washington DC","Main St NW Washington DC","One College Place, WA",
     "Ten Park Way","One Main Crescent, Ottawa","Ten Elm Circle","One Main St. N.E. Washington","One Main St Springfield","Ｏｎｅ Main Way","\u0301Orphan",

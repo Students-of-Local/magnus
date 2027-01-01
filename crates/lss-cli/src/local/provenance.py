@@ -310,12 +310,11 @@ CT_LOCALITIES = frozenset(("new haven|west haven|east haven|north haven|hartford
     "new london|bridgeport|greenwich|waterbury|norwalk|danbury|new britain|milford|fairfield|middletown").split("|"))
 DIRECTIONS = frozenset("n s e w ne nw se sw north south east west northeast northwest southeast southwest".split())
 UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse".split())
-RU_UNITS = frozenset("дом д корпус корп строение стр квартира кв владение вл подъезд офис помещение пом этаж литер литера участок уч".split())
-PREMISES = RU_UNITS.union("""building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer cottage residence haus gebaude gebaeude bau
-    wohnung geb blok gebouw huis gebouwdeel woning batiment bat immeuble maison edificio edif palazzo palazzina fabbricato stabile scala casa bloco
-    bloque torre pavilhao predio apartamento appartamento appartement piso hus byggnad bygg bygning talo dom budova bina hauser
-    warehouse palace depot bloc wohnhaus bauteil blokki apartman kat pavilion paviljon pavillon batiments immeubles
-    hall halle atelier pabellon sala salle annexe paviljoen""".split())
+NUMBERED_UNITS = frozenset("wohnung woning apartamento appartamento appartement piso apartman дом д корпус корп строение стр квартира кв владение вл подъезд офис помещение пом этаж литер литера участок уч".split())
+PREMISES = NUMBERED_UNITS.union("""building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer cottage residence haus gebaude gebaeude bau
+    geb blok gebouw huis gebouwdeel batiment bat immeuble maison edificio edif palazzo palazzina fabbricato stabile scala casa bloco
+    bloque torre pavilhao predio hus byggnad bygg bygning talo dom budova bina hauser
+    warehouse palace depot bloc wohnhaus bauteil blokki kat pavilion paviljon pavillon batiments immeubles hall halle atelier pabellon sala salle annexe paviljoen""".split())
 REGION = re.compile(r" (?:alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|idaho|illinois|indiana|iowa|"
     r"kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|missouri|montana|nebraska|nevada|new hampshire|new jersey|"
     r"new mexico|new york|north carolina|north dakota|ohio|oklahoma|oregon|pennsylvania|rhode island|south carolina|south dakota|tennessee|texas|utah|"
@@ -338,13 +337,13 @@ GEOGRAPHY = frozenset("""rivers hills oaks lakes forks springs bridges falls isl
 CJK_NUMBER = "[〇零一二三四五六七八九十百千万萬壱壹弐贰貳参參叁肆伍陸陆柒捌玖拾佰仟廿卅两兩]"
 POSTAL = re.compile(r"^(?=.*\b(?:rural|r ?r|r ?f ?d|h ?c|highway contract|route|rte?|r ?d|hcr)\b).*\b(?:box(?:es)?|bx|drawer|bag|bin)\b|"
                     r"\b(?:(?:(?:(?:[a-z] ?)?p ?o|post(?:al)?(?: ?office)?|locked|private)(?: ?mail)?|mail|letter) ?(?:box(?:es)?|bx|drawer|bag|bin)|"
-                    r"p ?[om] ?b|parcel ?locker|lock ?box|general delivery|mail ?stop|poste ?restante|post ?(?:fach|bus|boks|ilokero|lagernd)|"
+                    r"p ?[om] ?b|parcel ?locker|lock ?box|general delivery|mail ?stop|poste ?restante|(?:абон(?:ентскии)?|почтовыи) ?ящик|[ап] я|post ?(?:fach|bus|boks|ilokero|lagernd)|"
                     r"boites? ?(?:postales?|aux lettres?)|apartados?|(?:casilla|casillero|casella|case|caixa|caja|buzon)s? ?"
                     r"(?:postale?s?|(?:del? ?)?correi?os?))\b|私書箱|邮政信箱|郵政信箱|"
                     rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之] *{CJK_NUMBER})", re.I)
 QUALIFIER = re.compile(r"\b(?:(?:north|south|east|west) (?:point|island|river|bend|meadow|bay|fork|shore|lake|hills?|village|heights|valley|harbou?r|beach|end|side)"
                        r"(?: park| gardens| bridge| reserve| preserve| waterfront)?|south lake tahoe|federal way|college place|mountlake terrace|"
-                       r"lincoln center|grand island|circular quay|bennelong point|covent garden|tower bridge(?: london)?|lake district|^lane county|"
+                       r"lincoln center|grand island|^(?:circular quay|bennelong point|covent garden|tower bridge(?: london)?|lake district|lane county)|"
                        r"^(?:court house|road town|cottage (?:grove|lake|city)|flat (?:rock|top)|sault ste marie|ste (?:genevieve|anne)))$")
 # Match whole number words, including inflections and compound hundreds.
 DE = r"(?:ein|zwei|drei|vier|fue?nf|sechs|sieben|acht|neun)"
@@ -376,7 +375,8 @@ def address_prefix(landmark, words, area):
     if (match := QUALIFIER.search(name)) and not any(map(HOUSE_NUMBER.fullmatch, name[:match.start()].casefold().split())):
         if match[0] in {"federal way", "college place", "mountlake terrace"} and area[len(name.split()):] not in (["wa"], ["washington"]):
             return len(words)
-        return len(name[:match.start()].split())
+        prefix = name[:match.start()].split()
+        return len(words) if prefix and prefix[-1] not in VENUES else len(prefix)
     parts = name.split()
     for pos in range(max(0, len(parts) - 4), len(parts) - 1):
         tail = parts[pos:]
@@ -420,11 +420,13 @@ def place_label(name):
         return False
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
     flat = [t for part in components for t in part]
-    if [t.lower() for t in flat] in (["apt"], ["apt", "france"], ["halle", "marktplatz"]):
-        return True
     directions, area = direction_context(flat)
-    if not RU_UNITS.isdisjoint(area) and any(map(HOUSE_NUMBER.fullmatch, area)):
+    if not NUMBERED_UNITS.isdisjoint(area) and any(map(HOUSE_NUMBER.fullmatch, area)):
         return False
+    # Match the complete landmark so a trailing road or separate premise cannot hide.
+    if re.fullmatch(r"apt(?: france)?|halle marktplatz|city hall (?:park|plaza|square|gardens|green)(?: new york(?: ny)?| boston| london)?|"
+                    r"(?:royal albert hall kensington gardens|buckingham palace st james park)(?: london)?", " ".join(area)):
+        return True
     candidates, borders, offset = [], set(), 0
     for tokens in components:
         start, offset = offset, offset + len(tokens)
@@ -455,10 +457,7 @@ def place_label(name):
             return False
         compounds = {i for i, w in enumerate(words) if w.casefold().endswith(ROAD_ENDINGS)}
         roads = compounds.union(i for i, w in enumerate(words) if w in STREET_FORMS)
-        # A named hall can describe a park. Keep the road evidence for any separate premise.
         for j, word in enumerate(words):
-            if word == "hall" and re.match(r"(?:park|plaza|square|gardens|green|kensington gardens)\b", " ".join(area[start + j + 1:start + j + 3])):
-                continue
             if word in {"fire", "et", "to", "og"} and not nordic:
                 continue
             if 0 < j < len(words) - 1 and ((word == "dos" and words[j - 1] in {"rua", "travessa", "avenida"}) or
