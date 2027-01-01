@@ -93,23 +93,18 @@ pub fn parse_loc_json(val: &Value, limit: usize) -> Vec<SearchHit> {
 }
 
 fn alex_request(query: &str, limit: usize, books_only: bool) -> (String, Option<String>) {
+    if !books_only && let Some(id) = identifiers::doi(query) {
+        return (identifiers::paper_url(&id), Some(id));
+    }
     let mut url = format!(
         "https://api.openalex.org/works?search={}&per-page={}",
         urlencoding_component(query),
         limit.clamp(1, 25)
     );
-    let exact = if books_only {
-        None
-    } else {
-        identifiers::doi(query)
-    };
-    if let Some(id) = &exact {
-        url = identifiers::paper_url(id);
-    }
     if books_only {
         url.push_str("&filter=type:book,is_oa:true");
     }
-    (url, exact)
+    (url, None)
 }
 
 /// OpenAlex scholarly paper & open-access textbook search (250M+ works, zero API key required).
@@ -128,6 +123,9 @@ async fn fetch_openalex(
     books_only: bool,
     get: impl Fn(&str) -> reqwest::RequestBuilder,
 ) -> Result<Vec<SearchHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let (url, exact) = alex_request(query, limit, books_only);
     let resp = get(&url)
         .header("Accept", "application/json")
@@ -762,6 +760,9 @@ async fn fetch_openlibrary(
     limit: usize,
     get: impl Fn(&str) -> reqwest::RequestBuilder,
 ) -> Result<Vec<SearchHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
     let (url, exact) = library_request(query, limit);
     let resp = get(&url)
         .header("Accept", "application/json")
@@ -1257,8 +1258,10 @@ mod tests {
                         StatusCode::SERVICE_UNAVAILABLE.into_response(),
                     "/openlibrary.org/isbn/9780306406157.json" => StatusCode::NOT_FOUND.into_response(),
                     "/openlibrary.org/search.json" => Json(json!({"docs":[{"key":"/works/OL7W","title":"Optics"}]})).into_response(),
+                    "/api.openalex.org/works" if uri.query().unwrap_or("").contains("unrelated") =>
+                        Json(json!({"results":[{"title":"Other work","doi":"https://doi.org/10.1000/other"}]})).into_response(),
                     "/api.openalex.org/works" if uri.query().unwrap_or("").contains("atlas") =>
-                        Json(json!({"results":[{"title":"Atlas","doi":"https://doi.org/10.1000/atlas","best_oa_location":{"pdf_url":""}}]})).into_response(),
+                        Json(json!({"results":[{"title":"Atlas","doi":"https://doi.org/10.1000/ATLAS","best_oa_location":{"pdf_url":""}}]})).into_response(),
                     "/api.openalex.org/works" => Json(json!({"results":[]})).into_response(),
                     _ => StatusCode::BAD_REQUEST.into_response(),
                 }
@@ -1340,9 +1343,19 @@ mod tests {
             take(),
             ["/api.openalex.org/works?filter=doi:10.1000%2Fmiss&per-page=1"]
         );
+        let unrelated = fetch_openalex("doi:10.1000/unrelated", 7, false, get)
+            .await
+            .unwrap();
+        assert!(unrelated.is_empty());
+        assert_eq!(
+            take(),
+            ["/api.openalex.org/works?filter=doi:10.1000%2Funrelated&per-page=1"]
+        );
         let hits = fetch_openalex("doi:10.1000/atlas", 7, false, get)
             .await
             .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].meta["doi"], "https://doi.org/10.1000/atlas");
         assert_eq!(hits[0].url, "https://doi.org/10.1000/atlas");
         assert_eq!(
             take(),
@@ -1368,6 +1381,20 @@ mod tests {
             ]
         );
 
+        // A zero result budget must also mean zero catalog requests.
+        assert!(
+            fetch_openalex("10.1000/atlas", 0, false, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            fetch_openlibrary("080442957X", 0, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(take().is_empty());
         server.abort();
         assert!(server.await.unwrap_err().is_cancelled());
     }
