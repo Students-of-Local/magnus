@@ -28,6 +28,57 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
     }
     let terms = words(query);
     let any = |words: &[&str]| words.iter().any(|word| terms.contains(*word));
+    let medical = any(&[
+        "clinical",
+        "medical",
+        "health",
+        "medicine",
+        "biology",
+        "trial",
+        "review",
+        "psychology",
+    ]);
+    // Text requests take priority over their medium (e.g. film quotations).
+    // Do not send bare financial quotes or "state of the art" to media catalogs.
+    let media = if any(&["quotation", "quotations", "lyrics"])
+        || (any(&["quote", "quotes"])
+            && !any(&["stock", "stocks", "price", "market", "insurance", "ticker"]))
+    {
+        Some(["gutenberg", "loc"])
+    } else if any(&["film", "films", "footage", "video", "videos", "documentary"]) {
+        Some(["archive_video", "wikimedia_video"])
+    } else if any(&[
+        "audio",
+        "recording",
+        "recordings",
+        "sound",
+        "soundtrack",
+        "song",
+        "songs",
+    ]) {
+        Some(["archive_audio", "wikimedia_audio"])
+    } else if any(&[
+        "artwork",
+        "artworks",
+        "painting",
+        "paintings",
+        "portrait",
+        "portraits",
+        "sculpture",
+        "photo",
+        "photos",
+        "photograph",
+        "photographs",
+        "engraving",
+        "illustration",
+        "poster",
+        "posters",
+    ]) || (terms.contains("art") && !terms.contains("state"))
+    {
+        Some(["wikimedia", "openverse"])
+    } else {
+        None
+    };
     let pair = if any(&[
         "dataset",
         "datasets",
@@ -66,6 +117,8 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
         "congress",
     ]) {
         ["loc", "documentcloud"]
+    } else if let Some(route) = media.filter(|_| !medical) {
+        route
     } else if any(&[
         "book",
         "books",
@@ -80,16 +133,7 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
         "archives",
     ]) {
         ["loc", "openlibrary"]
-    } else if any(&[
-        "clinical",
-        "medical",
-        "health",
-        "medicine",
-        "biology",
-        "trial",
-        "review",
-        "psychology",
-    ]) {
+    } else if medical {
         ["pmc", "openalex"]
     } else {
         ["openalex", "arxiv"]
@@ -118,7 +162,14 @@ pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
     let mut rows: Vec<_> = hits
         .drain(..)
         .filter_map(|hit| {
-            let hay = format!("{} {}", hit.title, hit.snippet).to_lowercase();
+            // A credited creator may occur only in the provider's author field.
+            let hay = format!(
+                "{} {} {}",
+                hit.title,
+                hit.snippet,
+                hit.author.as_deref().unwrap_or_default()
+            )
+            .to_lowercase();
             let count = if paper.is_some_and(|(id, _)| super::archives::papers::exact(&hit, id)) {
                 terms.len() + 1
             } else {

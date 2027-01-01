@@ -2573,6 +2573,18 @@ mod tests {
             ("Python function", ["github", "arxiv"]),
             ("clinical review", ["pmc", "openalex"]),
             ("quantum foam", ["openalex", "arxiv"]),
+            ("Monet paintings", ["wikimedia", "openverse"]),
+            ("historical photographs", ["wikimedia", "openverse"]),
+            ("Apollo footage", ["archive_video", "wikimedia_video"]),
+            ("piano recordings", ["archive_audio", "wikimedia_audio"]),
+            ("film quotations", ["gutenberg", "loc"]),
+            ("sheet music lyrics", ["gutenberg", "loc"]),
+            ("state-of-the-art", ["openalex", "arxiv"]),
+            ("stock quote", ["openalex", "arxiv"]),
+            ("clinical video", ["pmc", "openalex"]),
+            ("art dataset", ["zenodo", "dataverse"]),
+            ("video software", ["github", "arxiv"]),
+            ("court recording", ["loc", "documentcloud"]),
         ] {
             assert_eq!(
                 frontier::plan(&raw, q).unwrap(),
@@ -2589,6 +2601,37 @@ mod tests {
             crate::research::deep_research("public test", &Config::default(), None, &opts).await,
             Err(crate::error::LssError::InvalidArgument { .. })
         ));
+    }
+
+    #[test]
+    fn frontier_matches_credits_once_without_guessing_identity() {
+        let mut work = mk_hit(
+            "Garden",
+            "https://gallery.example/work",
+            "wikimedia",
+            "image",
+        );
+        work.author = Some("Léa Frost".into());
+        work.published_at = Some("1912".into());
+        let mut repeated = mk_hit("Frost Frost", "https://art.example/ice", "loc", "image");
+        repeated.author = Some("Frost".into());
+        repeated.score = 0.9;
+        let mut hits = vec![repeated, work.clone()];
+        frontier::order("Frost Frost Garden", &mut hits);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].url, work.url);
+        assert_eq!(hits[1].score, 0.9);
+        frontier::order("LÉA", &mut hits);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].author, work.author);
+        assert_eq!(hits[0].published_at, work.published_at);
+        frontier::order("Fro", &mut hits);
+        assert!(hits.is_empty());
+        work.title = "Sun".into();
+        work.author = Some("Flower".into());
+        hits.push(work);
+        frontier::order("sunflower", &mut hits);
+        assert!(hits.is_empty());
     }
 
     #[test]
