@@ -324,7 +324,7 @@ COUNTRY = re.compile(r" (?:u ?s(?: ?a)?|united states(?: of america)?|canada|eng
                      r"new zealand|australia|south africa|south sudan|(?:north|south) korea|north macedonia)$")
 LANDMARK = re.compile(r" (?:national volcanic monument|national monument|national park|state park|historic district)$")
 REGION_CODES = frozenset("""AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI
-    SC SD TN TX UT VT VA WA WV WI WY AB BC MB NB NL NS NT NU ON PE QC SK YT""".split())
+    SC SD TN TX UT VT VA WA WV WI WY AB BC MB NB NL NS NT NU ON PE QC SK YT ACT NSW QLD SA TAS VIC""".split())
 SAINT_PLACES = frozenset("""bay-louis bury-edmunds fort-james fort-john lake-clair lake-louis mont-michel mount-helens mt-helens port-joe port-lucie
     port-john cape-george fort-george""".split())
 SAINT_NAMES = frozenset("""albans andrews augustine catherine clair cloud david edmunds francis george helens james john joseph lawrence louis lucia
@@ -337,7 +337,7 @@ CJK_NUMBER = "[〇零一二三四五六七八九十百千万萬壱壹弐贰貳�
 POSTAL = re.compile(r"^(?=.*\b(?:rural|r ?r|r ?f ?d|h ?c|highway contract|route|rte?|r ?d|hcr)\b).*\b(?:box(?:es)?|bx|drawer|bag|bin)\b|"
                     r"\b(?:(?:(?:(?:[a-z] ?)?p ?o|post(?:al)?(?: ?office)?|locked|private)(?: ?mail)?|mail|letter) ?(?:box(?:es)?|bx|drawer|bag|bin)|"
                     r"p ?[om] ?b|parcel ?locker|lock ?box|general delivery|mail ?stop|poste ?restante|post ?(?:fach|bus|boks|ilokero|lagernd)|"
-                    r"boite ?(?:postale|aux lettres)|apartado|(?:casilla|casillero|casella|case|caixa|caja|buzon)s? ?"
+                    r"boites? ?(?:postales?|aux lettres?)|apartados?|(?:casilla|casillero|casella|case|caixa|caja|buzon)s? ?"
                     r"(?:postale?s?|(?:del? ?)?correi?os?))\b|私書箱|邮政信箱|郵政信箱|"
                     rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之] *{CJK_NUMBER})", re.I)
 QUALIFIER = re.compile(r"\b(?:(?:north|south|east|west) (?:point|island|river|bend|meadow|bay|fork|shore|lake|hills?|village|heights|valley|harbou?r|beach|end|side)"
@@ -446,8 +446,18 @@ def place_label(name):
     # Count a shared venue landmark as a street only when a separate premise occurs anywhere.
     opera_sites = set(re.findall(r"\b(\w+) opera house\b", " ".join(area)))
     # Look for identifiers before punctuation splitting so French elisions remain attached.
-    dwelling = bool(re.search(r"\b[a-z]{3,}[ -]+[a-z]\b(?!['’.]\w)|\b(?:halle?|atelier|pabellon|sala|salle|annexe|paviljoen)"
-                              r"(?:[ .-]+(?!(?:of|de|an|am|in|des|du|del|der|the)\b)\w+\b(?!['’]\w)|, *(?-i:[A-Z]+)\b)", folded, re.I))
+    dwelling = bool(re.search(r"\b[a-z]{3,}[ -]+[a-z]\b(?!['’.]\w)", folded, re.I))
+    # A hall code can double as a region or preposition. Look for independent
+    # street evidence below, without exempting short codes like DE or IN.
+    for match in re.finditer(r"\b(?:halle?|atelier|pabellon|sala|salle|annexe|paviljoen)([ .,-]+)(\w+)\b(?!['’]\w)", folded, re.I):
+        sep, code = match.groups()
+        # Distinguish "Halle, Marktplatz" and a venue followed by a locality
+        # ("Royal Albert Hall, Kensington Gardens") from a separate unit.
+        if "," in sep and len(code) > 3:
+            venue = folded[:match.start()].rsplit(",", 1)[-1].strip()
+            if code.casefold().endswith(ROAD_ENDINGS) or (venue and code.istitle() and re.match(r" +[A-Z][a-z]", folded[match.end():])):
+                continue
+        dwelling = True
     dwelling |= any(c not in REGION_CODES for c in re.findall(r"(?:^|, *)[A-Z][a-z]{2,} +([A-Z]{2,})(?= *, *\w)", folded))
     street = venue_road = False
     for start, offset, tokens, words in candidates:

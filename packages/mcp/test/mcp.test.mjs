@@ -3015,6 +3015,7 @@ test("pinned local history distinguishes observations, claims and people", async
     "Downtown St. Paul, MN","Grand Island NE","Grand Island, NE","Grand Island NE, U.S.","Federal Way, WA, U.S.","Elm Grove, West Virginia",
     "Rose Cottage, Street, Somerset","Empire State Building, New York, NY","Central Park, New York, N.Y.","Central Park, New York, NY",
     "West Point, New York","North Island, New Zealand","Hyde Park, Sydney, New South Wales, Australia","Building A, University Campus",
+    "Hyde Park, Sydney NSW, Australia","Hyde Park, Sydney, NSW, Australia","City Park, Melbourne VIC, Australia",
     ...["Bennelong Point","Circular Quay","Sydney Harbor","Sydney Harbour"].flatMap(place=>[
       "Sydney Opera House, "+place+", Sydney, New South Wales, Australia","Sydney Opera House, "+place+" Sydney, New South Wales, Australia",
       "Sydney Opera House, "+place+", Sydney Harbor, Australia","The Sydney Opera House, "+place+", Australia"]),
@@ -3022,6 +3023,10 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["New Haven","Hartford","New London"].flatMap(city=>[" CT",", CT"," CT, US",", CT, USA"].map(state=>"Rose Cottage, "+city+state)),
     "Three Rivers, CT","Cottage Grove, OR","Court House, VA","Road Town, BVI"];
   const excluded = [" ", ".", ",", "'", "---", "’", ", .-'",
+    "Halle de Hauptstraße, Berlin","Halle, Upper, Hauptstraße, Berlin","Elm Opera House, Halle de Elm Harbour, Springfield",
+    "Boîte postale ABC, Paris","Boîtes postales ABC, Paris","Boîtes aux lettres ABC, Paris",
+    ...["AA","aa","DE","de","NSW"].flatMap(code=>[" ",", "," , "].flatMap(sep=>[
+      "Halle"+sep+code+", Hauptstraße, Berlin","Elm Opera House, Halle"+sep+code+", Elm Harbour, Springfield"])),
     ...["Casilla de Correo","Casilla de Correos","Casilla Postal","Casillero Postal"].map(box=>box+" ABC, Buenos Aires"),
     "Kerkstraat tachtig, Amsterdam","Kerkstraat drieëntachtig, Amsterdam","Storgatan trettio, Stockholm","Storgatan-en-Stockholm",
     "Storgatan sjuttiofem, Stockholm","Camino Real doscientos, Madrid","Postfach zwölf, Berlin","Main St. Louis MO","Rua Nova dezoito, Lisboa",
