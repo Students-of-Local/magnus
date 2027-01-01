@@ -303,8 +303,8 @@ STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """place way circle crescent terr
     isle island peak bay bayou byu cliff clf inlet port prt estate est mount mountain mtn gap cape cpe dam ferry fry""".split())
 STREET_FORMS = STREET_TERMS.union({"ferries"}, (term + ("es" if term.endswith(("ch", "sh", "x")) else "s") for term in STREET_TERMS))
 # Leading road types exclude landforms (Lake Geneva) and Saint (St. Louis).
-STREET_PREFIX = STREET_SUFFIX.difference({"st"}).union(ROAD_TYPES, """place way route rte circle crescent terrace square plaza alley broadway
-    expressway turnpike promenade""".split())
+STANDALONE = frozenset("broadway strand esplanade promenade embankment quayside".split())
+STREET_PREFIX = (STREET_SUFFIX - {"st"}).union(ROAD_TYPES, STANDALONE, "place way route rte circle crescent terrace square plaza alley expressway turnpike".split())
 # A trailing CT can mean Court outside a recognized Connecticut locality.
 CT_LOCALITIES = frozenset(("new haven|west haven|east haven|north haven|hartford|west hartford|east hartford|stamford|"
     "new london|bridgeport|greenwich|waterbury|norwalk|danbury|new britain|milford|fairfield|middletown").split("|"))
@@ -339,7 +339,7 @@ CJK_NUMBER = "[〇零一二三四五六七八九十百千万萬壱壹弐贰貳�
 POSTAL = re.compile(r"^(?=.*\b(?:rural|r ?r|r ?f ?d|h ?c|highway contract|route|rte?|r ?d|hcr)\b).*\b(?:box(?:es)?|bx|drawer|bag|bin)\b|"
                     r"\b(?:(?:(?:(?:[a-z] ?)?p ?o|post(?:al)?(?: ?office)?|locked|private)(?: ?mail)?|mail|letter) ?(?:box(?:es)?|bx|drawer|bag|bin)|"
                     r"p ?[om] ?b|parcel ?locker|lock ?box|general delivery|mail ?stop|poste ?restante|(?:абон(?:ентскии)?|почтовыи) ?ящик|[ап] я|post ?(?:fach|bus|boks|ilokero|lagernd)|"
-                    r"(?:haus|hs|h) ?(?:nummer|nr)|house ?(?:number|no)|huis ?(?:nummer|nr)|numero civico|boites? ?(?:postales?|aux lettres?)|apartados?|(?:casilla|casillero|casella|case|caixa|caja|buzon)s? ?"
+                    r"(?:(?:haus|hs|h) ?)?(?:nummer|nr)|house ?(?:number|no)|huis ?(?:nummer|nr)|numero civico|boites? ?(?:postales?|aux lettres?)|apartados?|(?:casilla|casillero|casella|case|caixa|caja|buzon)s? ?"
                     r"(?:postale?s?|(?:del? ?)?correi?os?))\b|私書箱|邮政信箱|郵政信箱|"
                     rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之ー]+ *{CJK_NUMBER})", re.I)
 QUALIFIER = re.compile(r"\b(?:(?:north|south|east|west) (?:point|island|river|bend|meadow|bay|fork|shore|lake|hills?|village|heights|valley|harbou?r|beach|end|side)"
@@ -431,6 +431,9 @@ def place_label(name):
         return False
     if len(area) >= 3 and area[:2] == ["city", "hall"] and area[2] in {"park", "plaza", "square", "gardens", "green"}:
         tail = re.sub(r"\b([a-z]) ([a-z])$", lambda m: "".join(m.groups()) if "".join(m.groups()).upper() in REGION_CODES else m[0], " ".join(area[3:])).split()
+        if tail and tail[-1].upper() in REGION_CODES and (tail[-1] != "ct" or " ".join(tail[:-1]) in CT_LOCALITIES):
+            tail.pop()
+        tail = tail[:address_prefix(REGION.sub("", " ".join(tail)), tail, tail)]
         return ADDRESS_WORDS.isdisjoint(tail) and all(len(w) > 1 and not w.endswith(ROAD_ENDINGS) and not HOUSE_NUMBER.fullmatch(w) for w in tail)
     if re.fullmatch(r"apt(?: france)?|halle marktplatz|(?:royal albert hall kensington gardens|buckingham palace st james park)(?: london)?", " ".join(area)):
         return True
@@ -458,7 +461,7 @@ def place_label(name):
     opera_sites = set(re.findall(r"\b(\w+) opera house\b", " ".join(area)))
     dwelling = bool(re.search(r"\b[a-z]{3,}[ -]+[a-z]\b(?!['’.]\w)", folded, re.I))
     dwelling |= any(c not in REGION_CODES for c in re.findall(r"(?:^|, *)[A-Z][a-z]{2,} +([A-Z]{2,})(?= *, *\w)", folded))
-    street, venue_road = not {"broadway", "strand", "esplanade", "promenade", "embankment", "quayside"}.isdisjoint(area), False
+    street, venue_road = not STANDALONE.isdisjoint(area), False
     for start, offset, tokens, words in candidates:
         if not UNITS.isdisjoint(words) or not NUMBERS.isdisjoint(words):
             return False
@@ -470,7 +473,8 @@ def place_label(name):
                     or interior and word == "en" and j - 1 not in roads and j + 1 not in roads):
                 continue
             dwelling |= word in PREMISES and not (word == "house" and j and words[j - 1] == "opera" and opera_sites)
-            dwelling |= bool(HOUSE_NUMBER.fullmatch(word))
+            if HOUSE_NUMBER.fullmatch(word):
+                return False
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
         for i in roads:
             word, following = words[i], words[i + 1] if i + 1 < len(words) else ""
