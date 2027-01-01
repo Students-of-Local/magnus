@@ -92,13 +92,7 @@ pub fn parse_loc_json(val: &Value, limit: usize) -> Vec<SearchHit> {
     hits
 }
 
-/// OpenAlex scholarly paper & open-access textbook search (250M+ works, zero API key required).
-pub async fn search_openalex(
-    client: &Client,
-    query: &str,
-    limit: usize,
-    books_only: bool,
-) -> Result<Vec<SearchHit>> {
+fn alex_request(query: &str, limit: usize, books_only: bool) -> (String, Option<String>) {
     let mut url = format!(
         "https://api.openalex.org/works?search={}&per-page={}",
         urlencoding_component(query),
@@ -115,6 +109,17 @@ pub async fn search_openalex(
     if books_only {
         url.push_str("&filter=type:book,is_oa:true");
     }
+    (url, exact)
+}
+
+/// OpenAlex scholarly paper & open-access textbook search (250M+ works, zero API key required).
+pub async fn search_openalex(
+    client: &Client,
+    query: &str,
+    limit: usize,
+    books_only: bool,
+) -> Result<Vec<SearchHit>> {
+    let (url, exact) = alex_request(query, limit, books_only);
     let resp = client
         .get(&url)
         .header("Accept", "application/json")
@@ -721,12 +726,11 @@ async fn fetch_librivox_endpoint(
     Ok(hits)
 }
 
-/// Open Library catalog search (books, textbooks, ISBNs, Internet Archive readable editions).
-pub async fn search_openlibrary(
-    client: &Client,
-    query: &str,
-    limit: usize,
-) -> Result<Vec<SearchHit>> {
+fn edition_miss(id: &Option<String>, status: reqwest::StatusCode) -> bool {
+    id.is_some() && status == reqwest::StatusCode::NOT_FOUND
+}
+
+fn library_request(query: &str, limit: usize) -> (String, Option<String>) {
     let exact = identifiers::book(query);
     let url = if let Some(id) = &exact {
         format!("https://openlibrary.org/isbn/{id}.json")
@@ -737,6 +741,16 @@ pub async fn search_openlibrary(
             limit.clamp(1, 25)
         )
     };
+    (url, exact)
+}
+
+/// Open Library catalog search (books, textbooks, ISBNs, Internet Archive readable editions).
+pub async fn search_openlibrary(
+    client: &Client,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    let (url, exact) = library_request(query, limit);
     let resp = client
         .get(&url)
         .header("Accept", "application/json")
@@ -746,7 +760,7 @@ pub async fn search_openlibrary(
             provider: "openlibrary".to_string(),
             message: e.to_string(),
         })?;
-    if exact.is_some() && resp.status() == reqwest::StatusCode::NOT_FOUND {
+    if edition_miss(&exact, resp.status()) {
         return Ok(vec![]);
     }
     if !resp.status().is_success() {

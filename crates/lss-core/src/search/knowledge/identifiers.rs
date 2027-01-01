@@ -80,26 +80,40 @@ pub(crate) fn source(query: &str) -> Result<Option<&'static str>> {
         return Ok(Some("openlibrary"));
     }
     let q = query.trim().to_ascii_lowercase();
-    if q.starts_with("isbn:") || q.starts_with("doi:") || q.starts_with("https://doi.org/") {
-        // A malformed complete code must not be split into a shorter ID and a title.
-        let invalid_code = q.strip_prefix("isbn:").is_some_and(|raw| {
-            let code = raw.replace(|c: char| c == '-' || c.is_whitespace(), "");
-            matches!(code.len(), 10 | 13) && code.bytes().all(|b| b.is_ascii_digit() || b == b'x')
-        });
-        let mixed = q
-            .split_whitespace()
-            .scan(0, |offset, word| {
-                let start = q[*offset..].find(word)? + *offset;
-                *offset = start + word.len();
-                Some(start)
-            })
-            .skip(1)
-            .take_while(|&start| q[..start].trim_end().len() <= 230)
-            .any(|start| {
-                (book(&q[..start]).is_some() || doi(&q[..start]).is_some())
-                    && q[start..].chars().any(char::is_alphanumeric)
+    if let Some(label) = ["isbn:", "doi:", "https://doi.org/"]
+        .into_iter()
+        .find(|label| q.starts_with(label))
+    {
+        // Count the identifier, excluding padding after a label. Never
+        // normalize whitespace inside a resolver URL.
+        let normalized = if label == "https://doi.org/" {
+            q
+        } else {
+            format!("{label}{}", q[label.len()..].trim_start())
+        };
+        let mixed = normalized
+            .char_indices()
+            .take_while(|(i, _)| *i <= 230)
+            .filter(|(_, c)| c.is_whitespace())
+            .any(|(i, _)| {
+                let (prefix, rest) = normalized.split_at(i);
+                if prefix.ends_with(char::is_whitespace)
+                    || (book(prefix).is_none() && doi(prefix).is_none())
+                {
+                    return false;
+                }
+                let title = rest.trim_start();
+                // Accept numeric titles like 300, but reject malformed ISBN
+                // continuations such as "12X", including separated digits.
+                if label == "isbn:" && !title.bytes().all(|b| b.is_ascii_digit()) {
+                    let part = title.replace(|c: char| c.is_whitespace() || c == '-', "");
+                    if part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit() || b == b'x') {
+                        return false;
+                    }
+                }
+                title.chars().any(char::is_alphanumeric)
             });
-        if invalid_code || !mixed {
+        if !mixed {
             return Err(LssError::InvalidArgument {
                 field: "query".into(),
                 message: "Check the ISBN checksum or DOI syntax.".into(),
@@ -191,6 +205,65 @@ mod tests {
         ] {
             assert!(source(q).is_err(), "{q:?}");
         }
+    }
+
+    #[test]
+    fn mixed_titles_after_exact_codes() {
+        for q in [
+            "ISBN: 0-8044-2957-X 300",
+            "ISBN: 0306406152 300",
+            "ISBN: 080442957X 451",
+        ] {
+            assert!(matches!(source(q), Ok(None)), "{q}");
+        }
+    }
+
+    #[test]
+    fn padded_labels_with_titles() {
+        for (label, id) in [("doi:", "10.1000/ab"), ("ISBN:", "0306406152")] {
+            let q = format!("{label}{}{id} optics", " ".repeat(231));
+            assert!(matches!(source(&q), Ok(None)), "{q}");
+        }
+    }
+
+    #[test]
+    fn blank_pdf_preserves_doi() {
+        let v = json!({"results":[{"title":"Right","doi":"10.1000/ab","best_oa_location":{"pdf_url":""}}]});
+        assert_eq!(
+            paper(v, "10.1000/ab", 1)[0].url,
+            "https://doi.org/10.1000/ab"
+        );
+    }
+
+    #[test]
+    fn provider_requests_and_misses() {
+        let (url, id) = library_request("ISBN: 0-306-40615-2", 7);
+        assert_eq!(url, "https://openlibrary.org/isbn/9780306406157.json");
+        assert!(edition_miss(&id, reqwest::StatusCode::NOT_FOUND));
+        assert!(!edition_miss(&id, reqwest::StatusCode::TOO_MANY_REQUESTS));
+        let (url, id) = library_request("optics", 7);
+        assert_eq!(url, "https://openlibrary.org/search.json?q=optics&limit=7");
+        assert!(!edition_miss(&id, reqwest::StatusCode::NOT_FOUND));
+        let (url, id) = alex_request("doi:10.1000/ab", 7, false);
+        assert_eq!(id.as_deref(), Some("10.1000/ab"));
+        assert_eq!(
+            url.to_ascii_lowercase(),
+            "https://api.openalex.org/works?filter=doi:10.1000%2fab&per-page=1"
+        );
+        assert!(paper(json!({"results":[]}), "10.1000/ab", 7).is_empty());
+        let (url, id) = alex_request("10.1000/ab", 7, true);
+        assert!(
+            id.is_none()
+                && url.contains("?search=")
+                && url.ends_with("&filter=type:book,is_oa:true")
+        );
+        assert_eq!(
+            alex_request("optics", 7, false),
+            (
+                "https://api.openalex.org/works?search=optics&per-page=7".into(),
+                None
+            )
+        );
     }
 
     #[test]
