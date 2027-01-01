@@ -310,7 +310,8 @@ CT_LOCALITIES = frozenset(("new haven|west haven|east haven|north haven|hartford
     "new london|bridgeport|greenwich|waterbury|norwalk|danbury|new britain|milford|fairfield|middletown").split("|"))
 DIRECTIONS = frozenset("n s e w ne nw se sw north south east west northeast northwest southeast southwest".split())
 UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse".split())
-NUMBERED_UNITS = frozenset("wohnung woning apartamento appartamento appartement piso apartman дом д корпус корп строение стр квартира кв владение вл подъезд офис помещение пом этаж литер литера участок уч".split())
+APARTMENTS = frozenset("wohnung wohnungseinheit whg woning apartamento appartamento appartement appt piso apartman квартира кв".split())
+NUMBERED_UNITS = APARTMENTS.union("дом д корпус корп строение стр владение вл подъезд офис помещение пом этаж литер литера участок уч".split())
 PREMISES = NUMBERED_UNITS.union("""building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer cottage residence haus gebaude gebaeude bau
     geb blok gebouw huis gebouwdeel batiment bat immeuble maison edificio edif palazzo palazzina fabbricato stabile scala casa bloco
     bloque torre pavilhao predio hus byggnad bygg bygning talo dom budova bina hauser
@@ -372,7 +373,7 @@ NUMBERS = frozenset("""zero one two three four five six seven eight nine ten ele
 
 def address_prefix(landmark, words, area):
     name = LANDMARK.sub("", landmark)
-    if (match := QUALIFIER.search(name)) and not any(map(HOUSE_NUMBER.fullmatch, name[:match.start()].casefold().split())):
+    if (match := QUALIFIER.search(name)) and not any(map(HOUSE_NUMBER.fullmatch, name[:match.start()].split())):
         if match[0] in {"federal way", "college place", "mountlake terrace"} and area[len(name.split()):] not in (["wa"], ["washington"]):
             return len(words)
         prefix = name[:match.start()].split()
@@ -394,7 +395,7 @@ def address_prefix(landmark, words, area):
 
 
 def direction_context(tokens):
-    area = COUNTRY.sub("", " ".join(tokens).lower())
+    area = COUNTRY.sub("", " ".join(tokens).casefold())
     words = REGION.sub("", area).split()
     if words[-3:] == ["grand", "island", "ne"] and tokens[len(words) - 1] == "NE":
         words.pop()
@@ -423,14 +424,15 @@ def place_label(name):
     directions, area = direction_context(flat)
     if not NUMBERED_UNITS.isdisjoint(area) and any(map(HOUSE_NUMBER.fullmatch, area)):
         return False
-    # Match the complete landmark so a trailing road or separate premise cannot hide.
-    if re.fullmatch(r"apt(?: france)?|halle marktplatz|city hall (?:park|plaza|square|gardens|green)(?: new york(?: ny)?| boston| london)?|"
+    if not APARTMENTS.isdisjoint(area):
+        return len(flat) == 1 or (list(map(len, components)) == [1, 1] and area[0] in APARTMENTS and flat[1].casefold() in {"berlin", "paris", "madrid", "roma", "lisboa", "amsterdam", "москва"})
+    if re.fullmatch(r"apt(?: france)?|halle marktplatz|city hall (?:park|plaza|square|gardens|green)(?: new york(?: n ?y| new york)?| boston(?: m ?a| massachusetts)?| london)?|"
                     r"(?:royal albert hall kensington gardens|buckingham palace st james park)(?: london)?", " ".join(area)):
         return True
     candidates, borders, offset = [], set(), 0
     for tokens in components:
         start, offset = offset, offset + len(tokens)
-        words = [t.lower() for t in tokens]
+        words = [t.casefold() for t in tokens]
         last = (local := COUNTRY.sub("", " ".join(words))).count(" ")
         landmark = local.rsplit(" ", 1)[0] if last >= 2 and tokens[last] in REGION_CODES else REGION.sub("", local)
         count = address_prefix(landmark, words, area[start:])
@@ -455,16 +457,15 @@ def place_label(name):
     for start, offset, tokens, words in candidates:
         if not UNITS.isdisjoint(words) or not NUMBERS.isdisjoint(words):
             return False
-        compounds = {i for i, w in enumerate(words) if w.casefold().endswith(ROAD_ENDINGS)}
+        compounds = {i for i, w in enumerate(words) if w.endswith(ROAD_ENDINGS)}
         roads = compounds.union(i for i, w in enumerate(words) if w in STREET_FORMS)
         for j, word in enumerate(words):
-            if word in {"fire", "et", "to", "og"} and not nordic:
-                continue
-            if 0 < j < len(words) - 1 and ((word == "dos" and words[j - 1] in {"rua", "travessa", "avenida"}) or
-                                          (word == "en" and j - 1 not in roads and j + 1 not in roads)):
+            interior = 0 < j < len(words) - 1
+            if (word in {"fire", "et", "to", "og"} and not nordic or interior and word == "dos" and words[j - 1] in {"rua", "travessa", "avenida"}
+                    or interior and word == "en" and j - 1 not in roads and j + 1 not in roads):
                 continue
             dwelling |= word in PREMISES and not (word == "house" and j and words[j - 1] == "opera" and opera_sites)
-            dwelling |= bool(HOUSE_NUMBER.fullmatch(word.casefold()))
+            dwelling |= bool(HOUSE_NUMBER.fullmatch(word))
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
         for i in roads:
             word, following = words[i], words[i + 1] if i + 1 < len(words) else ""

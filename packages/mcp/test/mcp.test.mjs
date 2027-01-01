@@ -3014,12 +3014,11 @@ test("pinned local history distinguishes observations, claims and people", async
     "Rose Cottage, Street, Somerset","Empire State Building, New York, NY","Central Park, New York, N.Y.","Central Park, New York, NY",
     "West Point, New York","North Island, New Zealand","Hyde Park, Sydney, New South Wales, Australia","Building A, University Campus",
     "Hyde Park, Sydney NSW, Australia","Hyde Park, Sydney, NSW, Australia","City Park, Melbourne VIC, Australia",
-    ...["Royal Albert Hall, Kensington Gardens, London","City Hall Park, New York","City Hall Square, Boston",
+    ...["Royal Albert Hall, Kensington Gardens, London","City Hall Park, New York","City Hall Square, Boston","City Hall Square, Boston, MA","City Hall Square, Boston, Massachusetts",
       "Halle, Marktplatz","улица Ленина, Москва","Дом книги, Москва","City Hall Park New York NY"].flatMap(
       name=>[name,name.toUpperCase(),name.toLowerCase(),name.replaceAll(", "," "),name.replace(/, (?=[^,]+$)/," ")]),
-    ...["Bennelong Point","Circular Quay","Sydney Harbor","Sydney Harbour"].flatMap(place=>[
-      "Sydney Opera House, "+place+", Sydney, New South Wales, Australia","Sydney Opera House, "+place+" Sydney, New South Wales, Australia",
-      "Sydney Opera House, "+place+", Sydney Harbor, Australia","The Sydney Opera House, "+place+", Australia","Sydney Opera House, "+place+", Sydney"]),
+    ...["Bennelong Point","Circular Quay","Sydney Harbor","Sydney Harbour"].flatMap(p=>["The Sydney Opera House, "+p+", Australia",
+      ...[", Sydney, New South Wales"," Sydney, New South Wales",", Sydney Harbor"].map(s=>"Sydney Opera House, "+p+s+", Australia"),"Sydney Opera House, "+p+", Sydney"]),
     "Rose Cottage, Lane County, Oregon","Rose Cottage, St. Louis","Rose Cottage, Road Town, BVI","Sydney Opera House, Sydney Harbor, Australia",
     ...["New Haven","Hartford","New London"].flatMap(city=>[" CT",", CT"," CT, US",", CT, USA"].map(state=>"Rose Cottage, "+city+state)),
     "Three Rivers, CT","Cottage Grove, OR","Court House, VA","Road Town, BVI"])];
@@ -3027,14 +3026,14 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["Halle","Messe Halle","Main Halle","Exhibition Hall"].flatMap(name=>[name+", Upper Hauptstraße, Berlin",name+", Upper Main Place, Springfield"]),
     ...["Square","Park","Gardens","Green","Plaza"].flatMap(s=>["Building A, Old Hall "+s+", Springfield","Old Hall "+s+", Building A, Springfield"]),
     ...["Lincoln Center","Grand Island","Covent Garden","Tower Bridge","Bennelong Point","Circular Quay"].map(s=>"Building A, Old "+s+", Springfield"),
-    "Абонентский ящик пять, Москва","Почтовый ящик АБВ, Москва","Rosenhof, Wohnung zwölf, Berlin","Appartement douze, Paris",
+    "Абонентский ящик пять, Москва","Почтовый ящик АБВ, Москва",...["zwölf","dreißig","dreissig","A","AB"].map(n=>"Rosenhof, Wohnung "+n+", Berlin"),
+    ...["douze","B","PH","Upper"].map(n=>"Appartement "+n+", Paris"),"Building A, City Hall Square, Boston, MA",
     "Ленина, дом пять, Москва","Ленина, д. пять, Москва","Ленина, дом пять, квартира семь, Москва","Ленина, кв. семь, Москва",
     ...["улица","ул.","проспект","пер."].flatMap(road=>[road+" Ленина, дом пять, Москва",road+" Ленина, д. пять, Москва",road+" Ленина пять, Москва"]),
     ..."dez onze doze treze catorze quatorze quinze dezasseis dezesseis dezassete dezessete dezoito dezanove dezenove".split(" ").map(n=>"Rua Nova "+n+", Lisboa"),
     "Halle de Hauptstraße, Berlin","Halle, Upper, Hauptstraße, Berlin","Elm Opera House, Halle de Elm Harbour, Springfield",
     "Boîte postale ABC, Paris","Boîtes postales ABC, Paris","Boîtes aux lettres ABC, Paris",
-    ...["AA","aa","DE","de","NSW"].flatMap(code=>[" ",", "," , "].flatMap(sep=>[
-      "Halle"+sep+code+", Hauptstraße, Berlin","Elm Opera House, Halle"+sep+code+", Elm Harbour, Springfield"])),
+    ...["AA","aa","DE","de","NSW"].flatMap(c=>[" ",", "," , "].flatMap(s=>["Halle"+s+c+", Hauptstraße, Berlin","Elm Opera House, Halle"+s+c+", Elm Harbour, Springfield"])),
     ...["Casilla de Correo","Casilla de Correos","Casilla Postal","Casillero Postal"].map(box=>box+" ABC, Buenos Aires"),
     "Kerkstraat tachtig, Amsterdam","Kerkstraat drieëntachtig, Amsterdam","Storgatan trettio, Stockholm","Storgatan-en-Stockholm",
     "Storgatan sjuttiofem, Stockholm","Camino Real doscientos, Madrid","Postfach zwölf, Berlin","Main St. Louis MO",
