@@ -291,32 +291,29 @@ STREET_SUFFIX = frozenset("""st street rd road av ave avenue dr drive ln lane bl
     cir cres ter terr mews""".split())
 ROAD_TYPES = frozenset("strasse straße weg gasse platz via viale piazza vicolo corso strada rua avenida travessa camino paseo chemin quai".split())
 ROAD_ENDINGS = tuple("strasse str weg gasse platz allee damm steig chaussee straat laan plein gracht steeg straatje gatan gata vagen vei veien vej kuja tie katu".split())
-STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """place way circle crescent terrace broadway loop close cl walk square
-    sq row trail trl box plaza plz grove grv alley aly path pth route rte expressway expy turnpike tpke arcade arc gardens
-    gdns point pt heights hts commons cmns park pk drv crt bypass byp crossing xing center centre ctr junction jct ridge
-    rdg view vw pass bend bnd wharf quay esplanade mall manor mnr villas village vlg green grn garden gdn orchard orch
-    parade pde motorway mwy fwy freeway spur cove cv trace trce landing lndg vista vis run knoll knl brook brk canyon cyn
-    dale dl harbor hbr summit smt bluff blf valley vly hill hl hollow holw meadow mdw lake lk creek crk spring spg stream
-    strm river riv ford frd field fld forest frst woods wood bridge brg station sta extension ext private pvt common cmn
-    ranch rnch tunnel tunl line strand strip promenade rise pike turn track trak passage psge glen gln glade glde mill ml
-    villa ramp roadstead pine pne shore shr branch br neck nck fork frk isle island peak bay bayou byu cliff clf inlet port
-    prt estate est mount mountain mtn gap cape cpe dam ferry fry""".split())
+STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """place way circle crescent terrace broadway loop close cl walk square sq row trail trl box plaza plz
+    grove grv alley aly path pth route rte expressway expy turnpike tpke arcade arc gardens gdns point pt heights hts commons cmns park pk drv crt
+    bypass byp crossing xing center centre ctr junction jct ridge rdg view vw pass bend bnd wharf quay esplanade mall manor mnr villas village vlg
+    green grn garden gdn orchard orch parade pde motorway mwy fwy freeway spur cove cv trace trce landing lndg vista vis run knoll knl brook brk
+    canyon cyn dale dl harbor hbr summit smt bluff blf valley vly hill hl hollow holw meadow mdw lake lk creek crk spring spg stream strm river riv
+    ford frd field fld forest frst woods wood bridge brg station sta extension ext private pvt common cmn ranch rnch tunnel tunl line strand strip
+    promenade rise pike turn track trak passage psge glen gln glade glde mill ml villa ramp roadstead pine pne shore shr branch br neck nck fork frk
+    isle island peak bay bayou byu cliff clf inlet port prt estate est mount mountain mtn gap cape cpe dam ferry fry""".split())
 STREET_FORMS = STREET_TERMS.union(
     term + ("es" if term.endswith(("ch", "sh", "x")) else "s") for term in STREET_TERMS
 ).union({"ferries"})
 # Leading road types exclude landforms (Lake Geneva) and Saint (St. Louis).
-STREET_PREFIX = STREET_SUFFIX.difference({"st"}).union(ROAD_TYPES, """place way route rte circle crescent terrace
-    square plaza alley broadway expressway turnpike promenade""".split())
+STREET_PREFIX = STREET_SUFFIX.difference({"st"}).union(ROAD_TYPES, """place way route rte circle crescent terrace square plaza alley broadway
+    expressway turnpike promenade""".split())
 # A trailing CT can mean Court outside a recognized Connecticut locality.
 CT_LOCALITIES = frozenset(("new haven|west haven|east haven|north haven|hartford|west hartford|east hartford|stamford|"
     "new london|bridgeport|greenwich|waterbury|norwalk|danbury|new britain|milford|fairfield|middletown").split("|"))
 DIRECTIONS = frozenset("n s e w ne nw se sw north south east west northeast northwest southeast southwest".split())
 UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse".split())
-PREMISES = frozenset("""building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer cottage
-    residence haus gebaude gebaeude bau wohnung geb blok gebouw huis gebouwdeel woning batiment bat immeuble maison
-    edificio edif palazzo palazzina fabbricato stabile scala casa bloco bloque torre pavilhao predio apartamento
-    appartamento appartement piso hus byggnad bygg bygning talo dom budova дом корпус строение bina hauser wohnhaus bauteil
-    blokki apartman kat pavilion paviljon pavillon batiments immeubles""".split())
+PREMISES = frozenset("""building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer cottage residence haus gebaude gebaeude bau
+    wohnung geb blok gebouw huis gebouwdeel woning batiment bat immeuble maison edificio edif palazzo palazzina fabbricato stabile scala casa bloco
+    bloque torre pavilhao predio apartamento appartamento appartement piso hus byggnad bygg bygning talo dom budova дом корпус строение bina hauser
+    wohnhaus bauteil blokki apartman kat pavilion paviljon pavillon batiments immeubles""".split())
 REGION = re.compile(r" (?:alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|idaho|"
     r"illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|"
     r"missouri|montana|nebraska|nevada|new hampshire|new jersey|new mexico|new york|north carolina|north dakota|ohio|"
@@ -327,20 +324,19 @@ REGION = re.compile(r" (?:alabama|alaska|arizona|arkansas|california|colorado|co
 COUNTRY = re.compile(r" (?:u ?s(?: ?a)?|united states(?: of america)?|canada|england|u ?k|united kingdom|"
                      r"new zealand|australia|south africa|south sudan|(?:north|south) korea|north macedonia)$")
 LANDMARK = re.compile(r" (?:national volcanic monument|national monument|national park|state park|historic district)$")
-REGION_CODES = frozenset("""AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC
-    ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY AB BC MB NB NL NS NT NU ON PE QC SK YT""".split())
-SAINT_PLACES = frozenset("""bay-louis bury-edmunds fort-james fort-john lake-clair lake-louis mont-michel mount-helens mt-helens
-    port-joe port-lucie port-john cape-george fort-george""".split())
-SAINT_NAMES = frozenset("""albans andrews augustine catherine clair cloud david edmunds francis george helens james john joseph
-    lawrence louis lucia lucie luke mark martin mary michael michel paul peter petersburg thomas vincent""".split())
+REGION_CODES = frozenset("""AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI
+    SC SD TN TX UT VT VA WA WV WI WY AB BC MB NB NL NS NT NU ON PE QC SK YT""".split())
+SAINT_PLACES = frozenset("""bay-louis bury-edmunds fort-james fort-john lake-clair lake-louis mont-michel mount-helens mt-helens port-joe port-lucie
+    port-john cape-george fort-george""".split())
+SAINT_NAMES = frozenset("""albans andrews augustine catherine clair cloud david edmunds francis george helens james john joseph lawrence louis lucia
+    lucie luke mark martin mary michael michel paul peter petersburg thomas vincent""".split())
 VENUES = PREMISES.union("uptown midtown downtown park plaza museum square garden gardens bridge station theater theatre gallery library center centre hall cathedral "
                         "arch stadium memorial monument palace chapel university arena airport opera abbey basilica aquarium courthouse zoo amphitheater lighthouse castle".split())
-GEOGRAPHY = frozenset("""rivers hills oaks lakes forks springs bridges falls islands peaks pines cities corners points
-    palms harbors harbours sisters dials mountains valleys beaches rocks cliffs wells canyons ponds parks trees meadows
-    creeks bays""".split())
+GEOGRAPHY = frozenset("""rivers hills oaks lakes forks springs bridges falls islands peaks pines cities corners points palms harbors harbours sisters
+    dials mountains valleys beaches rocks cliffs wells canyons ponds parks trees meadows creeks bays""".split())
 CJK_NUMBER = "[〇零一二三四五六七八九十百千万萬壱壹弐贰貳参參叁肆伍陸陆柒捌玖拾佰仟廿卅两兩]"
-POSTAL = re.compile(r"\b(?:rue|calle|avenida|p[. ]*o[. ]*box|post office box|postfach|"
-                    r"postbus|postboks|postbox|postilokero|boite postale|casella postale|apartado(?: de correos)?|caixa postal|case postale|postlagernd)\b|"
+POSTAL = re.compile(r"\b(?:rue|calle|avenida|p[. ]*o[. ]*box|post ?office ?box|post ?fach|"
+                    r"post ?(?:bus|boks|box|ilokero|lagernd)|boite ?postale|casella ?postale|apartado|caixa ?postal|case ?postale)\b|"
                     rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之] *{CJK_NUMBER})", re.I)
 QUALIFIER = re.compile(r"\b(?:(?:north|south|east|west) (?:point|island|river|bend|meadow|bay|fork|shore|lake|hill)|"
                        r"south lake tahoe|federal way|college place|mountlake terrace|lincoln center|grand island|"
@@ -354,9 +350,9 @@ HOUSE_NUMBER = re.compile(
     rf"null|(?=.)(?:{DE_LOW}?tausend)?(?:{DE_LOW}?hundert(?:und)?)?{DE_LOW}?|"
     rf"(?=.)(?:mille|{IT}mila)?(?:{IT}?cento?)?(?:(?:venti?|trenta?|quaranta?|cinquanta?|sessanta?|settanta?|ottanta?|novanta?){IT}?|"
     rf"{IT}|dieci|undici|dodici|tredici|quattordici|quindici|sedici|diciassette|diciotto|diciannove)?|"
-    r"un|una|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|treize|quatorze|quinze|seize|vingts?|trente|quarante|cinquante|soixante|"
-    r"um|dois|dos|tres|cuatro|quatro|cinco|seis|siete|sete|ocho|oito|nueve|diez|dez|once|doce|doze|trece|catorce|"
-    r"quince|treze|catorze|dez[ae](?:sseis|ssete|nove)|dieci(?:seis|siete|ocho|nueve)|veint[ei](?:uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)?|"
+    r"un[ae]?|septante|huitante|octante|nonante|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|treize|quatorze|quinze|seize|vingts?|trente|quarante|cinquante|soixante|"
+    r"uma?|duas|dois|dos|tres|cuatro|quatro|cinco|seis|siete|sete|ocho|oito|nueve|diez|dez|once|doce|doze|trece|catorce|"
+    r"quince|treze|catorze|dezoito|dez[ae](?:sseis|ssete|nove)|dieci(?:seis|siete|ocho|nueve)|veint[ei](?:un[oa]?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)?|"
     r"ciento|(?:dos|tres|cuatro|seis|sete|ocho|nove)cient[oa]s|quinient[oa]s|duzent[oa]s|trezent[oa]s|(?:quatro|seis|sete|oito|nove)cent[oa]s|quinhent[oa]s|"
     r"vinte|trinta|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|quarenta|cinquenta|sessenta|oitenta|cien|cem|mil|"
     r"(?:(?:een|twee|drie|vier|vijf|zes|zeven|acht|negen)(?:en|honderd)?|honderd|tien|elf|twaalf|dertien|veertien|"
@@ -365,8 +361,8 @@ HOUSE_NUMBER = re.compile(
     r"femton|femten|sexton|seksten|sjutton|sytten|arton|atten|nitton|nitten|trettio|fyrtio|femtio|sextio|sjuttio|attio|nittio|"
     r"tredive|fyrre|halvtreds|halvfjerds|firs|halvfems|og|tjue|tretti|f[øo]rti|femti|seksti|sytti|atti|nitti|hundra|hundrede?|tusen|tusind|"
     r"yksi|kaksi|kolme|nelja|viisi|kuusi|seitseman|kahdeksan|yhdeksan|kymmenen|sata|sataa|toista|kymmenta|tuhat){1,7}")
-NUMBERS = frozenset("""zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen
-    seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand""".split())
+NUMBERS = frozenset("""zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen
+    nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand""".split())
 
 
 def address_prefix(tokens, words, area):
@@ -421,7 +417,7 @@ def place_label(name):
     # Normalize possessives and dotted region codes before looking for compass directions.
     folded = re.sub(r"(?<=\w)['’]s\b", "", folded, flags=re.I)
     folded = re.sub(r"\b([A-Z])\. *([A-Z])\b", lambda m: m[1] + m[2] if m[1] + m[2] in REGION_CODES else m[0], folded)
-    if POSTAL.search(folded):
+    if POSTAL.search(folded) or POSTAL.search(re.sub(r"[ .,'’-]+", " ", folded)):
         return False
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
     flat = [t for part in components for t in part]
@@ -433,12 +429,15 @@ def place_label(name):
         start, offset = offset, offset + len(tokens)
         words = [t.lower() for t in tokens]
         count = address_prefix(tokens, words, area[start:])
-        if len(words) >= 2 and words[0] in {"north", "south", "east", "west"}:
-            tail = area[start + 2:]
+        for i, word in enumerate(words[:-1]):
+            if word not in {"north", "south", "east", "west"} or (i and not LANDMARK.search(" ".join(words[:i]))):
+                continue
+            j = start + i
+            tail = area[j + 2:]
+            state = len(tail) == 1 and flat[j + 2] in REGION_CODES and tail != ["ct"] or REGION.fullmatch(" " + " ".join(tail))
             landmark = " ".join(words[:-1]) if tokens[-1] in REGION_CODES else REGION.sub("", " ".join(words))
-            state = len(tail) == 1 and flat[start + 2] in REGION_CODES and tail != ["ct"] or REGION.fullmatch(" " + " ".join(tail))
-            if LANDMARK.search(landmark) or (start and state and words[1] not in DIRECTIONS and words[1] not in STREET_FORMS):
-                directions.discard(start)
+            if LANDMARK.search(landmark) or (j and state and words[i + 1] not in DIRECTIONS and words[i + 1] not in STREET_FORMS):
+                directions.discard(j)
         if count < len(words):
             # Only the initial compass word belongs to the matched locality.
             borders.update(range(start - 1, offset + 1))
@@ -450,16 +449,15 @@ def place_label(name):
         if not UNITS.isdisjoint(words) or not NUMBERS.isdisjoint(words):
             return False
         # An interior "en" can join locality names, but still counts beside a road.
-        road = not STREET_FORMS.isdisjoint(words) or any(w.casefold().endswith(ROAD_ENDINGS) for w in words)
+        compounds = {i for i, w in enumerate(words) if w.casefold().endswith(ROAD_ENDINGS)}
+        roads = compounds.union(i for i, w in enumerate(words) if w in STREET_FORMS)
         dwelling |= not PREMISES.isdisjoint(words) or any(HOUSE_NUMBER.fullmatch(w.casefold()) for j, w in enumerate(words)
-                                                         if w != "en" or road or j in (0, len(words) - 1))
+                                                         if w != "en" or j in (0, len(words) - 1) or j - 1 in roads or j + 1 in roads)
         dwelling |= bool(re.fullmatch(r"[a-z]{3,} [a-z]", " ".join(words)))
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
-        for i, word in enumerate(words):
+        for i in roads:
+            word = words[i]
             following = words[i + 1] if i + 1 < len(words) else ""
-            compound = word.casefold().endswith(ROAD_ENDINGS)
-            if not compound and word not in STREET_FORMS:
-                continue
             if tokens[i] == "CT":
                 tail = [w.lower() for w in flat[start + i + 1:]]
                 if directional or (tail and not COUNTRY.fullmatch(" " + " ".join(tail))):
@@ -468,11 +466,11 @@ def place_label(name):
                 continue
             if word == "st" and i and words[i - 1] == "of" and following in SAINT_NAMES:
                 continue
-            if not i and not compound and word not in STREET_PREFIX:
+            if not i and i not in compounds and word not in STREET_PREFIX:
                 continue
             if (i and word in STREET_SUFFIX) or directional:
                 return False
-            street |= bool(compound or i or following or word == "broadway")
+            street |= bool(i in compounds or i or following or word == "broadway")
     return bool(flat) and borders.isdisjoint(directions) and not (dwelling and street)
 
 
