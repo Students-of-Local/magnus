@@ -2980,6 +2980,7 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
   const address = "Flat Two, Ten Downing Mews, London";
   const localities = ["East Village, New York","West Village, New York","East River Park, New York","Box Hill, Victoria","Box Canyon, California",
+    "North Park, San Diego, CA","South Park, Colorado","Sydney Opera House, Sydney Harbour Bridge, Australia",
     "Storgatan, Stockholm","Kerkstraat, Amsterdam","Camino Real, Madrid","Rua Nova, Lisboa","Rua dos Fanqueiros, Lisboa","Kirkeveien, Oslo",
     "North Cascades National Park, Washington","Gateway Arch St. Louis MO","Fire Island, NY","Valley of Fire State Park, Nevada",
     "Gateway Arch, St. Louis, MO","Rose House, Mountlake Terrace, WA","New Haven CT","New Haven, CT","East St. Louis","Mount St. Helens","Montréal",
@@ -3000,11 +3001,11 @@ test("pinned local history distinguishes observations, claims and people", async
     "Anne Hathaway's Cottage, Stratford-upon-Avon","Dove Cottage, Grasmere","Apt, France","Flat Top, WV","Flat Rock CT","Cottage Grove, CT",
     "Sault Ste. Marie, Ontario","Dove Cottage, Grasmere, Lake District","Cottage Grove, Lane County, Oregon","Rose Cottage, Lake Geneva",
     "Dove Cottage, Lake District National Park","Flat Rock, Lane County, Oregon","Clara-Zetkin-Park, Leipzig","Hauptstraße, Leipzig",
-    "Rose House, Grand Island, NE","Rose Lodge, Grand Island NE","Tower Bridge London","Yellowstone National Park West Yellowstone, MT",
+    "Rose House, Grand Island, NE","Rose Lodge, Grand Island NE","Tower Bridge London",
     ...["Place de la Rotonde, Aix-en-Provence","Place de la Rotonde, Aix en Provence","Yellowstone National Park, West Yellowstone, MT",
       "Memorial Park, St. Louis, MO","Memorial Park, East St. Louis, IL","Memorial Park, Thousand Oaks, CA",
-      "Howard Park, South Bend, IN","Potawatomi Park, South Bend, Indiana","Memorial Park, North Bay, Ontario"
-    ].flatMap(label=>[...new Set([label,label.replace(", "," "),label.replaceAll(", "," ")])]),
+      "Howard Park, South Bend, IN","Potawatomi Park, South Bend, Indiana","Memorial Park, North Bay, Ontario"].flatMap(
+      label=>[...new Set([label,label.replace(", "," "),label.replaceAll(", "," ")])]),
     "Rose House, Federal Way, WA","Rose Lodge, College Place, WA","Metropolitan Opera House, Lincoln Center, New York","東京","東京都新宿区西新宿","六本木","八王子市",
     "Lindenweg, Berlin","Via Roma, Roma","Haus A, Berlin","Hauptstraße, Berlin","Rose House, Rome","Rose Lodge, Berlin","Rose House, Lake District",
     "Queen's Park, Toronto","St. Peter's Square, Vatican City","King’s Cross Station, London","St. James's Park, London","King’s Park, Perth",
@@ -3030,7 +3031,7 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["Bay St. Toronto","Lake St Chicago","Lake St. Chicago","East St. London"].flatMap(name=>[name,name.replace(/ (\w+)$/,", $1")]),
     ...["Meadow","Meadows","Spring","Springs","Pine","Pines","Shore","Shores","Branch","Branches",
       "Ferry","Ferries"].flatMap(suffix=>["NW","South","N.E."].map(dir=>"Elm "+suffix+" "+dir+", Springfield")),
-    "Avenue of the Americas NW, New York","Elm Meadows, NW, Springfield","Main Meadows South","The Cottage, Avenue of the Americas, New York",
+    "Elm Meadows, NW, Springfield","Main Meadows South","The Cottage, Avenue of the Americas, New York",
     "The Cottage, Avenue Montaigne, Paris","Rose Cottage, New Haven CT, Springfield","The Cottage, Old Mill CT","Rose Cottage, New Haven Ct",
     ...["Elm Meadows","Elm Meadow","Broadway","Avenue of the Americas"].flatMap(street=>
       ["NW","N.W.","North West","North-West","South-West","NE"].flatMap(dir=>
@@ -3061,7 +3062,8 @@ test("pinned local history distinguishes observations, claims and people", async
     "Flat Upper","Flat Upper, Elm Something, London","Apt, Upper, Main Place","The Cottage, Broadway, Springfield","Flat AA, Main Place, London",
     "Apartment AA, Main Place, Ontario","The Cottage, Main CT, US","The Cottage, MAIN CT, Springfield, IL","Main CT, Springfield","Residence Elm Place",
     "Mount St. Helens National Volcanic Monument Rd","Thousand Oaks Road California","Royal Opera House, Main Street, London",
-    "The Cottage, Main Place, Ontario",...["Rural Route","RR","R.R.","HC","RFD"].map(route=>route+" A, Box ABC, Springfield"),
+    "The Cottage, Main Place, Ontario",...["Rural Route","RR","R.R.","HC","RFD"].flatMap(route=>[route+" A, Box ABC, Springfield","Box ABC, "+route+" A, Springfield"]),
+    ...["Harbor","Harbour","Bay","River"].flatMap(w=>["Elm Opera House, Building A, Elm "+w+", Springfield","Elm Opera House, Elm "+w+", Building A"]),
     ...["Cove","Cv","Trace","Trce","Cir","Circle","Cres","Crescent","Ter","Terr","Terrace","Ct","Court","Ln","Lane"].flatMap(
       suffix=>["One Main "+suffix+" NW, Springfield","Ten Elm "+suffix+", Ottawa"]),
     "One Main Cir NW, Washington, DC","One Main Ter, Springfield","Flat Two, London","Flat B, London","Ten, Elm Terrace, Springfield",
@@ -3096,7 +3098,7 @@ test("pinned local history distinguishes observations, claims and people", async
   const post = obs("2020-01-01T23:30:00Z", {"@type":"SocialMediaPosting",author:person,
     datePublished:"2019-01-02",contentLocation:"Berlin"});
   post.page.json_ld[0]["@graph"].push({"@type":types,creator:person,composer:person});
-  const credits = run(lines([artwork,post])), graph = "/page/json_ld/0/@graph/";
+  const credits = run(lines([artwork,post])), graph = "/page/json_ld/0/@graph/", root = graph+"0";
   assert.deepEqual(credits.profiles[id].map(e=>[e.line,e.role,e.claim_pointer,e.pointer,e.seen_utc]),[
     [1,"artist",graph+"0",graph+"0/artist/1","2020-01-02T02:00:00+00:00"],
     [1,"director",graph+"1",graph+"1/director","2020-01-02T02:00:00+00:00"],
@@ -3105,15 +3107,13 @@ test("pinned local history distinguishes observations, claims and people", async
   ]);
   const ordered = obs(first.seen,{"@type":"Movie",director:person,self:person,
     "@graph":[{"@type":"Book",editor:person,author:person}],creator:[person,[null,person]],artist:person});
-  const root = graph+"0";
   assert.deepEqual(run(lines([ordered])).profiles[id].map(e=>[e.role,e.claim_pointer,e.pointer]),[
     ["director",root,root+"/director"], ...["editor","author"].map(role=>[role,root+"/@graph/0",root+"/@graph/0/"+role]),
     ["creator",root,root+"/creator/0"],["creator",root,root+"/creator/1/1"],["artist",root,root+"/artist"]
   ]);
-  const [earlier,later] = credits.pages[url];
+  const [earlier,later] = credits.pages[url], [painting] = later.claims;
   assert.deepEqual([earlier.claims[0].datePublished,earlier.claims[0].contentLocation[0].name],["2019-01-02","Berlin"]);
   assert.deepEqual(earlier.claims[1].type,types);
-  const painting = later.claims[0];
   assert.equal(painting.dateCreated,"1911");
   const claimAt = (name,path)=>({name,pointer:root+"/"+path});
   assert.deepEqual(Object.keys(credits.profiles),[id]);

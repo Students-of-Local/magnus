@@ -333,8 +333,8 @@ VENUES = PREMISES.union("uptown midtown downtown park plaza museum square garden
 GEOGRAPHY = frozenset("""rivers hills oaks lakes forks springs bridges falls islands peaks pines cities corners points palms harbors harbours sisters
     dials mountains valleys beaches rocks cliffs wells canyons ponds parks trees meadows creeks bays""".split())
 CJK_NUMBER = "[〇零一二三四五六七八九十百千万萬壱壹弐贰貳参參叁肆伍陸陆柒捌玖拾佰仟廿卅两兩]"
-POSTAL = re.compile(r"\b(?:rue|calle|avenida|(?:(?:(?:(?:[a-z] ?)?p ?o|post(?:al)?(?: ?office)?|locked|private)(?: ?mail)?|mail|letter) ?|"
-                    r"(?:rural|r ?r|r ?f ?d|h ?c|highway contract|route|rte?|r ?d|hcr)\b.*\b)(?:box(?:es)?|bx|drawer|bag|bin)|"
+POSTAL = re.compile(r"^(?=.*\b(?:rural|r ?r|r ?f ?d|h ?c|highway contract|route|rte?|r ?d|hcr)\b).*\b(?:box(?:es)?|bx|drawer|bag|bin)\b|"
+                    r"\b(?:rue|calle|avenida|(?:(?:(?:[a-z] ?)?p ?o|post(?:al)?(?: ?office)?|locked|private)(?: ?mail)?|mail|letter) ?(?:box(?:es)?|bx|drawer|bag|bin)|"
                     r"p ?[om] ?b|parcel ?locker|lock ?box|general delivery|mail ?stop|poste ?restante|post ?(?:fach|bus|boks|ilokero|lagernd)|"
                     r"boite ?(?:postale|aux lettres)|casella ?postale|apartado|caixa ?postal|case ?postale)\b|私書箱|邮政信箱|郵政信箱|"
                     rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之] *{CJK_NUMBER})", re.I)
@@ -425,8 +425,7 @@ def place_label(name):
         start, offset = offset, offset + len(tokens)
         words = [t.lower() for t in tokens]
         # Strip the country and region once for both locality and landmark recognition.
-        local = COUNTRY.sub("", " ".join(words))
-        last = local.count(" ")
+        last = (local := COUNTRY.sub("", " ".join(words))).count(" ")
         landmark = local.rsplit(" ", 1)[0] if last >= 2 and tokens[last] in REGION_CODES else REGION.sub("", local)
         count = address_prefix(landmark, words, area[start:])
         for i, word in enumerate(words[:-1]):
@@ -434,7 +433,7 @@ def place_label(name):
                 continue
             j, tail = start + i, area[start + i + 2:]
             state = len(tail) == 1 and flat[j + 2] in REGION_CODES and tail != ["ct"] or REGION.fullmatch(" " + " ".join(tail))
-            if LANDMARK.search(landmark) or (j and state and words[i + 1] not in DIRECTIONS and words[i + 1] not in STREET_FORMS):
+            if LANDMARK.search(landmark) or landmark == word + " park" or (j and state and words[i + 1] not in DIRECTIONS and words[i + 1] not in STREET_FORMS):
                 directions.discard(j)
         if count < len(words):
             # Only the initial compass word belongs to the matched locality.
@@ -442,7 +441,10 @@ def place_label(name):
             directions.discard(start + count)
         candidates.append((start, start + count, tokens[:count], words[:count]))
     nordic = any(t.lower().endswith(NORDIC_ROADS) for t in flat)
-    opera_sites = {city for city, kind, site in zip(area, area[1:], area[2:]) if (kind, site) == ("opera", "house")}
+    # A second premise anywhere invalidates the venue exception, even if it follows the landmark.
+    opera_sites = set(re.findall(r"\b(\w+) opera house\b", sites := " ".join(area)))
+    if opera_sites and any(w in PREMISES or HOUSE_NUMBER.fullmatch(w) for w in re.sub(r"\bopera house\b", "", sites).split()):
+        opera_sites.clear()
     dwelling = street = False
     for start, offset, tokens, words in candidates:
         if not UNITS.isdisjoint(words) or not NUMBERS.isdisjoint(words):
@@ -467,10 +469,11 @@ def place_label(name):
                     return False
                 street |= bool(i and " ".join(words[:i]) not in CT_LOCALITIES)
                 continue
-            if i and opera_sites and not directional and (
-                word in {"quay", "point", "garden", "center"} and QUALIFIER.fullmatch(" ".join(words[i - 1:i + 1])) or
-                word in {"harbor", "harbour", "bay", "river"} and words[i - 1] in opera_sites):
-                continue
+            if i and opera_sites and not directional:
+                k = i - (word == "bridge")
+                if (k and words[k - 1] in opera_sites and words[k] in {"harbor", "harbour", "bay", "river"} or
+                        word in {"quay", "point", "garden", "center"} and QUALIFIER.fullmatch(" ".join(words[i - 1:i + 1]))):
+                    continue
             if (word == "st" and i and words[i - 1] == "of" and following in SAINT_NAMES) or (
                     not i and i not in compounds and word not in STREET_PREFIX):
                 continue
@@ -487,15 +490,13 @@ def work_places(node, claim, pointer):
                 types = kinds(item)
                 if "Place" not in types or "Person" in types or "PostalAddress" in types:
                     continue
-                item = item.get("name")
-                path += "/name"
+                item, path = item.get("name"), path + "/name"
             for name, source in items(item, path):
                 if place_label(name):
                     append_claim(claim, field, dict(name=name, pointer=source))
 
 
-CREDIT_ROLES = frozenset(("author", "editor", "maintainer", "publisher", "copyrightHolder",
-                          "artist", "creator", "composer", "director"))
+CREDIT_ROLES = frozenset("author editor maintainer publisher copyrightHolder artist creator composer director".split())
 
 
 def claims(value, path, inherited, record, profiles):
@@ -522,8 +523,7 @@ def claims(value, path, inherited, record, profiles):
         # Visit the profile first, then interleave nested graphs and credits in source order.
         for role in itertools.chain((None,), node):
             if role is None:
-                role = "self"
-                members = [(node, pointer)]
+                role, members = "self", [(node, pointer)]
             elif role == "@graph":
                 claims(node[role], pointer + "/@graph", known, record, profiles)
                 continue
