@@ -294,7 +294,8 @@ STREET_SUFFIX = frozenset("""
     st street rd road av ave avenue dr drive ln lane blvd boulevard ct court pkwy parkway hwy highway pl cir
     cres ter terr mews
 """.split())
-ROAD_TYPES = frozenset("via viale piazza vicolo corso strada rua avenida travessa camino paseo chemin quai".split())
+ROAD_TYPES = frozenset("strasse straße weg gasse platz via viale piazza vicolo corso strada rua avenida travessa camino paseo chemin quai".split())
+ROAD_ENDINGS = tuple("strasse str weg gasse platz allee damm steig chaussee straat laan plein gatan vagen".split())
 STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """
     place way circle crescent terrace broadway loop close cl walk square sq row trail trl box plaza plz grove
     grv alley aly path pth route rte expressway expy turnpike tpke arcade arc gardens gdns point pt heights
@@ -324,7 +325,7 @@ CT_LOCALITIES = frozenset({
 })
 DIRECTIONS = frozenset("n s e w ne nw se sw north south east west northeast northwest southeast southwest".split())
 UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse".split())
-PREMISES = frozenset("building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer".split())
+PREMISES = frozenset("building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer cottage residence".split())
 REGION = re.compile(
     r" (?:alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|"
     r"hawaii|idaho|illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland|massachusetts|"
@@ -372,7 +373,7 @@ def named_component(tokens, words):
         name = REGION.sub("", name)
     name = re.sub(r"^(?:downtown|midtown|uptown) ", "", LANDMARK.sub("", name))
     if name in {
-        "south lake tahoe",
+        "south lake tahoe", "circular quay", "bennelong point", "covent garden", "tower bridge",
         "lake district", "lane county", "court house", "road town", "cottage grove", "cottage lake",
         "cottage city", "flat rock", "flat top", "sault ste marie", "ste genevieve", "ste anne",
     }:
@@ -380,15 +381,13 @@ def named_component(tokens, words):
     words = name.split()
     if len(words) == 2 and words[0] in ("north", "south", "east", "west"):
         return words[1] in {"point", "island", "river", "bend", "meadow", "bay", "fork", "shore", "lake", "hill"}
-    if len(words) == 2 and words[0] == "st" and words[1] in SAINT_NAMES:
-        return True
+    if len(words) == 2 and words[0] == "st":
+        return words[1] in SAINT_NAMES
     if len(words) == 3 and words[1] == "st":
-        if f"{words[0]}-{words[2]}" in SAINT_PLACES:
-            return True
-        return (words[0] == "greater" or words[0] in DIRECTIONS) and words[2] in SAINT_NAMES
+        return (f"{words[0]}-{words[2]}" in SAINT_PLACES or
+                (words[0] == "greater" or words[0] in DIRECTIONS) and words[2] in SAINT_NAMES)
     if not words or words[0] not in NUMBERS:
         return False
-    # Only bounded geographic forms can begin with a number.
     if words[-1] in GEOGRAPHY and NUMBERS.issuperset(words[:-1]):
         return True
     if len(words) == 3 and words[1] in ("mile", "miles"):
@@ -437,22 +436,21 @@ def place_label(name):
     if [t.lower() for t in flat] in (["apt"], ["apt", "france"]):
         return True
     directions = direction_positions(flat)
-    dwelling = street = False
-    offset = 0
+    candidates, offset = [], 0
     for tokens in components:
-        start = offset
-        offset += len(tokens)
+        start, offset = offset, offset + len(tokens)
         words = [t.lower() for t in tokens]
         if named_component(tokens, words):
-            continue
-        # Unit identifiers can be arbitrary words. A named cottage needs street evidence.
+            directions.difference_update(range(start, offset))
+        else:
+            candidates.append((start, offset, tokens, words))
+    # Only unresolved components can supply street or premise evidence.
+    dwelling = street = False
+    for start, offset, tokens, words in candidates:
         if not UNITS.isdisjoint(words) or not NUMBERS.isdisjoint(words):
             return False
-        # A street term alone is not a building identifier (Tower Bridge).
-        dwelling |= "cottage" in words or "residence" in words or any(
-            w in PREMISES and (len(words) == 1 or words[i + 1] not in STREET_FORMS)
-            for i, w in enumerate(words[:-1] or words))
-        # Bind compass words only within this component or across its immediate boundaries.
+        dwelling |= not PREMISES.isdisjoint(words)
+        street |= any(w.casefold().endswith(ROAD_ENDINGS) for w in words)
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
         for i, word in enumerate(words):
             following = words[i + 1] if i + 1 < len(words) else ""
