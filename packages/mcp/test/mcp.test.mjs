@@ -2982,8 +2982,14 @@ test("pinned local history distinguishes observations, claims and people", async
   const localities = ["New Haven CT","New Haven, CT","East St. Louis","Mount St. Helens",
     "Montréal","Montre\u0301al","Thousand Oaks, CA","Seven Hills, Ohio",
     "Federal Way","Federal Way, WA","College Place, WA","Crescent City, CA","Downtown, Thousand Oaks, CA",
-    "California, Thousand Oaks","Ohio, Seven Hills","दिल्ली","Sydney Opera House"];
-  const excluded = ["One Main St NW Washington DC","One Main St NW, Washington DC","Main St NW Washington DC",
+    "California, Thousand Oaks","Ohio, Seven Hills","दिल्ली","Sydney Opera House",
+    "Flat Rock, NC","Flat Rock, MI","Lane County, Oregon","Mountlake Terrace, WA","Terrace, BC",
+    "Three Rivers, CT","Cottage Grove, OR","Court House, VA","Road Town, BVI"];
+  const excluded = [
+    ...["Cir","Circle","Cres","Crescent","Ter","Terr","Terrace","Ct","Court","Ln","Lane"].flatMap(
+      suffix=>["One Main "+suffix+" NW, Springfield","Ten Elm "+suffix+", Ottawa"]),
+    "One Main Cir NW, Washington, DC","One Main Ter, Springfield","Flat Two, London","Flat B, London",
+    "Ten, Elm Terrace, Springfield","Main Cir NW Washington DC","One Main St NW Washington DC","One Main St NW, Washington DC","Main St NW Washington DC",
     "One College Place, WA","Ten Park Way","One Main Crescent, Ottawa","Ten Elm Circle","One Main St. N.E. Washington",
     "One Main St Springfield","Ｏｎｅ Main Way","\u0301Orphan","A \u0301B","Main St NW, Washington, DC","The Cottage, Main St. West, Toronto",
     "The Cottage, Main St W, Hamilton, ON","Main St. N.E.","Main St.W","One Infinite Loop","Broadway Ct","Market St., Springfield",

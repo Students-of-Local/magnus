@@ -289,23 +289,28 @@ WORKS = ("Article", "NewsArticle", "BlogPosting", "SocialMediaPosting", "Book",
          "MusicComposition", "Movie", "ScholarlyArticle")
 
 
-# Street abbreviations can also mean Saint or Connecticut. A direction
-# can precede the locality with or without a separating comma.
-DIRECTION = r"(?:[ns]\.? *[ew]|[nsew]|(?:north|south)(?:[ -]?(?:east|west))?|east|west)\.?"
-ADDRESS = re.compile(
-    r"\b(?:street|road|rd|avenue|ave|drive|dr|lane|ln|boulevard|blvd|court|terrace|"
-    r"parkway|pkwy|highway|hwy|suite|apartment|apt|unit|flat|mews|"
-    r"rue|calle|avenida|p[. ]*o[. ]*box|post office box)\b|"
-    r"\w[ .-]+(?:st|(?!(?-i:CT) *(?:,|$))ct|pl)\.?(?= *(?:,|$))|"
-    r"\w[ .-]+(?:st|ct|pl|place|way|circle|crescent)(?:\. *|[ -]+)"
-    + DIRECTION + r"(?=[ ,]|$)", re.IGNORECASE,
-)
-# Ambiguous terms such as "Way" and "Place" need a second address cue.
-STREET_TERM = re.compile(
-    r"\b(?:st|ct|pl|place|way|circle|crescent|broadway|loop|close|walk|square|row|"
-    r"trail|box|plaza|grove|alley|path|route|expressway|turnpike)\b", re.IGNORECASE,
-)
-PREMISES = re.compile(r"\b(?:house|cottage|building|residence)\b", re.IGNORECASE)
+# A suffix after a street name is stronger evidence than the same word at
+# the start of a locality. Keep ambiguous full names such as Terrace unless
+# a number, unit, building or compass direction corroborates the address.
+STREET_END = frozenset("""
+    st street rd road av ave avenue dr drive ln lane blvd boulevard ct court
+    pkwy parkway hwy highway pl cir cres ter terr mews
+""".split())
+STREET_TERMS = STREET_END.union("""
+    place way circle crescent terrace broadway loop close cl walk square sq row
+    trail trl box plaza plz grove grv alley aly path pth route rte expressway expy
+    turnpike tpke arcade arc gardens gdns point pt heights hts commons cmns
+    park pk drv crt bypass byp crossing xing center centre
+    ctr junction jct ridge rdg view vw pass bend bnd wharf quay
+    esplanade mall manor mnr villas village vlg green grn garden gdn
+    orchard orch parade pde motorway mwy fwy freeway spur
+""".split())
+DIRECTIONS = frozenset("""
+    n s e w ne nw se sw north south east west northeast northwest southeast southwest
+""".split())
+UNITS = frozenset("unit apartment apt suite ste flat".split())
+PREMISES = frozenset("house cottage building residence".split())
+POSTAL = re.compile(r"\b(?:rue|calle|avenida|p[. ]*o[. ]*box|post office box)\b", re.I)
 NUMBER = re.compile(
     r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
     r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
@@ -332,12 +337,33 @@ def place_label(name):
     # split street tokens. The JSON pointer still refers to the input text.
     folded = "".join(c for c in unicodedata.normalize("NFKD", text)
                      if not unicodedata.category(c).startswith("M"))
-    if ADDRESS.search(folded):
+    if POSTAL.search(folded):
         return False
-    premises = PREMISES.search(folded)
-    if NUMBER.search(folded):
-        return not (premises or STREET_TERM.search(folded))
-    return not (premises and "," in folded and STREET_TERM.search(folded))
+    components = [re.findall(r"\w+", part) for part in folded.split(",")]
+    building = any(t.lower() in PREMISES for part in components for t in part)
+    if building and NUMBER.search(folded):
+        return False
+    # Do not mistake the first word of a city for a house number on a
+    # different component. A number standing alone can qualify a street.
+    separate_number = any(part and all(NUMBER.fullmatch(t) for t in part) for part in components)
+    for tokens in components:
+        if tokens == ["CT"]:
+            continue
+        words = [t.lower() for t in tokens]
+        numbered = separate_number or any(NUMBER.fullmatch(w) for w in words)
+        other_building = building and PREMISES.isdisjoint(words)
+        for i, word in enumerate(words):
+            following = words[i + 1] if i + 1 < len(words) else ""
+            if word in UNITS and (numbered or len(following) == 1):
+                return False
+            if word not in STREET_TERMS:
+                continue
+            if numbered or other_building:
+                return False
+            if i and (following in DIRECTIONS or
+                      (not following and word in STREET_END and tokens[i] != "CT")):
+                return False
+    return True
 
 
 def work_places(node, claim, pointer):
