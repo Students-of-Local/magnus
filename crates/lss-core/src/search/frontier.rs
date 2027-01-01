@@ -121,6 +121,9 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
             message: "Use builtin:frontier alone with public search terms.".into(),
         });
     }
+    if let Some(source) = super::knowledge::identifiers::source(query)? {
+        return Ok(vec![source.into()]);
+    }
     let paper = super::archives::papers::lookup(query);
     if matches!(paper, Some((_, true))) {
         return Ok(vec!["arxiv".into()]);
@@ -300,6 +303,11 @@ fn media_preference(
 // one result before showing its next. Keep the original scores and provenance.
 pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
     let paper = super::archives::papers::lookup(query);
+    // Edition checks and DOI normalization can remove every literal query word.
+    // Only one provider is selected, and its adapter checked the returned ID.
+    if matches!(super::knowledge::identifiers::source(query), Ok(Some(_))) {
+        return;
+    }
     let mut terms = words(query);
     terms.retain(|w| {
         !is_stopword(w)

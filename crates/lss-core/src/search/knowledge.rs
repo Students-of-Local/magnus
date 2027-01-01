@@ -1,3 +1,4 @@
+pub(super) mod identifiers;
 use reqwest::Client;
 use scraper::{Html, Selector};
 use serde_json::Value;
@@ -91,13 +92,10 @@ pub fn parse_loc_json(val: &Value, limit: usize) -> Vec<SearchHit> {
     hits
 }
 
-/// OpenAlex scholarly paper & open-access textbook search (250M+ works, zero API key required).
-pub async fn search_openalex(
-    client: &Client,
-    query: &str,
-    limit: usize,
-    books_only: bool,
-) -> Result<Vec<SearchHit>> {
+fn alex_request(query: &str, limit: usize, books_only: bool) -> (String, Option<String>) {
+    if !books_only && let Some(id) = identifiers::doi(query) {
+        return (identifiers::paper_url(&id), Some(id));
+    }
     let mut url = format!(
         "https://api.openalex.org/works?search={}&per-page={}",
         urlencoding_component(query),
@@ -106,8 +104,30 @@ pub async fn search_openalex(
     if books_only {
         url.push_str("&filter=type:book,is_oa:true");
     }
-    let resp = client
-        .get(&url)
+    (url, None)
+}
+
+/// OpenAlex scholarly paper & open-access textbook search (250M+ works, zero API key required).
+pub async fn search_openalex(
+    client: &Client,
+    query: &str,
+    limit: usize,
+    books_only: bool,
+) -> Result<Vec<SearchHit>> {
+    fetch_openalex(query, limit, books_only, |url| client.get(url)).await
+}
+
+async fn fetch_openalex(
+    query: &str,
+    limit: usize,
+    books_only: bool,
+    get: impl Fn(&str) -> reqwest::RequestBuilder,
+) -> Result<Vec<SearchHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (url, exact) = alex_request(query, limit, books_only);
+    let resp = get(&url)
         .header("Accept", "application/json")
         .header(
             "User-Agent",
@@ -129,6 +149,9 @@ pub async fn search_openalex(
         source_name: "openalex".to_string(),
         message: e.to_string(),
     })?;
+    if let Some(id) = exact {
+        return Ok(identifiers::paper(val, &id, limit));
+    }
     Ok(parse_openalex_json(&val, limit, books_only))
 }
 
@@ -709,19 +732,39 @@ async fn fetch_librivox_endpoint(
     Ok(hits)
 }
 
+fn library_request(query: &str, limit: usize) -> (String, Option<String>) {
+    let exact = identifiers::book(query);
+    let url = if let Some(id) = &exact {
+        format!("https://openlibrary.org/isbn/{id}.json")
+    } else {
+        format!(
+            "https://openlibrary.org/search.json?q={}&limit={}",
+            urlencoding_component(query),
+            limit.clamp(1, 25)
+        )
+    };
+    (url, exact)
+}
+
 /// Open Library catalog search (books, textbooks, ISBNs, Internet Archive readable editions).
 pub async fn search_openlibrary(
     client: &Client,
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
-    let url = format!(
-        "https://openlibrary.org/search.json?q={}&limit={}",
-        urlencoding_component(query),
-        limit.clamp(1, 25)
-    );
-    let resp = client
-        .get(&url)
+    fetch_openlibrary(query, limit, |url| client.get(url)).await
+}
+
+async fn fetch_openlibrary(
+    query: &str,
+    limit: usize,
+    get: impl Fn(&str) -> reqwest::RequestBuilder,
+) -> Result<Vec<SearchHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (url, exact) = library_request(query, limit);
+    let resp = get(&url)
         .header("Accept", "application/json")
         .send()
         .await
@@ -729,6 +772,9 @@ pub async fn search_openlibrary(
             provider: "openlibrary".to_string(),
             message: e.to_string(),
         })?;
+    if exact.is_some() && resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(vec![]);
+    }
     if !resp.status().is_success() {
         return Err(LssError::Upstream {
             provider: "openlibrary".to_string(),
@@ -739,6 +785,9 @@ pub async fn search_openlibrary(
         source_name: "openlibrary".to_string(),
         message: e.to_string(),
     })?;
+    if let Some(id) = exact {
+        return Ok(identifiers::edition(&val, &id, limit));
+    }
     let mut hits = Vec::new();
     if let Some(docs) = val.get("docs").and_then(|v| v.as_array()) {
         for doc in docs.iter().take(limit) {
@@ -1177,6 +1226,178 @@ fn first_string(v: Option<&Value>) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn catalog_http_routes_redirects_and_errors() {
+        use axum::{
+            Json, Router,
+            http::{Method, StatusCode, Uri},
+            response::IntoResponse,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let app = Router::new().fallback(move |method: Method, uri: Uri| {
+            let captured = Arc::clone(&captured);
+            async move {
+                assert_eq!(method, Method::GET);
+                captured.lock().unwrap().push(uri.path_and_query().unwrap().to_string());
+                match uri.path() {
+                    "/openlibrary.org/isbn/9780804429573.json" =>
+                        axum::response::Redirect::temporary("/openlibrary.org/books/OL7M.json").into_response(),
+                    "/openlibrary.org/books/OL7M.json" =>
+                        Json(json!({"key":"/books/OL7M","title":"Atlas","isbn_10":["080442957X"]})).into_response(),
+                    "/openlibrary.org/isbn/9790306406156.json" =>
+                        StatusCode::TOO_MANY_REQUESTS.into_response(),
+                    "/openlibrary.org/search.json" if uri.query() == Some("q=missing&limit=7") =>
+                        StatusCode::NOT_FOUND.into_response(),
+                    "/api.openalex.org/works" if uri.query().unwrap_or("").contains("outage") =>
+                        StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    "/openlibrary.org/isbn/9780306406157.json" => StatusCode::NOT_FOUND.into_response(),
+                    "/openlibrary.org/search.json" => Json(json!({"docs":[{"key":"/works/OL7W","title":"Optics"}]})).into_response(),
+                    "/api.openalex.org/works" if uri.query().unwrap_or("").contains("unrelated") =>
+                        Json(json!({"results":[{"title":"Other work","doi":"https://doi.org/10.1000/other"}]})).into_response(),
+                    "/api.openalex.org/works" if uri.query().unwrap_or("").contains("atlas") =>
+                        Json(json!({"results":[{"title":"Atlas","doi":"https://doi.org/10.1000/ATLAS","best_oa_location":{"pdf_url":""}}]})).into_response(),
+                    "/api.openalex.org/works" => Json(json!({"results":[]})).into_response(),
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // Use the shared redirect policy with a loopback-only proxy so
+        // inherited proxy settings cannot send fixture requests elsewhere.
+        let net = crate::config::NetworkConfig {
+            allow_private_urls: true,
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        let client = crate::http::build_client(&net, Some(&format!("http://{addr}"))).unwrap();
+        let get = |url: &str| {
+            client.get(format!(
+                "http://{addr}/{}",
+                url.strip_prefix("https://").unwrap()
+            ))
+        };
+        let take = || std::mem::take(&mut *requests.lock().unwrap());
+
+        let hits = fetch_openlibrary("080442957X", 7, get).await.unwrap();
+        assert_eq!(hits[0].meta["isbn"], "9780804429573");
+        assert_eq!(hits[0].url, "https://openlibrary.org/books/OL7M");
+        assert_eq!(
+            take(),
+            [
+                "/openlibrary.org/isbn/9780804429573.json",
+                "/openlibrary.org/books/OL7M.json"
+            ]
+        );
+
+        for (query, status, path) in [
+            (
+                "9790306406156",
+                "429",
+                "/openlibrary.org/isbn/9790306406156.json",
+            ),
+            (
+                "missing",
+                "404",
+                "/openlibrary.org/search.json?q=missing&limit=7",
+            ),
+        ] {
+            assert!(matches!(fetch_openlibrary(query, 7, get).await,
+                Err(LssError::Upstream { provider, message }) if provider == "openlibrary" && message.starts_with(&format!("HTTP {status}"))));
+            assert_eq!(take(), [path]);
+        }
+        assert!(
+            matches!(fetch_openalex("10.1000/outage", 7, false, get).await,
+            Err(LssError::Upstream { provider, message }) if provider == "openalex" && message.starts_with("HTTP 503"))
+        );
+        assert_eq!(
+            take(),
+            ["/api.openalex.org/works?filter=doi:10.1000%2Foutage&per-page=1"]
+        );
+
+        assert!(
+            fetch_openlibrary("ISBN: 0-306-40615-2", 7, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(take(), ["/openlibrary.org/isbn/9780306406157.json"]);
+        assert_eq!(
+            fetch_openlibrary("optics", 7, get).await.unwrap()[0].title,
+            "Optics"
+        );
+        assert_eq!(take(), ["/openlibrary.org/search.json?q=optics&limit=7"]);
+
+        assert!(
+            fetch_openalex("doi:10.1000/miss", 7, false, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            take(),
+            ["/api.openalex.org/works?filter=doi:10.1000%2Fmiss&per-page=1"]
+        );
+        let unrelated = fetch_openalex("doi:10.1000/unrelated", 7, false, get)
+            .await
+            .unwrap();
+        assert!(unrelated.is_empty());
+        assert_eq!(
+            take(),
+            ["/api.openalex.org/works?filter=doi:10.1000%2Funrelated&per-page=1"]
+        );
+        let hits = fetch_openalex("doi:10.1000/atlas", 7, false, get)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].meta["doi"], "https://doi.org/10.1000/atlas");
+        assert_eq!(hits[0].url, "https://doi.org/10.1000/atlas");
+        assert_eq!(
+            take(),
+            ["/api.openalex.org/works?filter=doi:10.1000%2Fatlas&per-page=1"]
+        );
+        assert!(
+            fetch_openalex("optics", 7, false, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(take(), ["/api.openalex.org/works?search=optics&per-page=7"]);
+        assert!(
+            fetch_openalex("10.1000/miss", 7, true, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            take(),
+            [
+                "/api.openalex.org/works?search=10.1000%2Fmiss&per-page=7&filter=type:book,is_oa:true"
+            ]
+        );
+
+        // A zero result budget must also mean zero catalog requests.
+        assert!(
+            fetch_openalex("10.1000/atlas", 0, false, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            fetch_openlibrary("080442957X", 0, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(take().is_empty());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
 
     #[test]
     fn openalex_file_links_survive_empty_and_conflicting_locations() {

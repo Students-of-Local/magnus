@@ -500,6 +500,17 @@ mv -f "$tmp" quote.json
 
 Run `/bin/sh "$HOME/market-feed/update.sh"` once and check `quote.json`. To opt in, add `*/5 * * * * /bin/sh "$HOME/market-feed/update.sh"` to your crontab. Remove that line to stop. Point a read-only agent at the JSON file. The example keeps one snapshot and takes no trading actions.
 
+## Look up a DOI or ISBN
+
+Use one public identifier at a time. Frontier sends a recognized DOI to OpenAlex or an ISBN to Open Library. It checks the returned identifier before showing a record.
+
+```sh
+ms search --sources builtin:frontier --no-cache --json -- "https://doi.org/10.1038/sdata.2016.18"
+ms search --sources builtin:frontier --no-cache --json -- "ISBN: 978-0-262-03384-8"
+```
+
+A DOI starts with `10.` and 4 to 9 digits, then a slash and 1 to 200 ASCII letters, digits or `-._()/` characters. Complete `.` and `..` path segments are excluded. A bare DOI or `doi:` prefix also works. Use a contiguous ISBN-10 or ISBN-13, or prefix a spaced number with `ISBN:`. ISBN-10 lookups use the equivalent 978 number. After a valid ISBN, a hyphen with spaces on both sides introduces a title. For example, `ISBN: 9780306404 - 101 Dalmatians` runs an ordinary search. Use attached hyphens or spaces alone to group digits. Check the title and publisher too. A catalog can group multiple bindings, and a record does not guarantee a download. For a title search, use words without an identifier prefix.
+
 ## Find a card in an unindexed census reel
 
 For the 1920 US census, look up a [Soundex surname code](https://www.archives.gov/research/census/soundex). The first command sends only the state series and fixed catalog options to Internet Archive. The second works offline for any sorted Archive scan.
