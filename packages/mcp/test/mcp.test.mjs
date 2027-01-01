@@ -2980,14 +2980,17 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
   const artwork = obs("2020-01-01T20:00:00-06:00", {
     "@type":"Painting", name:"Garden", artist:[{name:"J. Reed"},person], dateCreated:"1911",
-    locationCreated:[{"@type":"Place",name:"São Paulo",address:"SENTINEL"}, "Paris"],
-    contentLocation:"Kyoto", spatialCoverage:{"@type":"Place",name:"Lyon",geo:"SENTINEL"}
+    locationCreated:[{"@type":["Place"],name:"São Paulo",address:"SENTINEL"}, "Paris"],
+    contentLocation:"Kyoto", spatialCoverage:{"@type":["Place","City"],name:["Lyon",null,"Lyons"],geo:"SENTINEL"}
   });
   artwork.page.json_ld[0]["@graph"].push(
     {"@type":"Movie",name:"The Bridge",director:person,locationCreated:[
-      {"@type":"Person",name:"SENTINEL"}, "48.85, 2.35", {"@type":"Place",name:"12 Main Street"}]},
+      {"@type":"Person",name:"SENTINEL"}, "48.85, 2.35", {"@type":"Place",name:"12 Main Street"},
+      {"@type":["Place","Person"],name:"SENTINEL"},"One Main Street, Springfield",
+      {"@type":"Place",name:"One Main Street, Springfield"},"Market St., Springfield","Twenty-One Broadway",
+      {"@type":["Place","PostalAddress"],name:"SENTINEL"}]},
     {"@type":["Person","Photograph"],name:"Alex",locationCreated:"SENTINEL"},
-    {"@type":"WebPage",locationCreated:"SENTINEL"});
+    {"@type":"WebPage",locationCreated:"SENTINEL",dateCreated:"1900",datePublished:"1901",dateModified:"1902"});
   const post = obs("2020-01-01T23:30:00Z", {
     "@type":"SocialMediaPosting",author:person,datePublished:"2019-01-02",contentLocation:"Berlin"
   });
@@ -3007,9 +3010,27 @@ test("pinned local history distinguishes observations, claims and people", async
     {name:"São Paulo",pointer:graph+"0/locationCreated/0/name"},
     {name:"Paris",pointer:graph+"0/locationCreated/1"}
   ]);
-  assert.equal(painting.contentLocation[0].name,"Kyoto");
-  assert.equal(painting.spatialCoverage[0].name,"Lyon");
+  assert.deepEqual(Object.keys(credits.profiles),[id]);
+  assert.deepEqual(painting.artist[0],{name:"J. Reed",pointer:graph+"0/artist/0"});
+  assert.deepEqual(painting.contentLocation,[{name:"Kyoto",pointer:graph+"0/contentLocation"}]);
+  assert.deepEqual(painting.spatialCoverage,[
+    {name:"Lyon",pointer:graph+"0/spatialCoverage/name/0"},
+    {name:"Lyons",pointer:graph+"0/spatialCoverage/name/2"}
+  ]);
+  assert.deepEqual(later.claims.map(c=>c.type),["Painting","Movie",["Person","Photograph"],"WebPage"]);
+  const page = later.claims[3];
+  assert.deepEqual([page.dateCreated,page.datePublished,page.dateModified],["1900","1901","1902"]);
   for (const claim of later.claims.slice(1)) assert.equal(claim.locationCreated,undefined);
+  const types = ["CreativeWork","VisualArtwork","Sculpture","Photograph","ImageObject","VideoObject",
+    "AudioObject","MusicRecording","MusicComposition","ScholarlyArticle"];
+  const works = obs(first.seen,{});
+  works.page.json_ld[0]["@graph"] = types.map(type=>({"@type":type,creator:person}));
+  works.page.json_ld[0]["@graph"][8].composer = person;
+  const catalog = run(lines([works]));
+  assert.deepEqual(catalog.pages[url][0].claims.map(c=>c.type),types);
+  assert.deepEqual(catalog.profiles[id].filter(e=>e.role==="creator").map(e=>e.claim_pointer),
+    types.map((_,i)=>graph+i));
+  assert.equal(catalog.profiles[id].find(e=>e.role==="composer").pointer,graph+"8/composer");
   run(lines([artwork,post]),false,sha(lines([post,artwork])));
   run(input.replace("SENTINEL","edited"),false,sha(input));
   const author = {...person,"@type":["Person"],birthDate:"1901",affiliation:"College",alumniOf:{name:"School"}};

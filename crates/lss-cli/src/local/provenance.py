@@ -289,19 +289,33 @@ WORKS = ("Article", "NewsArticle", "BlogPosting", "SocialMediaPosting", "Book",
          "MusicComposition", "Movie", "ScholarlyArticle")
 
 
+# Reject address-like labels even when house numbers are spelled out.
+# Match "St" only after a word, so a label like "St. Louis" survives.
+ADDRESS = re.compile(
+    r"\b(?:street|road|rd|avenue|ave|drive|dr|lane|ln|boulevard|blvd|court|ct|terrace|"
+    r"parkway|pkwy|highway|hwy|way|circle|crescent|suite|apartment|apt|unit|"
+    r"rue|calle|avenida|p[. ]*o[. ]*box|post office box)\b|"
+    r"\w[ .-]+(?:st|place|pl)\b|"
+    r"^\W*(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
+    r"forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)\b",
+    re.IGNORECASE,
+)
+
+
 def work_places(node, claim, pointer):
     for field in ("locationCreated", "contentLocation", "spatialCoverage"):
         for item, path in items(node.get(field), pointer + "/" + field):
             if isinstance(item, dict):
-                if item.get("@type") != "Place":
+                types = kinds(item)
+                if "Place" not in types or "Person" in types or "PostalAddress" in types:
                     continue
                 item = item.get("name")
                 path += "/name"
-            # Only short alphabetic place labels. Do not expand addresses,
-            # coordinates, arbitrary properties or linked objects.
-            if (isinstance(item, str) and 0 < len(item) <= 160 and any(c.isalpha() for c in item)
-                    and all(c.isalpha() or c in " .,-'’" for c in item)):
-                append_claim(claim, field, dict(name=item, pointer=path))
+            for name, source in items(item, path):
+                if (isinstance(name, str) and 0 < len(name) <= 160 and any(c.isalpha() for c in name)
+                        and all(c.isalpha() or c in " .,-'’" for c in name) and not ADDRESS.search(name)):
+                    append_claim(claim, field, dict(name=name, pointer=source))
 
 
 def claims(value, path, inherited, record, profiles):
@@ -318,15 +332,13 @@ def claims(value, path, inherited, record, profiles):
             record["skipped"] += 1
             continue
         claim = dict(pointer=pointer, type=supported[0] if len(supported) == 1 else supported)
-        for field in ("name", "headline", "datePublished", "dateModified"):
+        for field in ("name", "headline", "dateCreated", "datePublished", "dateModified"):
             if (text := literals(node.get(field))) is not None:
                 claim[field] = text
         if "Person" in supported:
             person_details(node, claim, pointer)
         elif any(kind in WORKS for kind in supported):
             work_places(node, claim, pointer)
-            if (created := literals(node.get("dateCreated"))) is not None:
-                claim["dateCreated"] = created
         append_claim(record, "claims", claim)
         for role in ("self", "author", "editor", "maintainer", "publisher", "copyrightHolder",
                      "artist", "creator", "composer", "director"):
