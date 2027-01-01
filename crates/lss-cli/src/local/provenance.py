@@ -298,7 +298,7 @@ STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """place way circle crescent terr
     bypass byp crossing xing center centre ctr junction jct ridge rdg view vw pass bend bnd wharf quay esplanade mall manor mnr villas village vlg
     green grn garden gdn orchard orch parade pde motorway mwy fwy freeway spur cove cv trace trce landing lndg vista vis run knoll knl brook brk
     canyon cyn dale dl harbor harbour hbr harbr hrbr summit smt bluff blf valley vly hill hl hollow holw meadow mdw lake lk creek crk spring spg stream strm river riv
-    ford frd field fld forest frst woods wood bridge brg station sta extension ext private pvt common cmn ranch rnch tunnel tunl line strand strip
+    ford frd field fld forest frst woods wood bridge brg station sta extension ext private pvt common cmn ranch rnch tunnel tunl line strand strip embankment quayside
     promenade rise pike turn track trak passage psge glen gln glade glde mill ml villa ramp roadstead pine pne shore shr branch br neck nck fork frk
     isle island peak bay bayou byu cliff clf inlet port prt estate est mount mountain mtn gap cape cpe dam ferry fry""".split())
 STREET_FORMS = STREET_TERMS.union({"ferries"}, (term + ("es" if term.endswith(("ch", "sh", "x")) else "s") for term in STREET_TERMS))
@@ -339,9 +339,9 @@ CJK_NUMBER = "[〇零一二三四五六七八九十百千万萬壱壹弐贰貳�
 POSTAL = re.compile(r"^(?=.*\b(?:rural|r ?r|r ?f ?d|h ?c|highway contract|route|rte?|r ?d|hcr)\b).*\b(?:box(?:es)?|bx|drawer|bag|bin)\b|"
                     r"\b(?:(?:(?:(?:[a-z] ?)?p ?o|post(?:al)?(?: ?office)?|locked|private)(?: ?mail)?|mail|letter) ?(?:box(?:es)?|bx|drawer|bag|bin)|"
                     r"p ?[om] ?b|parcel ?locker|lock ?box|general delivery|mail ?stop|poste ?restante|(?:абон(?:ентскии)?|почтовыи) ?ящик|[ап] я|post ?(?:fach|bus|boks|ilokero|lagernd)|"
-                    r"boites? ?(?:postales?|aux lettres?)|apartados?|(?:casilla|casillero|casella|case|caixa|caja|buzon)s? ?"
+                    r"(?:haus|hs|h) ?(?:nummer|nr)|house ?(?:number|no)|huis ?(?:nummer|nr)|numero civico|boites? ?(?:postales?|aux lettres?)|apartados?|(?:casilla|casillero|casella|case|caixa|caja|buzon)s? ?"
                     r"(?:postale?s?|(?:del? ?)?correi?os?))\b|私書箱|邮政信箱|郵政信箱|"
-                    rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之] *{CJK_NUMBER})", re.I)
+                    rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之ー]+ *{CJK_NUMBER})", re.I)
 QUALIFIER = re.compile(r"\b(?:(?:north|south|east|west) (?:point|island|river|bend|meadow|bay|fork|shore|lake|hills?|village|heights|valley|harbou?r|beach|end|side)"
                        r"(?: park| gardens| bridge| reserve| preserve| waterfront)?|south lake tahoe|federal way|college place|mountlake terrace|"
                        r"lincoln center|grand island|^(?:circular quay|bennelong point|covent garden|tower bridge(?: london)?|lake district|lane county)|"
@@ -369,6 +369,7 @@ HOUSE_NUMBER = re.compile(
     r"yksi|kaksi|kolme|nelja|viisi|kuusi|seitseman|kahdeksan|yhdeksan|kymmenen|sata|sataa|toista|kymmenta|tuhat){1,7}")
 NUMBERS = frozenset("""zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen
     nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand""".split())
+ADDRESS_WORDS = PREMISES | UNITS | NUMBERS | STREET_FORMS
 
 
 def address_prefix(landmark, words, area):
@@ -424,15 +425,13 @@ def place_label(name):
     directions, area = direction_context(flat)
     if not APARTMENTS.isdisjoint(area):
         return len(flat) == 1 or (list(map(len, components)) == [1, 1] and area[0] in APARTMENTS and flat[1].casefold() in {"berlin", "paris", "madrid", "roma", "lisboa", "amsterdam", "москва"})
-    # House and building codes need no street or number. Only keep named cultural institutions.
-    if not NUMBERED_UNITS.isdisjoint(area):
-        if not NUMBERED_UNITS.isdisjoint(area[1:]) or any(map(HOUSE_NUMBER.fullmatch, area)) or not re.fullmatch(
-                r"дом (?:книги|культуры|музыки|искусств|кино|ученых|художника|литераторов|архитектора)(?: [а-я]{3,})*", " ".join(area)):
-            return False
+    # A named Дом can introduce an institution. Short codes and additional unit markers cannot.
+    if not NUMBERED_UNITS.isdisjoint(area) and (not NUMBERED_UNITS.isdisjoint(area[1:]) or any(map(HOUSE_NUMBER.fullmatch, area))
+            or not re.fullmatch(r"дом [а-я]{4,}(?: [а-я]{3,})*", " ".join(area))):
+        return False
     if len(area) >= 3 and area[:2] == ["city", "hall"] and area[2] in {"park", "plaza", "square", "gardens", "green"}:
-        # Validate the entire qualifier so an appended premise cannot hide behind a landmark.
-        return not area[3:] or bool(re.fullmatch(r"(?:(?:(?:lower |upper |midtown )?manhattan )?(?:new york(?: city)?|city of new york|n ?y ?c)|"
-            r"(?:lower |upper |midtown )?manhattan)(?: n ?y| new york(?: state)?)?|(?:downtown )?boston(?: m ?a| massachusetts)?|london", " ".join(area[3:])))
+        tail = re.sub(r"\b([a-z]) ([a-z])$", lambda m: "".join(m.groups()) if "".join(m.groups()).upper() in REGION_CODES else m[0], " ".join(area[3:])).split()
+        return ADDRESS_WORDS.isdisjoint(tail) and all(len(w) > 1 and not w.endswith(ROAD_ENDINGS) and not HOUSE_NUMBER.fullmatch(w) for w in tail)
     if re.fullmatch(r"apt(?: france)?|halle marktplatz|(?:royal albert hall kensington gardens|buckingham palace st james park)(?: london)?", " ".join(area)):
         return True
     candidates, borders, offset = [], set(), 0
@@ -459,7 +458,7 @@ def place_label(name):
     opera_sites = set(re.findall(r"\b(\w+) opera house\b", " ".join(area)))
     dwelling = bool(re.search(r"\b[a-z]{3,}[ -]+[a-z]\b(?!['’.]\w)", folded, re.I))
     dwelling |= any(c not in REGION_CODES for c in re.findall(r"(?:^|, *)[A-Z][a-z]{2,} +([A-Z]{2,})(?= *, *\w)", folded))
-    street = venue_road = False
+    street, venue_road = not {"broadway", "strand", "esplanade", "promenade", "embankment", "quayside"}.isdisjoint(area), False
     for start, offset, tokens, words in candidates:
         if not UNITS.isdisjoint(words) or not NUMBERS.isdisjoint(words):
             return False
@@ -492,7 +491,7 @@ def place_label(name):
                 continue
             if (i and word in STREET_SUFFIX) or directional:
                 return False
-            street |= bool(i in compounds or i or following or word == "broadway")
+            street |= bool(i in compounds or i or following)
     return bool(flat) and borders.isdisjoint(directions) and not (street and (dwelling or opera_sites) or venue_road and dwelling)
 
 
