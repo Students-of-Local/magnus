@@ -74,6 +74,46 @@ pub(crate) fn doi(query: &str) -> Option<String> {
     .then(|| id.to_owned())
 }
 
+// ISBN-10 and ISBN-13 can share a checksum-valid ten-digit prefix.
+// Choose the longest syntactically applicable group before validating it.
+fn isbn_with_title(raw: &str) -> bool {
+    let mut candidate = None;
+    for end in raw
+        .char_indices()
+        .filter_map(|(i, c)| c.is_whitespace().then_some(i))
+        .chain(std::iter::once(raw.len()))
+        .take_while(|&i| i <= 40)
+    {
+        let prefix = &raw[..end];
+        if prefix.ends_with(char::is_whitespace) {
+            continue;
+        }
+        let code = compact(prefix);
+        let bytes = code.as_bytes();
+        let shaped = match bytes.len() {
+            10 => {
+                bytes[..9].iter().all(u8::is_ascii_digit)
+                    && (bytes[9].is_ascii_digit() || bytes[9] == b'x')
+            }
+            // A terminal X after twelve digits is a malformed continuation.
+            // An X in position ten already terminates a valid ISBN-10.
+            13 => {
+                bytes[..12].iter().all(u8::is_ascii_digit)
+                    && (bytes[12] == b'x'
+                        || (bytes[12].is_ascii_digit()
+                            && (code.starts_with("978") || code.starts_with("979"))))
+            }
+            _ => false,
+        };
+        if shaped {
+            candidate = Some((prefix, &raw[end..]));
+        }
+    }
+    candidate.is_some_and(|(prefix, title)| {
+        isbn(prefix).is_some() && title.chars().any(char::is_alphanumeric)
+    })
+}
+
 pub(crate) fn source(query: &str) -> Result<Option<&'static str>> {
     if doi(query).is_some() {
         return Ok(Some("openalex"));
@@ -82,48 +122,28 @@ pub(crate) fn source(query: &str) -> Result<Option<&'static str>> {
         return Ok(Some("openlibrary"));
     }
     let q = query.trim().to_ascii_lowercase();
-    if let Some(label) = ["isbn:", "doi:", "https://doi.org/"]
-        .into_iter()
-        .find(|label| q.starts_with(label))
-    {
-        // Count the identifier, excluding padding after a label. Never
-        // normalize whitespace inside a resolver URL.
-        let normalized = if label == "https://doi.org/" {
-            q
-        } else {
-            format!("{label}{}", q[label.len()..].trim_start())
-        };
-        let mixed = normalized
-            .char_indices()
-            .take_while(|(i, _)| *i <= 230)
-            .filter(|(_, c)| c.is_whitespace())
-            .any(|(i, _)| {
-                let (prefix, rest) = normalized.split_at(i);
-                if prefix.ends_with(char::is_whitespace)
-                    || (book(prefix).is_none() && doi(prefix).is_none())
-                {
-                    return false;
-                }
-                let title = rest.trim_start();
-                // Accept numeric titles like 300, but reject malformed ISBN
-                // continuations such as "12X", including separated digits.
-                if label == "isbn:"
-                    && compact(&prefix[label.len()..]).len() == 10
-                    && !title.bytes().all(|b| b.is_ascii_digit())
-                {
-                    let part = compact(title);
-                    if part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit() || b == b'x') {
-                        return false;
-                    }
-                }
-                title.chars().any(char::is_alphanumeric)
-            });
-        if !mixed {
-            return Err(LssError::InvalidArgument {
-                field: "query".into(),
-                message: "Check the ISBN checksum or DOI syntax.".into(),
-            });
-        }
+    let has_title = if let Some(raw) = q.strip_prefix("isbn:") {
+        isbn_with_title(raw.trim_start())
+    } else if q.starts_with("doi:") || q.starts_with("https://doi.org/") {
+        let raw = q
+            .strip_prefix("doi:")
+            .map(str::trim_start)
+            .or_else(|| q.strip_prefix("https://doi.org/"))
+            .unwrap_or_default();
+        raw.split_once(char::is_whitespace)
+            .is_some_and(|(id, title)| {
+                id.starts_with("10.")
+                    && doi(id).is_some()
+                    && title.chars().any(char::is_alphanumeric)
+            })
+    } else {
+        return Ok(None);
+    };
+    if !has_title {
+        return Err(LssError::InvalidArgument {
+            field: "query".into(),
+            message: "Check the ISBN checksum or DOI syntax.".into(),
+        });
     }
     Ok(None)
 }
@@ -205,8 +225,12 @@ mod tests {
     fn malformed_catalog_queries_punctuation() {
         for q in [
             "doi:10.1000/ab ?",
+            "doi:doi:10.1000/ab optics",
             "https://doi.org/10.1000/ab #",
             "ISBN: 9780306406157 - -",
+            "ISBN: 9780306404 153 ?",
+            "ISBN: 978 0 306 404 157",
+            "ISBN: 978 0 306 404 157 optics",
         ] {
             assert!(source(q).is_err(), "{q:?}");
         }
@@ -218,6 +242,9 @@ mod tests {
             "ISBN: 0-8044-2957-X 300",
             "ISBN: 0306406152 300",
             "ISBN: 080442957X 451",
+            "ISBN: 080442957X 1-2-3",
+            "ISBN: 080442957X XXX",
+            "ISBN: 9780306404 153 optics",
             "ISBN: 9780306406157 XXX",
             "ISBN: 978-0-306-40615-7 1-2-3",
         ] {

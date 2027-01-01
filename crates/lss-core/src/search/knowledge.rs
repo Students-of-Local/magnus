@@ -119,9 +119,17 @@ pub async fn search_openalex(
     limit: usize,
     books_only: bool,
 ) -> Result<Vec<SearchHit>> {
+    fetch_openalex(query, limit, books_only, |url| client.get(url)).await
+}
+
+async fn fetch_openalex(
+    query: &str,
+    limit: usize,
+    books_only: bool,
+    get: impl Fn(&str) -> reqwest::RequestBuilder,
+) -> Result<Vec<SearchHit>> {
     let (url, exact) = alex_request(query, limit, books_only);
-    let resp = client
-        .get(&url)
+    let resp = get(&url)
         .header("Accept", "application/json")
         .header(
             "User-Agent",
@@ -750,9 +758,16 @@ pub async fn search_openlibrary(
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
+    fetch_openlibrary(query, limit, |url| client.get(url)).await
+}
+
+async fn fetch_openlibrary(
+    query: &str,
+    limit: usize,
+    get: impl Fn(&str) -> reqwest::RequestBuilder,
+) -> Result<Vec<SearchHit>> {
     let (url, exact) = library_request(query, limit);
-    let resp = client
-        .get(&url)
+    let resp = get(&url)
         .header("Accept", "application/json")
         .send()
         .await
@@ -1214,6 +1229,103 @@ fn first_string(v: Option<&Value>) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn catalog_http_queries_send_one_request_and_preserve_exact_results() {
+        use axum::{
+            Json, Router,
+            http::{Method, StatusCode, Uri},
+            response::IntoResponse,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let app = Router::new().fallback(move |method: Method, uri: Uri| {
+            let captured = Arc::clone(&captured);
+            async move {
+                assert_eq!(method, Method::GET);
+                captured.lock().unwrap().push(uri.to_string());
+                match uri.path() {
+                    "/openlibrary.org/isbn/9780306406157.json" => StatusCode::NOT_FOUND.into_response(),
+                    "/openlibrary.org/search.json" => Json(json!({"docs":[{"key":"/works/OL7W","title":"Optics"}]})).into_response(),
+                    "/api.openalex.org/works" if uri.query().unwrap_or("").contains("atlas") =>
+                        Json(json!({"results":[{"title":"Atlas","doi":"https://doi.org/10.1000/atlas","best_oa_location":{"pdf_url":""}}]})).into_response(),
+                    "/api.openalex.org/works" => Json(json!({"results":[]})).into_response(),
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let get = |url: &str| {
+            client.get(format!(
+                "http://{addr}/{}",
+                url.strip_prefix("https://").unwrap()
+            ))
+        };
+        let take = || std::mem::take(&mut *requests.lock().unwrap());
+
+        assert!(
+            fetch_openlibrary("ISBN: 0-306-40615-2", 7, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(take(), ["/openlibrary.org/isbn/9780306406157.json"]);
+        assert_eq!(
+            fetch_openlibrary("optics", 7, get).await.unwrap()[0].title,
+            "Optics"
+        );
+        assert_eq!(take(), ["/openlibrary.org/search.json?q=optics&limit=7"]);
+
+        assert!(
+            fetch_openalex("doi:10.1000/miss", 7, false, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            take(),
+            ["/api.openalex.org/works?filter=doi:10.1000%2Fmiss&per-page=1"]
+        );
+        let hits = fetch_openalex("doi:10.1000/atlas", 7, false, get)
+            .await
+            .unwrap();
+        assert_eq!(hits[0].url, "https://doi.org/10.1000/atlas");
+        assert_eq!(
+            take(),
+            ["/api.openalex.org/works?filter=doi:10.1000%2Fatlas&per-page=1"]
+        );
+        assert!(
+            fetch_openalex("optics", 7, false, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(take(), ["/api.openalex.org/works?search=optics&per-page=7"]);
+        assert!(
+            fetch_openalex("10.1000/miss", 7, true, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            take(),
+            [
+                "/api.openalex.org/works?search=10.1000%2Fmiss&per-page=7&filter=type:book,is_oa:true"
+            ]
+        );
+
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
 
     #[test]
     fn openalex_file_links_survive_empty_and_conflicting_locations() {
