@@ -296,7 +296,7 @@ STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """place way circle crescent terr
     grove grv alley aly path pth route rte expressway expy turnpike tpke arcade arc gardens gdns point pt heights hts commons cmns park pk drv crt
     bypass byp crossing xing center centre ctr junction jct ridge rdg view vw pass bend bnd wharf quay esplanade mall manor mnr villas village vlg
     green grn garden gdn orchard orch parade pde motorway mwy fwy freeway spur cove cv trace trce landing lndg vista vis run knoll knl brook brk
-    canyon cyn dale dl harbor hbr summit smt bluff blf valley vly hill hl hollow holw meadow mdw lake lk creek crk spring spg stream strm river riv
+    canyon cyn dale dl harbor harbour hbr harbr hrbr summit smt bluff blf valley vly hill hl hollow holw meadow mdw lake lk creek crk spring spg stream strm river riv
     ford frd field fld forest frst woods wood bridge brg station sta extension ext private pvt common cmn ranch rnch tunnel tunl line strand strip
     promenade rise pike turn track trak passage psge glen gln glade glde mill ml villa ramp roadstead pine pne shore shr branch br neck nck fork frk
     isle island peak bay bayou byu cliff clf inlet port prt estate est mount mountain mtn gap cape cpe dam ferry fry""".split())
@@ -313,13 +313,12 @@ PREMISES = frozenset("""building bldg bld block blk tower wing lot hangar house 
     wohnung geb blok gebouw huis gebouwdeel woning batiment bat immeuble maison edificio edif palazzo palazzina fabbricato stabile scala casa bloco
     bloque torre pavilhao predio apartamento appartamento appartement piso hus byggnad bygg bygning talo dom budova дом корпус строение bina hauser
     wohnhaus bauteil blokki apartman kat pavilion paviljon pavillon batiments immeubles""".split())
-REGION = re.compile(r" (?:alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|idaho|"
-    r"illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|"
-    r"missouri|montana|nebraska|nevada|new hampshire|new jersey|new mexico|new york|north carolina|north dakota|ohio|"
-    r"oklahoma|oregon|pennsylvania|rhode island|south carolina|south dakota|tennessee|texas|utah|vermont|virginia|"
-    r"washington|west virginia|wisconsin|wyoming|district of columbia|alberta|british columbia|manitoba|"
-    r"new brunswick|newfoundland and labrador|northwest territories|nova scotia|nunavut|ontario|prince edward island|"
-    r"quebec|saskatchewan|yukon|suffolk|auckland|new south wales|south australia|western australia)(?: state)?$")
+REGION = re.compile(r" (?:alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|idaho|illinois|indiana|iowa|"
+    r"kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|missouri|montana|nebraska|nevada|new hampshire|new jersey|"
+    r"new mexico|new york|north carolina|north dakota|ohio|oklahoma|oregon|pennsylvania|rhode island|south carolina|south dakota|tennessee|texas|utah|"
+    r"vermont|virginia|washington|west virginia|wisconsin|wyoming|district of columbia|alberta|british columbia|manitoba|new brunswick|"
+    r"newfoundland and labrador|northwest territories|nova scotia|nunavut|ontario|prince edward island|quebec|saskatchewan|yukon|suffolk|auckland|"
+    r"new south wales|south australia|western australia)(?: state)?$")
 COUNTRY = re.compile(r" (?:u ?s(?: ?a)?|united states(?: of america)?|canada|england|u ?k|united kingdom|"
                      r"new zealand|australia|south africa|south sudan|(?:north|south) korea|north macedonia)$")
 LANDMARK = re.compile(r" (?:national volcanic monument|national monument|national park|state park|historic district)$")
@@ -334,7 +333,8 @@ VENUES = PREMISES.union("uptown midtown downtown park plaza museum square garden
 GEOGRAPHY = frozenset("""rivers hills oaks lakes forks springs bridges falls islands peaks pines cities corners points palms harbors harbours sisters
     dials mountains valleys beaches rocks cliffs wells canyons ponds parks trees meadows creeks bays""".split())
 CJK_NUMBER = "[〇零一二三四五六七八九十百千万萬壱壹弐贰貳参參叁肆伍陸陆柒捌玖拾佰仟廿卅两兩]"
-POSTAL = re.compile(r"\b(?:rue|calle|avenida|(?:(?:(?:[a-z] ?)?p ?o|post(?:al)?(?: ?office)?|locked|private)(?: ?mail)?|mail|letter) ?(?:box(?:es)?|drawer|bag|bin)|"
+POSTAL = re.compile(r"\b(?:rue|calle|avenida|(?:(?:(?:(?:[a-z] ?)?p ?o|post(?:al)?(?: ?office)?|locked|private)(?: ?mail)?|mail|letter) ?|"
+                    r"(?:rural|r ?r|r ?f ?d|h ?c|highway contract|route|rte?|r ?d|hcr)\b.*\b)(?:box(?:es)?|bx|drawer|bag|bin)|"
                     r"p ?[om] ?b|parcel ?locker|lock ?box|general delivery|mail ?stop|poste ?restante|post ?(?:fach|bus|boks|ilokero|lagernd)|"
                     r"boite ?(?:postale|aux lettres)|casella ?postale|apartado|caixa ?postal|case ?postale)\b|私書箱|邮政信箱|郵政信箱|"
                     rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之] *{CJK_NUMBER})", re.I)
@@ -442,6 +442,7 @@ def place_label(name):
             directions.discard(start + count)
         candidates.append((start, start + count, tokens[:count], words[:count]))
     nordic = any(t.lower().endswith(NORDIC_ROADS) for t in flat)
+    opera_sites = {city for city, kind, site in zip(area, area[1:], area[2:]) if (kind, site) == ("opera", "house")}
     dwelling = street = False
     for start, offset, tokens, words in candidates:
         if not UNITS.isdisjoint(words) or not NUMBERS.isdisjoint(words):
@@ -449,7 +450,7 @@ def place_label(name):
         compounds = {i for i, w in enumerate(words) if w.casefold().endswith(ROAD_ENDINGS)}
         roads = compounds.union(i for i, w in enumerate(words) if w in STREET_FORMS)
         # Disambiguate Nordic words and interior Portuguese and French connectors before counting house numbers.
-        dwelling |= not PREMISES.isdisjoint(words)
+        dwelling |= not PREMISES.isdisjoint(words) or bool(re.fullmatch(r"[a-z]{3,} [a-z]", " ".join(words)))
         for j, word in enumerate(words):
             if word in {"fire", "et", "to", "og"} and not nordic:
                 continue
@@ -457,7 +458,6 @@ def place_label(name):
                                           (word == "en" and j - 1 not in roads and j + 1 not in roads)):
                 continue
             dwelling |= bool(HOUSE_NUMBER.fullmatch(word.casefold()))
-        dwelling |= bool(re.fullmatch(r"[a-z]{3,} [a-z]", " ".join(words)))
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
         for i in roads:
             word, following = words[i], words[i + 1] if i + 1 < len(words) else ""
@@ -467,11 +467,12 @@ def place_label(name):
                     return False
                 street |= bool(i and " ".join(words[:i]) not in CT_LOCALITIES)
                 continue
-            if word in {"harbor", "bay", "river"} and i and re.fullmatch(r"(.+) opera house \1", " ".join(area[:start + i])):
+            if i and opera_sites and not directional and (
+                word in {"quay", "point", "garden", "center"} and QUALIFIER.fullmatch(" ".join(words[i - 1:i + 1])) or
+                word in {"harbor", "harbour", "bay", "river"} and words[i - 1] in opera_sites):
                 continue
-            if word == "st" and i and words[i - 1] == "of" and following in SAINT_NAMES:
-                continue
-            if not i and i not in compounds and word not in STREET_PREFIX:
+            if (word == "st" and i and words[i - 1] == "of" and following in SAINT_NAMES) or (
+                    not i and i not in compounds and word not in STREET_PREFIX):
                 continue
             if (i and word in STREET_SUFFIX) or directional:
                 return False
