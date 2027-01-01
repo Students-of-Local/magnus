@@ -2979,6 +2979,22 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.deepEqual(result.profiles[id].map(e=>[e.line,e.role]),[[1,"author"],[2,"self"],[3,"author"],[4,"author"],[5,"author"]]);
   assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
   const address = "Flat Two, Ten Downing Mews, London";
+  const localities = ["New Haven CT","New Haven, CT","East St. Louis","Mount St. Helens",
+    "Montréal","Montre\u0301al","Thousand Oaks, CA","Seven Hills, Ohio"];
+  const excluded = ["Main St NW, Washington, DC","The Cottage, Main St. West, Toronto",
+    "The Cottage, Main St W, Hamilton, ON","Main St. N.E.","Main St.W","One Infinite Loop","Broadway Ct","Market St., Springfield",
+    "Twenty-One Broadway","The Cottage, Two Old Mill","One Main Street, Springfield",address];
+  const fields = ["locationCreated","contentLocation","spatialCoverage"];
+  const labels = [...excluded,...localities].flatMap(name=>[name,{"@type":"Place",name}]);
+  const example = obs(first.seen,{"@type":"Painting",...Object.fromEntries(fields.map(f=>[f,labels]))});
+  const checked = run(lines([example])).pages[url][0].claims[0];
+  for (const field of fields) {
+    const prefix = checked.pointer+"/"+field+"/";
+    assert.deepEqual(checked[field],localities.flatMap((name,i)=>{
+      const index = 2*(excluded.length+i);
+      return [{name,pointer:prefix+index},{name,pointer:prefix+(index+1)+"/name"}];
+    }));
+  }
   const places = ["New Haven, CT","East St. Louis","Mount St. Helens"];
   const artwork = obs("2020-01-01T20:00:00-06:00", {
     "@type":"Painting", name:"Garden", artist:[{name:"J. Reed"},person], dateCreated:"1911",

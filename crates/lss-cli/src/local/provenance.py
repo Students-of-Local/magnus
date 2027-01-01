@@ -289,18 +289,41 @@ WORKS = ("Article", "NewsArticle", "BlogPosting", "SocialMediaPosting", "Book",
          "MusicComposition", "Movie", "ScholarlyArticle")
 
 
-# Reject address-like labels even when house numbers are spelled out.
-# Ambiguous suffixes must end a component (East St. Louis, New Haven, CT).
+# Treat the ambiguous "St" as a street suffix only at a component
+# boundary or before a direction. Keep "East St. Louis" and "New Haven CT".
+DIRECTION = r"(?:[ns]\.? *[ew]|[nsew]|(?:north|south)(?:[ -]?(?:east|west))?|east|west)\.?"
 ADDRESS = re.compile(
     r"\b(?:street|road|rd|avenue|ave|drive|dr|lane|ln|boulevard|blvd|court|terrace|"
     r"parkway|pkwy|highway|hwy|way|circle|crescent|suite|apartment|apt|unit|flat|mews|"
     r"rue|calle|avenida|p[. ]*o[. ]*box|post office box)\b|"
-    r"\w[ .-]+(?:st|ct|place|pl)\.?(?= *(?:,|$))|"
-    r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
-    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
-    r"forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)\b",
+    r"\w[ .-]+(?:st|(?!(?-i:CT) *(?:,|$))ct|place|pl)(?:\.?(?= *(?:,|$))|"
+    r"(?:\. *|[ -]+)" + DIRECTION + r"(?= *(?:,|$)))",
     re.IGNORECASE,
 )
+NUMBER = re.compile(
+    r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
+    r"forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)\b", re.IGNORECASE,
+)
+
+
+def place_label(name):
+    if not isinstance(name, str) or not 0 < len(name) <= 160:
+        return False
+    # Validate a copy. Preserve the literal spelling at its original pointer.
+    text = unicodedata.normalize("NFC", name)
+    if not any(c.isalpha() for c in text) or not all(c.isalpha() or c in " .,-'’" for c in text):
+        return False
+    if ADDRESS.search(text):
+        return False
+    # Number words occur in city names too. Require another address signal.
+    if NUMBER.search(text):
+        if re.search(r"\b(?:broadway|loop|close|walk|square|row|trail|box|house|cottage)\b",
+                     text, re.IGNORECASE):
+            return False
+        if any(NUMBER.match(part.strip()) for part in text.split(",")[1:]):
+            return False
+    return True
 
 
 def work_places(node, claim, pointer):
@@ -313,8 +336,7 @@ def work_places(node, claim, pointer):
                 item = item.get("name")
                 path += "/name"
             for name, source in items(item, path):
-                if (isinstance(name, str) and 0 < len(name) <= 160 and any(c.isalpha() for c in name)
-                        and all(c.isalpha() or c in " .,-'’" for c in name) and not ADDRESS.search(name)):
+                if place_label(name):
                     append_claim(claim, field, dict(name=name, pointer=source))
 
 
