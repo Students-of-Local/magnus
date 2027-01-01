@@ -630,6 +630,8 @@ pub async fn meta_search(
         let use_raw_ops = matches!(src_name.as_str(), "ddg" | "bing" | "searxng" | "brave");
         let q = if use_raw_ops {
             query.to_string()
+        } else if wide && query == parsed_q.clean_query {
+            frontier::catalog_query(&src_name, query).to_string()
         } else {
             parsed_q.clean_query.clone()
         };
@@ -2576,7 +2578,7 @@ mod tests {
             ("Monet paintings", ["wikimedia", "openverse"]),
             ("historical photographs", ["wikimedia", "openverse"]),
             ("Apollo footage", ["archive_video", "wikimedia_video"]),
-            ("piano recordings", ["archive_audio", "wikimedia_audio"]),
+            ("piano recordings", ["archive_audio", "openverse_audio"]),
             ("film quotations", ["gutenberg", "loc"]),
             ("sheet music lyrics", ["gutenberg", "loc"]),
             ("state-of-the-art", ["openalex", "arxiv"]),
@@ -2601,6 +2603,60 @@ mod tests {
             crate::research::deep_research("public test", &Config::default(), None, &opts).await,
             Err(crate::error::LssError::InvalidArgument { .. })
         ));
+    }
+
+    #[test]
+    fn frontier_distinguishes_the_work_from_mentions_and_partial_titles() {
+        for src in ["wikimedia", "openverse"] {
+            assert_eq!(
+                frontier::catalog_query(src, "Hokusai woodblock art"),
+                "Hokusai woodblock"
+            );
+            for q in [
+                "modern art",
+                "the modern art",
+                r#""Modern American Art""#,
+                "state of the art",
+                "European art history",
+            ] {
+                assert_eq!(frontier::catalog_query(src, q), q);
+            }
+        }
+        assert_eq!(
+            frontier::catalog_query("ddg", "Hokusai woodblock art"),
+            "Hokusai woodblock art"
+        );
+        for (query, source, title, partial) in [
+            (
+                "Golden Gate Bridge photos",
+                "openverse",
+                "Golden Gate Bridge",
+                "Golden Retriever",
+            ),
+            (
+                "bird song recordings",
+                "openverse_audio",
+                "Bird whistling",
+                "Birdhouse",
+            ),
+            (
+                "Apollo 11 footage",
+                "archive_video",
+                "Apollo 11",
+                "Apollo 13",
+            ),
+        ] {
+            let mut discussion = mk_hit(query, "https://talk.example/a", "hn", "web");
+            discussion.score = 0.9;
+            let mut decoy = mk_hit(partial, "https://other.example/b", source, "creative_asset");
+            decoy.snippet = query.into();
+            let work = mk_hit(title, "https://gallery.example/c", source, "creative_asset");
+            let mut hits = vec![discussion.clone(), decoy, work.clone()];
+            frontier::order(query, &mut hits);
+            assert_eq!(hits[0].url, work.url);
+            assert_eq!(hits[0].score, work.score);
+            assert_eq!(hits[1].url, discussion.url);
+        }
     }
 
     #[test]

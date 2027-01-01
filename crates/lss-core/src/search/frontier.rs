@@ -56,7 +56,7 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
         "song",
         "songs",
     ]) {
-        Some(["archive_audio", "wikimedia_audio"])
+        Some(["archive_audio", "openverse_audio"])
     } else if any(&[
         "artwork",
         "artworks",
@@ -144,6 +144,73 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
         .into())
 }
 
+// Keep the web query intact. Image catalogs already supply the medium.
+pub(super) fn catalog_query<'a>(source: &str, query: &'a str) -> &'a str {
+    if matches!(source, "wikimedia" | "openverse")
+        && query.chars().all(|c| c.is_alphanumeric() || c == ' ')
+        && let Some((subject, cue)) = query.trim_end().rsplit_once(' ')
+        && cue.eq_ignore_ascii_case("art")
+        && words(subject)
+            .iter()
+            .filter(|w| {
+                w.len() > 1
+                    && !is_stopword(w)
+                    && !matches!(w.as_str(), "of" | "by" | "in" | "on" | "to" | "or" | "an")
+            })
+            .count()
+            >= 2
+    {
+        return subject.trim_end();
+    }
+    query
+}
+
+// Only infer a medium from a typed result. All remaining subject terms must
+// occur in its title or credit. Descriptions may mention unrelated works.
+fn direct_work(hit: &SearchHit, terms: &HashSet<String>, title: &str) -> bool {
+    if hit.category != "creative_asset" {
+        return false;
+    }
+    if hit.source == "wikimedia"
+        && !hit
+            .meta
+            .get("mime")
+            .and_then(|v| v.as_str())
+            .is_some_and(|v| v.starts_with("image/"))
+    {
+        return false;
+    }
+    let cues: &[&str] = match hit.source.as_str() {
+        "openverse" | "wikimedia" => &[
+            "art",
+            "artwork",
+            "artworks",
+            "photo",
+            "photos",
+            "photograph",
+            "photographs",
+        ],
+        "archive_video" | "wikimedia_video" => &["footage", "video", "videos"],
+        "archive_audio" | "openverse_audio" => {
+            &["recording", "recordings", "audio", "song", "songs"]
+        }
+        _ => return false,
+    };
+    let credit = hit.author.as_deref().unwrap_or_default().to_lowercase();
+    let mut subject = false;
+    let mut medium = false;
+    for term in terms {
+        if cues.contains(&term.as_str()) {
+            medium = true;
+        } else if super::contains_term(title, term) || super::contains_term(&credit, term) {
+            subject = true;
+        } else {
+            return false;
+        }
+    }
+    medium && subject
+}
+
 // Count distinct whole terms once. Within a coverage band, give each host
 // one result before showing its next. Keep the original scores and provenance.
 pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
@@ -196,7 +263,13 @@ pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
             let named = host.split(['.', '-']).any(|label| {
                 label.len() >= 3 && terms.contains(label) && super::contains_term(&title, label)
             });
-            Some((count, host, hit, named))
+            let direct = paper.is_none() && direct_work(&hit, &terms, &title);
+            Some((
+                if direct { terms.len() } else { count },
+                host,
+                hit,
+                (direct, named),
+            ))
         })
         .collect();
     rows.sort_by(|a, b| {
