@@ -2978,6 +2978,39 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.deepEqual(Object.keys(result.profiles),[id]);
   assert.deepEqual(result.profiles[id].map(e=>[e.line,e.role]),[[1,"author"],[2,"self"],[3,"author"],[4,"author"],[5,"author"]]);
   assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
+  const artwork = obs("2020-01-01T20:00:00-06:00", {
+    "@type":"Painting", name:"Garden", artist:[{name:"J. Reed"},person], dateCreated:"1911",
+    locationCreated:[{"@type":"Place",name:"São Paulo",address:"SENTINEL"}, "Paris"],
+    contentLocation:"Kyoto", spatialCoverage:{"@type":"Place",name:"Lyon",geo:"SENTINEL"}
+  });
+  artwork.page.json_ld[0]["@graph"].push(
+    {"@type":"Movie",name:"The Bridge",director:person,locationCreated:[
+      {"@type":"Person",name:"SENTINEL"}, "48.85, 2.35", {"@type":"Place",name:"12 Main Street"}]},
+    {"@type":["Person","Photograph"],name:"Alex",locationCreated:"SENTINEL"},
+    {"@type":"WebPage",locationCreated:"SENTINEL"});
+  const post = obs("2020-01-01T23:30:00Z", {
+    "@type":"SocialMediaPosting",author:person,datePublished:"2019-01-02",contentLocation:"Berlin"
+  });
+  const credits = run(lines([artwork,post]));
+  const graph = "/page/json_ld/0/@graph/";
+  assert.deepEqual(credits.profiles[id].map(e=>[e.line,e.role,e.claim_pointer,e.pointer,e.seen_utc]),[
+    [1,"artist",graph+"0",graph+"0/artist/1","2020-01-02T02:00:00+00:00"],
+    [1,"director",graph+"1",graph+"1/director","2020-01-02T02:00:00+00:00"],
+    [2,"author",graph+"0",graph+"0/author","2020-01-01T23:30:00+00:00"]
+  ]);
+  const [earlier,later] = credits.pages[url];
+  assert.equal(earlier.claims[0].datePublished,"2019-01-02");
+  assert.equal(earlier.claims[0].contentLocation[0].name,"Berlin");
+  const painting = later.claims[0];
+  assert.equal(painting.dateCreated,"1911");
+  assert.deepEqual(painting.locationCreated,[
+    {name:"São Paulo",pointer:graph+"0/locationCreated/0/name"},
+    {name:"Paris",pointer:graph+"0/locationCreated/1"}
+  ]);
+  assert.equal(painting.contentLocation[0].name,"Kyoto");
+  assert.equal(painting.spatialCoverage[0].name,"Lyon");
+  for (const claim of later.claims.slice(1)) assert.equal(claim.locationCreated,undefined);
+  run(lines([artwork,post]),false,sha(lines([post,artwork])));
   run(input.replace("SENTINEL","edited"),false,sha(input));
   const author = {...person,"@type":["Person"],birthDate:"1901",affiliation:"College",alumniOf:{name:"School"}};
   const nested = structuredClone(first);

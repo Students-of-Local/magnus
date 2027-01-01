@@ -283,8 +283,29 @@ def profile(node):
     return None
 
 
+WORKS = ("Article", "NewsArticle", "BlogPosting", "SocialMediaPosting", "Book",
+         "CreativeWork", "VisualArtwork", "Painting", "Sculpture", "Photograph",
+         "ImageObject", "VideoObject", "AudioObject", "MusicRecording",
+         "MusicComposition", "Movie", "ScholarlyArticle")
+
+
+def work_places(node, claim, pointer):
+    for field in ("locationCreated", "contentLocation", "spatialCoverage"):
+        for item, path in items(node.get(field), pointer + "/" + field):
+            if isinstance(item, dict):
+                if item.get("@type") != "Place":
+                    continue
+                item = item.get("name")
+                path += "/name"
+            # Only short alphabetic place labels. Do not expand addresses,
+            # coordinates, arbitrary properties or linked objects.
+            if (isinstance(item, str) and 0 < len(item) <= 160 and any(c.isalpha() for c in item)
+                    and all(c.isalpha() or c in " .,-'’" for c in item)):
+                append_claim(claim, field, dict(name=item, pointer=path))
+
+
 def claims(value, path, inherited, record, profiles):
-    types = ("Article", "NewsArticle", "BlogPosting", "SocialMediaPosting", "Book", "WebPage", "Person")
+    types = WORKS + ("WebPage", "Person")
     for node, pointer in items(value, path):
         if not isinstance(node, dict):
             record["skipped"] += 1
@@ -302,8 +323,13 @@ def claims(value, path, inherited, record, profiles):
                 claim[field] = text
         if "Person" in supported:
             person_details(node, claim, pointer)
+        elif any(kind in WORKS for kind in supported):
+            work_places(node, claim, pointer)
+            if (created := literals(node.get("dateCreated"))) is not None:
+                claim["dateCreated"] = created
         append_claim(record, "claims", claim)
-        for role in ("self", "author", "editor", "maintainer", "publisher", "copyrightHolder"):
+        for role in ("self", "author", "editor", "maintainer", "publisher", "copyrightHolder",
+                     "artist", "creator", "composer", "director"):
             if role != "self" and role not in node:
                 continue
             if role == "self":
@@ -314,7 +340,9 @@ def claims(value, path, inherited, record, profiles):
                 entry = person if isinstance(person, dict) else {"name": person}
                 link = profile(entry)
                 if link:
-                    profiles.setdefault(link, []).append(dict(line=record["line"], pointer=location, role=role))
+                    profiles.setdefault(link, []).append(dict(
+                        line=record["line"], pointer=location, role=role,
+                        claim_pointer=pointer, seen_utc=record["seen_utc"]))
                 if role != "self":
                     member = dict(pointer=location)
                     if (name := literals(entry.get("name"))) is not None:
