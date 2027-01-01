@@ -292,24 +292,34 @@ WORKS = ("Article", "NewsArticle", "BlogPosting", "SocialMediaPosting", "Book",
 # A suffix after a street name is stronger evidence than the same word at
 # the start of a locality. Keep ambiguous full names such as Terrace unless
 # a number, unit, building or compass direction corroborates the address.
-STREET_END = frozenset("""
+STREET_SUFFIX = frozenset("""
     st street rd road av ave avenue dr drive ln lane blvd boulevard ct court
     pkwy parkway hwy highway pl cir cres ter terr mews
 """.split())
-STREET_TERMS = STREET_END.union("""
+STREET_TERMS = STREET_SUFFIX.union("""
     place way circle crescent terrace broadway loop close cl walk square sq row
     trail trl box plaza plz grove grv alley aly path pth route rte expressway expy
     turnpike tpke arcade arc gardens gdns point pt heights hts commons cmns
     park pk drv crt bypass byp crossing xing center centre
     ctr junction jct ridge rdg view vw pass bend bnd wharf quay
     esplanade mall manor mnr villas village vlg green grn garden gdn
-    orchard orch parade pde motorway mwy fwy freeway spur
+    orchard orch parade pde motorway mwy fwy freeway spur cove cv trace trce
+    landing lndg vista vis run knoll knl brook brk canyon cyn dale dl harbor hbr
+    summit smt bluff blf valley vly hill hl hollow holw meadow mdw lake lk
+    creek crk spring spg stream strm river riv ford frd field fld forest frst
+    woods wood bridge brg station sta extension ext private pvt common cmn
+    ranch rnch tunnel tunl line strand strip promenade rise pike turn track trak
+    passage psge glen gln glade glde mill ml villa via ramp roadstead
 """.split())
 DIRECTIONS = frozenset("""
     n s e w ne nw se sw north south east west northeast northwest southeast southwest
 """.split())
 UNITS = frozenset("unit apartment apt suite ste flat".split())
-PREMISES = frozenset("house cottage building residence".split())
+RESIDENTIAL = frozenset("cottage residence".split())
+SAINT_PREFIX = DIRECTIONS.union("mount mt fort ft port lake bay cape point isle island city de du sur".split())
+# Plural geographic names can start with a number word. Do not treat the
+# following uppercase Connecticut code as Court in that context.
+GEOGRAPHY = frozenset("rivers hills oaks lakes forks springs bridges falls islands peaks pines cities".split())
 POSTAL = re.compile(r"\b(?:rue|calle|avenida|p[. ]*o[. ]*box|post office box)\b", re.I)
 NUMBER = re.compile(
     r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
@@ -340,28 +350,39 @@ def place_label(name):
     if POSTAL.search(folded):
         return False
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
-    building = any(t.lower() in PREMISES for part in components for t in part)
-    if building and NUMBER.search(folded):
+    # A named venue (e.g. an opera house) does not make another
+    # component a street. Residential premises and isolated numbers do
+    # provide extra evidence, even when separated by a comma.
+    residence = any(t.lower() in RESIDENTIAL for part in components for t in part)
+    if residence and NUMBER.search(folded):
         return False
-    # Do not mistake the first word of a city for a house number on a
-    # different component. A number standing alone can qualify a street.
     separate_number = any(part and all(NUMBER.fullmatch(t) for t in part) for part in components)
     for tokens in components:
+        words = [t.lower() for t in tokens]
         if tokens == ["CT"]:
             continue
-        words = [t.lower() for t in tokens]
         numbered = separate_number or any(NUMBER.fullmatch(w) for w in words)
-        other_building = building and PREMISES.isdisjoint(words)
+        locality = len(words) >= 2 and NUMBER.fullmatch(words[0]) and words[1] in GEOGRAPHY
         for i, word in enumerate(words):
             following = words[i + 1] if i + 1 < len(words) else ""
             if word in UNITS and (numbered or len(following) == 1):
                 return False
             if word not in STREET_TERMS:
                 continue
-            if numbered or other_building:
+            if (tokens[i] == "CT" and following in ("", "usa") and not separate_number
+                    and (not numbered or (i == 2 and locality))):
+                continue
+            if numbered or (residence and RESIDENTIAL.isdisjoint(words)):
                 return False
-            if i and (following in DIRECTIONS or
-                      (not following and word in STREET_END and tokens[i] != "CT")):
+            if not i:
+                continue
+            # St. following a geographic prefix can introduce a saint's
+            # name. Otherwise the suffix is evidence even without a comma.
+            if following in DIRECTIONS:
+                return False
+            if word == "st" and following and words[i - 1] in SAINT_PREFIX:
+                continue
+            if word in STREET_SUFFIX:
                 return False
     return True
 

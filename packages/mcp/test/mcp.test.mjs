@@ -2984,9 +2984,17 @@ test("pinned local history distinguishes observations, claims and people", async
     "Federal Way","Federal Way, WA","College Place, WA","Crescent City, CA","Downtown, Thousand Oaks, CA",
     "California, Thousand Oaks","Ohio, Seven Hills","दिल्ली","Sydney Opera House",
     "Flat Rock, NC","Flat Rock, MI","Lane County, Oregon","Mountlake Terrace, WA","Terrace, BC",
+    "Three Rivers CT","Seven Hills CT","Seven Hills, CT","Thousand Oaks CT",
+    "Royal Opera House, Covent Garden, London","Sydney Opera House, Circular Quay, Sydney",
+    "Sydney Opera House, Bennelong Point, Sydney","Opera House, Thousand Oaks, CA",
+    "Crystal Cove","Natchez Trace, Tennessee","Port St. Lucie","Fort St. John","Bay St. Louis",
     "Three Rivers, CT","Cottage Grove, OR","Court House, VA","Road Town, BVI"];
   const excluded = [
-    ...["Cir","Circle","Cres","Crescent","Ter","Terr","Terrace","Ct","Court","Ln","Lane"].flatMap(
+    ...["Main Street","Downing Street","Market Street","Market St.","Elm Road","Maple Ave"].flatMap(
+      name=>[name+" Springfield",name+", Springfield"]),
+    "Downing Street London","Ten Elm Cove, Springfield","One Oak Trace, Springfield","Ten Main CT",
+    "Royal Opera House, Main Street, London","The Cottage, Main Place, Ontario",
+    ...["Cove","Cv","Trace","Trce","Cir","Circle","Cres","Crescent","Ter","Terr","Terrace","Ct","Court","Ln","Lane"].flatMap(
       suffix=>["One Main "+suffix+" NW, Springfield","Ten Elm "+suffix+", Ottawa"]),
     "One Main Cir NW, Washington, DC","One Main Ter, Springfield","Flat Two, London","Flat B, London",
     "Ten, Elm Terrace, Springfield","Main Cir NW Washington DC","One Main St NW Washington DC","One Main St NW, Washington DC","Main St NW Washington DC",
