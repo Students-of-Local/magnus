@@ -2997,6 +2997,11 @@ test("pinned local history distinguishes observations, claims and people", async
     "Mount St. Helens National Volcanic Monument","Mount St. Helens National Volcanic Monument Washington",
     "Thousand Oaks California","Thousand Oaks, California","Seven Hills Ohio","Three Rivers Connecticut",
     "Fort St. John British Columbia","New Haven CT, USA","Cottage Grove Oregon",
+    ...["US","U.S.","USA","U.S.A.","United States","United States of America"].flatMap(country=>[
+      "New Haven, CT, "+country,"New Haven CT, "+country,"East St. Louis IL "+country,
+      "East St. Louis Illinois "+country,"Thousand Oaks CA "+country,"Thousand Oaks California "+country]),
+    "Anne Hathaway's Cottage, Stratford-upon-Avon","Dove Cottage, Grasmere","Apt, France",
+    "Flat Top, WV","Flat Rock CT","Cottage Grove, CT","Sault Ste. Marie, Ontario",
     "Three Rivers, CT","Cottage Grove, OR","Court House, VA","Road Town, BVI"];
   const excluded = [
     ...["Main Street","Downing Street","Market Street","Market St.","Elm Road","Maple Ave"].flatMap(
@@ -3009,6 +3014,9 @@ test("pinned local history distinguishes observations, claims and people", async
     "Downing Street London","Ten Elm Cove, Springfield","One Oak Trace, Springfield","Ten Main CT",
     ...["Place","CT","Ct","Way","Court","Grove","Meadows"].flatMap(
       suffix=>["The Cottage Main "+suffix+", Ontario","The Cottage, Main "+suffix+", Springfield"]),
+    ...["Apartment","Flat","Suite","Unit","Apt.","Ste."].flatMap(unit=>["A","AA","PH","Upper"].flatMap(
+      code=>[unit+" "+code+", Main Place, Springfield",unit+" "+code+" Elm Meadows, Ontario"])),
+    "Flat AA, Main Place, London","Apartment AA, Main Place, Ontario","The Cottage, Main CT, US",
     "The Cottage, MAIN CT, Springfield, IL","Main CT, Springfield","Residence Elm Place",
     "Mount St. Helens National Volcanic Monument Rd","Thousand Oaks Road California",
     "Royal Opera House, Main Street, London","The Cottage, Main Place, Ontario",

@@ -314,8 +314,8 @@ STREET_TERMS = STREET_SUFFIX.union("""
 DIRECTIONS = frozenset("""
     n s e w ne nw se sw north south east west northeast northwest southeast southwest
 """.split())
-UNITS = frozenset("unit apartment apt suite ste flat".split())
-RESIDENTIAL = frozenset("cottage residence".split())
+UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse".split())
+RESIDENTIAL = UNITS.union({"cottage", "residence"})
 # In an ambiguous label, prefer withholding the name. Only recognize
 # complete forms, never a prefix that could hide a trailing address.
 REGION = re.compile(
@@ -328,7 +328,7 @@ REGION = re.compile(
     r"newfoundland and labrador|northwest territories|nova scotia|nunavut|ontario|prince edward island|"
     r"quebec|saskatchewan|yukon|suffolk|auckland)(?: state)?$"
 )
-COUNTRY = re.compile(r" (?:usa|u s a|united states(?: of america)?|canada|england|uk|united kingdom|new zealand)$")
+COUNTRY = re.compile(r" (?:u ?s(?: ?a)?|united states(?: of america)?|canada|england|u ?k|united kingdom|new zealand)$")
 LANDMARK = re.compile(r" (?:national volcanic monument|national monument|national park|state park|historic district)$")
 REGION_CODES = frozenset("""
     AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO
@@ -368,7 +368,7 @@ def named_component(tokens, words):
     else:
         name = REGION.sub("", name)
     name = LANDMARK.sub("", name)
-    if name in {"cottage grove", "cottage lake", "cottage city"}:
+    if name in {"cottage grove", "cottage lake", "cottage city", "flat rock", "flat top"}:
         return True
     words = name.split()
     if len(words) == 3 and words[1] == "st":
@@ -411,17 +411,22 @@ def place_label(name):
     if POSTAL.search(folded):
         return False
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
-    # Residential qualifiers are unsafe with or without punctuation.
-    # Check them before interpreting CT as a state instead of Court.
+    # Pair premises and street evidence across the whole label. An
+    # apartment code may be a word, and a comma need not separate it
+    # from the street. A cottage name alone can describe a landmark.
+    residential = any(t.lower() in RESIDENTIAL for part in components for t in part)
     for index, tokens in enumerate(components):
         words = [t.lower() for t in tokens]
         if named_component(tokens, words):
             continue
-        if any(w in RESIDENTIAL or NUMBER.fullmatch(w) for w in words):
+        if any(NUMBER.fullmatch(w) for w in words):
             return False
+        if residential and tokens != ["CT"]:
+            if any(w in STREET_TERMS or (w.endswith("s") and w[:-1] in STREET_TERMS) for w in words):
+                return False
         for i, word in enumerate(words):
             following = words[i + 1] if i + 1 < len(words) else ""
-            if word in UNITS and len(following) == 1:
+            if word in UNITS and following and (len(following) <= 2 or word in {"apartment", "suite", "unit"}):
                 return False
             if word not in STREET_TERMS:
                 continue
