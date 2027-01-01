@@ -77,40 +77,47 @@ pub(crate) fn doi(query: &str) -> Option<String> {
 // ISBN-10 and ISBN-13 can share a checksum-valid ten-digit prefix.
 // Choose the longest syntactically applicable group before validating it.
 fn isbn_with_title(raw: &str) -> bool {
+    // Only a digit or check character can finish a candidate. Separators
+    // never move the boundary, even when the raw spelling exceeds 40 bytes.
+    let mut code = String::with_capacity(13);
     let mut candidate = None;
-    for end in raw
-        .char_indices()
-        .filter_map(|(i, c)| c.is_whitespace().then_some(i))
-        .chain(std::iter::once(raw.len()))
-        .take_while(|&i| i <= 40)
-    {
-        let prefix = &raw[..end];
-        if prefix.ends_with(char::is_whitespace) {
+    for (i, c) in raw.char_indices() {
+        if c.is_whitespace() || c == '-' {
             continue;
         }
-        let code = compact(prefix);
-        let bytes = code.as_bytes();
-        let shaped = match bytes.len() {
+        if !c.is_ascii_digit() && c != 'x' {
+            break;
+        }
+        code.push(c);
+        let (prefix, rest) = raw.split_at(i + 1);
+        match code.len() {
             10 => {
-                bytes[..9].iter().all(u8::is_ascii_digit)
-                    && (bytes[9].is_ascii_digit() || bytes[9] == b'x')
+                if rest.starts_with(char::is_whitespace) {
+                    candidate = Some((prefix, rest));
+                }
+                // ISBN-10 ending in X cannot prefix a longer ISBN.
+                if code.contains('x') {
+                    break;
+                }
             }
-            // A terminal X after twelve digits is a malformed continuation.
-            // An X in position ten already terminates a valid ISBN-10.
             13 => {
-                bytes[..12].iter().all(u8::is_ascii_digit)
-                    && (bytes[12] == b'x'
-                        || (bytes[12].is_ascii_digit()
-                            && (code.starts_with("978") || code.starts_with("979"))))
+                // A full group followed by punctuation still takes precedence
+                // over the shorter prefix. A numeric title like 1984 does not.
+                if !rest.starts_with(char::is_alphanumeric)
+                    && (c == 'x' || code.starts_with("978") || code.starts_with("979"))
+                {
+                    candidate = Some((prefix, rest));
+                }
+                break;
             }
-            _ => false,
-        };
-        if shaped {
-            candidate = Some((prefix, &raw[end..]));
+            _ if c == 'x' => break,
+            _ => {}
         }
     }
     candidate.is_some_and(|(prefix, title)| {
-        isbn(prefix).is_some() && title.chars().any(char::is_alphanumeric)
+        isbn(prefix).is_some()
+            && title.starts_with(char::is_whitespace)
+            && title.chars().any(char::is_alphanumeric)
     })
 }
 
@@ -212,6 +219,12 @@ mod tests {
     use serde_json::json;
     #[test]
     fn malformed_catalog_queries_whitespace() {
+        for gap in [27, 28, 31, 128] {
+            for (prefix, tail) in [("9780306404", "157"), ("0306406152", "12X")] {
+                let query = format!("ISBN: {prefix}{}{tail}", " ".repeat(gap));
+                assert!(source(&query).is_err(), "{query:?}");
+            }
+        }
         for q in [
             "ISBN:\t0306406152 12X",
             "ISBN: 0306406152\t12X",
@@ -229,6 +242,9 @@ mod tests {
             "https://doi.org/10.1000/ab #",
             "ISBN: 9780306406157 - -",
             "ISBN: 9780306404 153 ?",
+            "ISBN: 9780306404 153?",
+            "ISBN: 978 0 306 404 157?",
+            "ISBN: 0306406152 12X!",
             "ISBN: 978 0 306 404 157",
             "ISBN: 978 0 306 404 157 optics",
         ] {
@@ -239,6 +255,10 @@ mod tests {
     #[test]
     fn mixed_titles_after_exact_codes() {
         for q in [
+            "ISBN: 9780306406157 - optics",
+            "ISBN: 0306406152 - 1984",
+            "ISBN: 080442957X - optics",
+            "ISBN: 9780306404 1984",
             "ISBN: 0-8044-2957-X 300",
             "ISBN: 0306406152 300",
             "ISBN: 080442957X 451",
@@ -258,46 +278,6 @@ mod tests {
             let q = format!("{label}{}{id} optics", " ".repeat(231));
             assert!(matches!(source(&q), Ok(None)), "{q}");
         }
-    }
-
-    #[test]
-    fn blank_pdf_preserves_doi() {
-        let v = json!({"results":[{"title":"Right","doi":"10.1000/ab","best_oa_location":{"pdf_url":""}}]});
-        assert_eq!(
-            paper(v, "10.1000/ab", 1)[0].url,
-            "https://doi.org/10.1000/ab"
-        );
-    }
-
-    #[test]
-    fn provider_requests_and_misses() {
-        let (url, id) = library_request("ISBN: 0-306-40615-2", 7);
-        assert_eq!(url, "https://openlibrary.org/isbn/9780306406157.json");
-        assert!(edition_miss(&id, reqwest::StatusCode::NOT_FOUND));
-        assert!(!edition_miss(&id, reqwest::StatusCode::TOO_MANY_REQUESTS));
-        let (url, id) = library_request("optics", 7);
-        assert_eq!(url, "https://openlibrary.org/search.json?q=optics&limit=7");
-        assert!(!edition_miss(&id, reqwest::StatusCode::NOT_FOUND));
-        let (url, id) = alex_request("doi:10.1000/ab", 7, false);
-        assert_eq!(id.as_deref(), Some("10.1000/ab"));
-        assert_eq!(
-            url.to_ascii_lowercase(),
-            "https://api.openalex.org/works?filter=doi:10.1000%2fab&per-page=1"
-        );
-        assert!(paper(json!({"results":[]}), "10.1000/ab", 7).is_empty());
-        let (url, id) = alex_request("10.1000/ab", 7, true);
-        assert!(
-            id.is_none()
-                && url.contains("?search=")
-                && url.ends_with("&filter=type:book,is_oa:true")
-        );
-        assert_eq!(
-            alex_request("optics", 7, false),
-            (
-                "https://api.openalex.org/works?search=optics&per-page=7".into(),
-                None
-            )
-        );
     }
 
     #[test]
@@ -369,10 +349,6 @@ mod tests {
     fn exact_doi_rejects_an_unrelated_first_result() {
         let id = "10.1000/ab";
         assert!(paper(json!([]), id, 1).is_empty());
-        assert_eq!(
-            paper_url(id).to_ascii_lowercase(),
-            "https://api.openalex.org/works?filter=doi:10.1000%2fab&per-page=1"
-        );
         let v = json!({"results":[{"title":"Wrong","doi":"https://doi.org/10.1000/abc"},{"title":"Right","doi":"https://doi.org/10.1000/AB"}]});
         assert!(paper(v.clone(), id, 0).is_empty());
         assert!(paper(v.clone(), "10.1000/bad", 1).is_empty());

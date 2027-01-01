@@ -734,10 +734,6 @@ async fn fetch_librivox_endpoint(
     Ok(hits)
 }
 
-fn edition_miss(id: &Option<String>, status: reqwest::StatusCode) -> bool {
-    id.is_some() && status == reqwest::StatusCode::NOT_FOUND
-}
-
 fn library_request(query: &str, limit: usize) -> (String, Option<String>) {
     let exact = identifiers::book(query);
     let url = if let Some(id) = &exact {
@@ -775,7 +771,7 @@ async fn fetch_openlibrary(
             provider: "openlibrary".to_string(),
             message: e.to_string(),
         })?;
-    if edition_miss(&exact, resp.status()) {
+    if exact.is_some() && resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(vec![]);
     }
     if !resp.status().is_success() {
@@ -1231,7 +1227,7 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
-    async fn catalog_http_queries_send_one_request_and_preserve_exact_results() {
+    async fn catalog_http_routes_redirects_and_errors() {
         use axum::{
             Json, Router,
             http::{Method, StatusCode, Uri},
@@ -1247,8 +1243,18 @@ mod tests {
             let captured = Arc::clone(&captured);
             async move {
                 assert_eq!(method, Method::GET);
-                captured.lock().unwrap().push(uri.to_string());
+                captured.lock().unwrap().push(uri.path_and_query().unwrap().to_string());
                 match uri.path() {
+                    "/openlibrary.org/isbn/9780804429573.json" =>
+                        axum::response::Redirect::temporary("/openlibrary.org/books/OL7M.json").into_response(),
+                    "/openlibrary.org/books/OL7M.json" =>
+                        Json(json!({"key":"/books/OL7M","title":"Atlas","isbn_10":["080442957X"]})).into_response(),
+                    "/openlibrary.org/isbn/9790306406156.json" =>
+                        StatusCode::TOO_MANY_REQUESTS.into_response(),
+                    "/openlibrary.org/search.json" if uri.query() == Some("q=missing&limit=7") =>
+                        StatusCode::NOT_FOUND.into_response(),
+                    "/api.openalex.org/works" if uri.query().unwrap_or("").contains("outage") =>
+                        StatusCode::SERVICE_UNAVAILABLE.into_response(),
                     "/openlibrary.org/isbn/9780306406157.json" => StatusCode::NOT_FOUND.into_response(),
                     "/openlibrary.org/search.json" => Json(json!({"docs":[{"key":"/works/OL7W","title":"Optics"}]})).into_response(),
                     "/api.openalex.org/works" if uri.query().unwrap_or("").contains("atlas") =>
@@ -1259,11 +1265,14 @@ mod tests {
             }
         });
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let client = Client::builder()
-            .no_proxy()
-            .timeout(std::time::Duration::from_secs(5))
-            .build()
-            .unwrap();
+        // Use the shared redirect policy with a loopback-only proxy so
+        // inherited proxy settings cannot send fixture requests elsewhere.
+        let net = crate::config::NetworkConfig {
+            allow_private_urls: true,
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        let client = crate::http::build_client(&net, Some(&format!("http://{addr}"))).unwrap();
         let get = |url: &str| {
             client.get(format!(
                 "http://{addr}/{}",
@@ -1271,6 +1280,42 @@ mod tests {
             ))
         };
         let take = || std::mem::take(&mut *requests.lock().unwrap());
+
+        let hits = fetch_openlibrary("080442957X", 7, get).await.unwrap();
+        assert_eq!(hits[0].meta["isbn"], "9780804429573");
+        assert_eq!(hits[0].url, "https://openlibrary.org/books/OL7M");
+        assert_eq!(
+            take(),
+            [
+                "/openlibrary.org/isbn/9780804429573.json",
+                "/openlibrary.org/books/OL7M.json"
+            ]
+        );
+
+        for (query, status, path) in [
+            (
+                "9790306406156",
+                "429",
+                "/openlibrary.org/isbn/9790306406156.json",
+            ),
+            (
+                "missing",
+                "404",
+                "/openlibrary.org/search.json?q=missing&limit=7",
+            ),
+        ] {
+            assert!(matches!(fetch_openlibrary(query, 7, get).await,
+                Err(LssError::Upstream { provider, message }) if provider == "openlibrary" && message.starts_with(&format!("HTTP {status}"))));
+            assert_eq!(take(), [path]);
+        }
+        assert!(
+            matches!(fetch_openalex("10.1000/outage", 7, false, get).await,
+            Err(LssError::Upstream { provider, message }) if provider == "openalex" && message.starts_with("HTTP 503"))
+        );
+        assert_eq!(
+            take(),
+            ["/api.openalex.org/works?filter=doi:10.1000%2Foutage&per-page=1"]
+        );
 
         assert!(
             fetch_openlibrary("ISBN: 0-306-40615-2", 7, get)
