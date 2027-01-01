@@ -310,9 +310,10 @@ CT_LOCALITIES = frozenset(("new haven|west haven|east haven|north haven|hartford
     "new london|bridgeport|greenwich|waterbury|norwalk|danbury|new britain|milford|fairfield|middletown").split("|"))
 DIRECTIONS = frozenset("n s e w ne nw se sw north south east west northeast northwest southeast southwest".split())
 UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse".split())
-PREMISES = frozenset("""building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer cottage residence haus gebaude gebaeude bau
+RU_UNITS = frozenset("дом д корпус корп строение стр квартира кв владение вл подъезд офис помещение пом этаж литер литера участок уч".split())
+PREMISES = RU_UNITS.union("""building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer cottage residence haus gebaude gebaeude bau
     wohnung geb blok gebouw huis gebouwdeel woning batiment bat immeuble maison edificio edif palazzo palazzina fabbricato stabile scala casa bloco
-    bloque torre pavilhao predio apartamento appartamento appartement piso hus byggnad bygg bygning talo dom budova дом д корпус корп строение стр квартира кв владение вл подъезд офис bina hauser
+    bloque torre pavilhao predio apartamento appartamento appartement piso hus byggnad bygg bygning talo dom budova bina hauser
     warehouse palace depot bloc wohnhaus bauteil blokki apartman kat pavilion paviljon pavillon batiments immeubles
     hall halle atelier pabellon sala salle annexe paviljoen""".split())
 REGION = re.compile(r" (?:alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|idaho|illinois|indiana|iowa|"
@@ -343,7 +344,7 @@ POSTAL = re.compile(r"^(?=.*\b(?:rural|r ?r|r ?f ?d|h ?c|highway contract|route|
                     rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之] *{CJK_NUMBER})", re.I)
 QUALIFIER = re.compile(r"\b(?:(?:north|south|east|west) (?:point|island|river|bend|meadow|bay|fork|shore|lake|hills?|village|heights|valley|harbou?r|beach|end|side)"
                        r"(?: park| gardens| bridge| reserve| preserve| waterfront)?|south lake tahoe|federal way|college place|mountlake terrace|"
-                       r"hall (?:park|plaza|square|gardens|green)|kensington gardens|lincoln center|grand island|circular quay|bennelong point|covent garden|tower bridge(?: london)?|lake district|^lane county|"
+                       r"lincoln center|grand island|circular quay|bennelong point|covent garden|tower bridge(?: london)?|lake district|^lane county|"
                        r"^(?:court house|road town|cottage (?:grove|lake|city)|flat (?:rock|top)|sault ste marie|ste (?:genevieve|anne)))$")
 # Match whole number words, including inflections and compound hundreds.
 DE = r"(?:ein|zwei|drei|vier|fue?nf|sechs|sieben|acht|neun)"
@@ -406,7 +407,6 @@ def direction_context(tokens):
 def place_label(name):
     if not isinstance(name, str) or not 0 < len(name) <= 160:
         return False
-    # Validate a copy, allowing combining marks only after a letter.
     attached = False
     for c in unicodedata.normalize("NFC", name):
         if attached and unicodedata.category(c) in ("Mn", "Mc"):
@@ -414,7 +414,6 @@ def place_label(name):
         if not (attached := c.isalpha()) and c not in " .,-'’":
             return False
     folded = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.category(c).startswith("M"))
-    # Normalize possessives and dotted region codes before looking for compass directions.
     folded = re.sub(r"(?<=\w)['’]s\b", "", folded, flags=re.I)
     folded = re.sub(r"\b([A-Z])\. *([A-Z])\b", lambda m: m[1] + m[2] if m[1] + m[2] in REGION_CODES else m[0], folded)
     if POSTAL.search(folded) or POSTAL.search(re.sub(r"[ .,'’-]+", " ", folded)):
@@ -424,11 +423,12 @@ def place_label(name):
     if [t.lower() for t in flat] in (["apt"], ["apt", "france"], ["halle", "marktplatz"]):
         return True
     directions, area = direction_context(flat)
+    if not RU_UNITS.isdisjoint(area) and any(map(HOUSE_NUMBER.fullmatch, area)):
+        return False
     candidates, borders, offset = [], set(), 0
     for tokens in components:
         start, offset = offset, offset + len(tokens)
         words = [t.lower() for t in tokens]
-        # Strip the country and region once for both locality and landmark recognition.
         last = (local := COUNTRY.sub("", " ".join(words))).count(" ")
         landmark = local.rsplit(" ", 1)[0] if last >= 2 and tokens[last] in REGION_CODES else REGION.sub("", local)
         count = address_prefix(landmark, words, area[start:])
@@ -446,9 +446,7 @@ def place_label(name):
             directions.discard(start + count)
         candidates.append((start, start + count, tokens[:count], words[:count]))
     nordic = any(t.lower().endswith(NORDIC_ROADS) for t in flat)
-    # Count a shared venue landmark as a street only when a separate premise occurs anywhere.
     opera_sites = set(re.findall(r"\b(\w+) opera house\b", " ".join(area)))
-    # Look for identifiers before punctuation splitting so French elisions remain attached.
     dwelling = bool(re.search(r"\b[a-z]{3,}[ -]+[a-z]\b(?!['’.]\w)", folded, re.I))
     dwelling |= any(c not in REGION_CODES for c in re.findall(r"(?:^|, *)[A-Z][a-z]{2,} +([A-Z]{2,})(?= *, *\w)", folded))
     street = venue_road = False
@@ -457,8 +455,10 @@ def place_label(name):
             return False
         compounds = {i for i, w in enumerate(words) if w.casefold().endswith(ROAD_ENDINGS)}
         roads = compounds.union(i for i, w in enumerate(words) if w in STREET_FORMS)
-        # Disambiguate Nordic words and interior Portuguese and French connectors before counting house numbers.
+        # A named hall can describe a park. Keep the road evidence for any separate premise.
         for j, word in enumerate(words):
+            if word == "hall" and re.match(r"(?:park|plaza|square|gardens|green|kensington gardens)\b", " ".join(area[start + j + 1:start + j + 3])):
+                continue
             if word in {"fire", "et", "to", "og"} and not nordic:
                 continue
             if 0 < j < len(words) - 1 and ((word == "dos" and words[j - 1] in {"rua", "travessa", "avenida"}) or
@@ -536,8 +536,7 @@ def claims(value, path, inherited, record, profiles):
                 entry = person if isinstance(person, dict) else {"name": person}
                 link = profile(entry)
                 if link:
-                    profiles.setdefault(link, []).append(dict(
-                        line=record["line"], pointer=location, role=role,
+                    profiles.setdefault(link, []).append(dict(line=record["line"], pointer=location, role=role,
                         claim_pointer=pointer, seen_utc=record["seen_utc"]))
                 if role != "self":
                     member = dict(pointer=location)

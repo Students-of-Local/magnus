@@ -2978,7 +2978,7 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.deepEqual(Object.keys(result.profiles),[id]);
   assert.deepEqual(result.profiles[id].map(e=>[e.line,e.role]),[[1,"author"],[2,"self"],[3,"author"],[4,"author"],[5,"author"]]);
   assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
-  const localities = ["East Village, New York","West Village, New York","East River Park, New York","Box Hill, Victoria","Box Canyon, California",
+  const localities = [...new Set(["East Village, New York","West Village, New York","East River Park, New York","Box Hill, Victoria","Box Canyon, California",
     ...["Rue d'Assas","Rue d'Argenteuil","Rue d'Aboukir","Avenue d'Italie","Place d'Italie"].flatMap(r=>[r+", Paris",r.replace("'","’")+", Paris"]),
     "Central Park NYC","Central Park, Edmonton AB","Rue de Rivoli, Paris","Avenida Paulista, São Paulo","Calle Mayor, Madrid","Avenida dos Aliados, Porto",
     "Storgatan, Stockholm","Kerkstraat, Amsterdam","Camino Real, Madrid","Rua Nova, Lisboa","Rua dos Fanqueiros, Lisboa","Kirkeveien, Oslo",
@@ -2987,8 +2987,7 @@ test("pinned local history distinguishes observations, claims and people", async
     "Montre\u0301al","Thousand Oaks, CA","Seven Hills, Ohio","Federal Way","Federal Way, WA","College Place, WA","Crescent City, CA",
     "Downtown, Thousand Oaks, CA","California, Thousand Oaks","Ohio, Seven Hills","दिल्ली","Sydney Opera House","Flat Rock, NC","Flat Rock, MI",
     "Lane County, Oregon","Mountlake Terrace, WA","Terrace, BC","Three Rivers CT","Seven Hills CT","Seven Hills, CT","Thousand Oaks CT",
-    "Royal Opera House, Covent Garden, London","Sydney Opera House, Circular Quay, Sydney","Sydney Opera House, Bennelong Point, Sydney",
-    "Opera House, Thousand Oaks, CA","Crystal Cove","Natchez Trace, Tennessee","Port St. Lucie","Fort St. John","Bay St. Louis",
+    "Royal Opera House, Covent Garden, London","Opera House, Thousand Oaks, CA","Crystal Cove","Natchez Trace, Tennessee","Port St. Lucie","Fort St. John","Bay St. Louis",
     "Bury St Edmunds, Suffolk","Bury St. Edmunds","Cathedral of St. Paul, Minnesota","Mont St. Michel","Mont Saint Michel","Greater St. Louis",
     "Greater Saint Louis","Lake St. Clair","One Tree Hill, Auckland","Two Medicine Lake, Montana","One World Trade Center, New York",
     "Seven Mile Bridge, Florida","Nine Mile Falls","Three Mile Island","Four Corners","Two Harbors, MN","Three Rivers CT USA","Seven Hills OH",
@@ -3005,7 +3004,7 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["Place de la Rotonde, Aix-en-Provence","Place de la Rotonde, Aix en Provence","Yellowstone National Park, West Yellowstone, MT",
       "North Park, San Diego, CA","Memorial Park, St. Louis, MO","Memorial Park, East St. Louis, IL","Memorial Park, Thousand Oaks, CA",
       "Howard Park, South Bend, IN","Potawatomi Park, South Bend, Indiana","Memorial Park, North Bay, Ontario"].flatMap(
-      label=>[...new Set([label,label.replace(", "," "),label.replaceAll(", "," ")])]),
+      label=>[label,label.replace(", "," "),label.replaceAll(", "," ")]),
     "Rose House, Federal Way, WA","Rose Lodge, College Place, WA","Metropolitan Opera House, Lincoln Center, New York","東京","東京都新宿区西新宿","六本木","八王子市",
     "Lindenweg, Berlin","Via Roma, Roma","Haus A, Berlin","Hauptstraße, Berlin","Rose House, Rome","Rose Lodge, Berlin","Rose House, Lake District",
     "Queen's Park, Toronto","St. Peter's Square, Vatican City","King’s Cross Station, London","St. James's Park, London","King’s Park, Perth",
@@ -3016,15 +3015,18 @@ test("pinned local history distinguishes observations, claims and people", async
     "West Point, New York","North Island, New Zealand","Hyde Park, Sydney, New South Wales, Australia","Building A, University Campus",
     "Hyde Park, Sydney NSW, Australia","Hyde Park, Sydney, NSW, Australia","City Park, Melbourne VIC, Australia",
     ...["Royal Albert Hall, Kensington Gardens, London","City Hall Park, New York","City Hall Square, Boston",
-      "Halle, Marktplatz","улица Ленина, Москва"].flatMap(name=>[name,name.toUpperCase(),name.toLowerCase()]),
+      "Halle, Marktplatz","улица Ленина, Москва","Дом книги, Москва","City Hall Park New York NY"].flatMap(
+      name=>[name,name.toUpperCase(),name.toLowerCase(),name.replaceAll(", "," "),name.replace(/, (?=[^,]+$)/," ")]),
     ...["Bennelong Point","Circular Quay","Sydney Harbor","Sydney Harbour"].flatMap(place=>[
       "Sydney Opera House, "+place+", Sydney, New South Wales, Australia","Sydney Opera House, "+place+" Sydney, New South Wales, Australia",
-      "Sydney Opera House, "+place+", Sydney Harbor, Australia","The Sydney Opera House, "+place+", Australia"]),
+      "Sydney Opera House, "+place+", Sydney Harbor, Australia","The Sydney Opera House, "+place+", Australia","Sydney Opera House, "+place+", Sydney"]),
     "Rose Cottage, Lane County, Oregon","Rose Cottage, St. Louis","Rose Cottage, Road Town, BVI","Sydney Opera House, Sydney Harbor, Australia",
     ...["New Haven","Hartford","New London"].flatMap(city=>[" CT",", CT"," CT, US",", CT, USA"].map(state=>"Rose Cottage, "+city+state)),
-    "Three Rivers, CT","Cottage Grove, OR","Court House, VA","Road Town, BVI"];
+    "Three Rivers, CT","Cottage Grove, OR","Court House, VA","Road Town, BVI"])];
   const excluded = [" ", ".", ",", "'", "---", "’", ", .-'",
     ...["Halle","Messe Halle","Main Halle","Exhibition Hall"].flatMap(name=>[name+", Upper Hauptstraße, Berlin",name+", Upper Main Place, Springfield"]),
+    ...["Square","Park","Gardens","Green","Plaza"].flatMap(s=>["Building A, Old Hall "+s+", Springfield","Old Hall "+s+", Building A, Springfield"]),
+    "Ленина, дом пять, Москва","Ленина, д. пять, Москва","Ленина, дом пять, квартира семь, Москва","Ленина, кв. семь, Москва",
     ...["улица","ул.","проспект","пер."].flatMap(road=>[road+" Ленина, дом пять, Москва",road+" Ленина, д. пять, Москва",road+" Ленина пять, Москва"]),
     ..."dez onze doze treze catorze quatorze quinze dezasseis dezesseis dezassete dezessete dezoito dezanove dezenove".split(" ").map(n=>"Rua Nova "+n+", Lisboa"),
     "Halle de Hauptstraße, Berlin","Halle, Upper, Hauptstraße, Berlin","Elm Opera House, Halle de Elm Harbour, Springfield",
@@ -3037,7 +3039,6 @@ test("pinned local history distinguishes observations, claims and people", async
     "GPO Box ABC, Sydney","G.P.O. Box ABC, Sydney","Locked Bag ABC, Sydney","Camino Real dos, Madrid",
     "Rua dos Fanqueiros oito, Lisboa","Lindenvej fire, Copenhagen",...["sju","åtte","åttifire","etthundreogåtte"].map(n=>"Kirkeveien "+n+", Oslo"),
     ...[" ","  ","-","."].flatMap(sep=>["Post Office"+sep+"Box ABC, Boston","Boîte"+sep+"postale douze, Paris","Postal"+sep+"Box ABC, Boston"]),
-    ...["College Place","Federal Way","Mountlake Terrace"].map(name=>"Building A, Old "+name+", Seattle, WA"),
     ...["Main Street","Downing Street","Market Street","Market St.","Elm Road","Maple Ave"].flatMap(name=>[name+" Springfield",name+", Springfield"]),
     ...["Bay St. Toronto","Lake St Chicago","Lake St. Chicago","East St. London"].flatMap(name=>[name,name.replace(/ (\w+)$/,", $1")]),
     ..."Meadow Meadows Spring Springs Pine Pines Shore Shores Branch Branches Ferry Ferries".split(" ").flatMap(s=>["NW","South","N.E."].map(d=>"Elm "+s+" "+d+", Springfield")),
@@ -3047,7 +3048,7 @@ test("pinned local history distinguishes observations, claims and people", async
         [" ",", "].flatMap(before=>[" ",", "].map(after=>street+before+dir+after+"New York")))),
     ...["NW","N.W.","North-West","North West"].flatMap(dir=>["Broadway","Main Place","Elm Meadows"].flatMap(
       street=>[dir+" "+street+", Portland, OR",dir+", "+street+", Portland, OR",street+" "+dir+", Portland, OR"])),
-    ...["College Place","Federal Way"].flatMap(place=>["Building A, "+place+" NE USA",
+    ...["College Place","Federal Way","Mountlake Terrace"].flatMap(place=>["Building A, Old "+place+", Seattle, WA","Building A, "+place+" NE USA",
       ...["NW ","NW, ","NW Old ","NW, Old "].map(dir=>"Building A, "+dir+place+", Portland, OR")]),
     ...["zehn","zwölf","einhundert","einhunderteins","einhundertzwölf"].map(n=>"Hauptstraße "+n+", Berlin"),
     ...["dieci","cento","centouno","centoventi"].map(n=>"Via Roma "+n+", Roma"),
