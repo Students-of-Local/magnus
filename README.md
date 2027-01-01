@@ -471,6 +471,35 @@ python3 -I scripts/lss-records --lss target/release/lss bitcoin 4a5e1e4baab89f3a
 - Index reads SP500 or NASDAQCOM from [FRED](https://fred.stlouisfed.org/). Omit the date for a recent window. No interpolation, price targets or live quotes.
 - Bitcoin accepts one public mainnet address or transaction ID. [Blockstream](https://blockstream.info/) receives the lookup. A transaction's total output includes possible change. An address can represent part of a wallet. Neither proves identity.
 
+## Poll public market observations
+
+Use the latest regular market observation for a US ticker or the last trade for BTC-USD or ETH-USD. The public providers see the requested symbol.
+
+```sh
+python3 -I scripts/lss-records --lss target/release/ms quote AAPL
+python3 -I scripts/lss-records --lss target/release/ms ticker BTC-USD
+```
+
+Each call prints one JSON record. Yahoo Finance and Coinbase Exchange can delay or decline requests. Treat `observed_utc` as the provider timestamp. `fetched_utc` records retrieval. A record older than five minutes at fetch time has `stale: true`, including after market close. Recompute age from `observed_utc` on every read because a missed poll leaves the previous file in place. Reject future or stale times and check the symbol, currency and source.
+
+For a Linux cron feed, create a private directory with `mkdir -m 700 "$HOME/market-feed"`. Save this as `$HOME/market-feed/update.sh` and set the absolute checkout path. Use your own directory without other writers.
+
+```sh
+set -eu
+umask 077
+repo=/absolute/path/to/checkout
+cd "$HOME/market-feed"
+exec 9>poll.lock
+flock -n 9 || exit 1
+tmp=$(mktemp ./quote.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+/usr/bin/python3 -I "$repo/scripts/lss-records" --lss "$repo/target/release/ms" quote AAPL >"$tmp"
+test -s "$tmp"
+mv -f "$tmp" quote.json
+```
+
+Run `/bin/sh "$HOME/market-feed/update.sh"` once and check `quote.json`. To opt in, add `*/5 * * * * /bin/sh "$HOME/market-feed/update.sh"` to your crontab. Remove that line to stop. Point a read-only agent at the JSON file. The example keeps one snapshot and takes no trading actions.
+
 ## Find a card in an unindexed census reel
 
 For the 1920 US census, look up a [Soundex surname code](https://www.archives.gov/research/census/soundex). The first command sends only the state series and fixed catalog options to Internet Archive. The second works offline for any sorted Archive scan.
