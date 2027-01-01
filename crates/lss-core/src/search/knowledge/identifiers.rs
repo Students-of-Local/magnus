@@ -1,12 +1,14 @@
 use super::*;
 
+fn compact(raw: &str) -> String {
+    raw.replace(|c: char| c == '-' || c.is_whitespace(), "")
+}
+
 fn isbn(raw: &str) -> Option<String> {
     if raw.len() > 40 || raw.starts_with('-') || raw.ends_with('-') {
         return None;
     }
-    let code = raw
-        .replace(|c: char| c == '-' || c.is_whitespace(), "")
-        .to_ascii_uppercase();
+    let code = compact(raw).to_ascii_uppercase();
     let bytes = code.as_bytes();
     let digit = |b: &u8| (b - b'0') as usize;
     let first = match bytes.len() {
@@ -105,8 +107,11 @@ pub(crate) fn source(query: &str) -> Result<Option<&'static str>> {
                 let title = rest.trim_start();
                 // Accept numeric titles like 300, but reject malformed ISBN
                 // continuations such as "12X", including separated digits.
-                if label == "isbn:" && !title.bytes().all(|b| b.is_ascii_digit()) {
-                    let part = title.replace(|c: char| c.is_whitespace() || c == '-', "");
+                if label == "isbn:"
+                    && compact(&prefix[label.len()..]).len() == 10
+                    && !title.bytes().all(|b| b.is_ascii_digit())
+                {
+                    let part = compact(title);
                     if part.len() == 3 && part.bytes().all(|b| b.is_ascii_digit() || b == b'x') {
                         return false;
                     }
@@ -213,6 +218,8 @@ mod tests {
             "ISBN: 0-8044-2957-X 300",
             "ISBN: 0306406152 300",
             "ISBN: 080442957X 451",
+            "ISBN: 9780306406157 XXX",
+            "ISBN: 978-0-306-40615-7 1-2-3",
         ] {
             assert!(matches!(source(q), Ok(None)), "{q}");
         }
