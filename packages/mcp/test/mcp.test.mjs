@@ -3004,6 +3004,9 @@ test("pinned local history distinguishes observations, claims and people", async
     "Flat Top, WV","Flat Rock CT","Cottage Grove, CT","Sault Ste. Marie, Ontario",
     "Dove Cottage, Grasmere, Lake District","Cottage Grove, Lane County, Oregon",
     "Rose Cottage, Lake Geneva","Dove Cottage, Lake District National Park","Flat Rock, Lane County, Oregon",
+    "Queen's Park, Toronto","St. Peter's Square, Vatican City","King’s Cross Station, London","St. James's Park, London",
+    "King’s Park, Perth","Tower Bridge, London","Kruger National Park, South Africa","Elizabeth Park, West Hartford, CT",
+    "South Bend, IN","North Bay, Ontario","East Meadow, NY","Thousand Oaks C.A.","East St. Louis I.L.","West Hartford C.T.",
     "Downtown East St. Louis, IL","Downtown, East St. Louis, IL","Downtown St. Paul, MN",
     "Grand Island NE","Grand Island, NE","Grand Island NE, U.S.","Federal Way, WA, U.S.",
     "Elm Grove, West Virginia","Rose Cottage, Street, Somerset","Empire State Building, New York, NY",
@@ -3030,6 +3033,8 @@ test("pinned local history distinguishes observations, claims and people", async
         [" ",", "].flatMap(before=>[" ",", "].map(after=>street+before+dir+after+"New York")))),
     ...["NW","N.W.","North-West","North West"].flatMap(dir=>["Broadway","Main Place","Elm Meadows"].flatMap(
       street=>[dir+" "+street+", Portland, OR",dir+", "+street+", Portland, OR",street+" "+dir+", Portland, OR"])),
+    "Building A, Via Roma, Rome","The Cottage, Via Roma, Rome","Tower A, Via Roma, Rome","Elm Grove S.W.","Main Place S",
+    ...["CT","Ct","C.T."].flatMap(ct=>["NW MAIN "+ct,"NW MAIN "+ct+", USA","Main "+ct+" NW"]),
     "Elm Meadows, N.W., Springfield","Downtown Bay St. Toronto","Downtown Main St. Paul",
     "Downtown East St. Louis Road","Grand Island NE, Springfield",
     "Ten Elm Meadows, Springfield","Ten Elm Springs, Springfield","One Elm, London","Ten, Elm Meadows",

@@ -291,10 +291,11 @@ WORKS = ("Article", "NewsArticle", "BlogPosting", "SocialMediaPosting", "Book",
 
 # Ambiguous suffixes like Terrace need a premise or a compass direction.
 STREET_SUFFIX = frozenset("""
-    st street rd road av ave avenue dr drive ln lane blvd boulevard ct court
-    pkwy parkway hwy highway pl cir cres ter terr mews
+    st street rd road av ave avenue dr drive ln lane blvd boulevard ct court pkwy parkway hwy highway pl cir
+    cres ter terr mews
 """.split())
-STREET_TERMS = STREET_SUFFIX.union("""
+ROAD_TYPES = frozenset("via viale piazza vicolo corso strada rua avenida travessa camino paseo chemin quai".split())
+STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """
     place way circle crescent terrace broadway loop close cl walk square sq row trail trl box plaza plz grove
     grv alley aly path pth route rte expressway expy turnpike tpke arcade arc gardens gdns point pt heights
     hts commons cmns park pk drv crt bypass byp crossing xing center centre ctr junction jct ridge rdg view
@@ -303,7 +304,7 @@ STREET_TERMS = STREET_SUFFIX.union("""
     brk canyon cyn dale dl harbor hbr summit smt bluff blf valley vly hill hl hollow holw meadow mdw lake lk
     creek crk spring spg stream strm river riv ford frd field fld forest frst woods wood bridge brg station
     sta extension ext private pvt common cmn ranch rnch tunnel tunl line strand strip promenade rise pike
-    turn track trak passage psge glen gln glade glde mill ml villa via ramp roadstead pine pne shore shr
+    turn track trak passage psge glen gln glade glde mill ml villa ramp roadstead pine pne shore shr
     branch br neck nck fork frk isle island peak bay bayou byu cliff clf inlet port prt estate est mount
     mountain mtn gap cape cpe dam ferry fry
 """.split())
@@ -311,7 +312,7 @@ STREET_FORMS = STREET_TERMS.union(
     term + ("es" if term.endswith(("ch", "sh", "x")) else "s") for term in STREET_TERMS
 ).union({"ferries"})
 # Leading road types exclude landforms (Lake Geneva) and Saint (St. Louis).
-STREET_PREFIX = STREET_SUFFIX.difference({"st"}).union({
+STREET_PREFIX = STREET_SUFFIX.difference({"st"}).union(ROAD_TYPES, {
     "place", "way", "route", "rte", "circle", "crescent", "terrace",
     "square", "plaza", "alley", "broadway", "expressway", "turnpike", "promenade",
 })
@@ -321,9 +322,7 @@ CT_LOCALITIES = frozenset({
     "east hartford", "stamford", "new london", "bridgeport", "greenwich", "waterbury",
     "norwalk", "danbury", "new britain", "milford", "fairfield", "middletown",
 })
-DIRECTIONS = frozenset("""
-    n s e w ne nw se sw north south east west northeast northwest southeast southwest
-""".split())
+DIRECTIONS = frozenset("n s e w ne nw se sw north south east west northeast northwest southeast southwest".split())
 UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse".split())
 PREMISES = frozenset("building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer".split())
 REGION = re.compile(
@@ -336,34 +335,31 @@ REGION = re.compile(
     r"newfoundland and labrador|northwest territories|nova scotia|nunavut|ontario|prince edward island|"
     r"quebec|saskatchewan|yukon|suffolk|auckland|new south wales|south australia|western australia)(?: state)?$"
 )
-COUNTRY = re.compile(r" (?:u ?s(?: ?a)?|united states(?: of america)?|canada|england|u ?k|united kingdom|new zealand|australia)$")
+COUNTRY = re.compile(r" (?:u ?s(?: ?a)?|united states(?: of america)?|canada|england|u ?k|united kingdom|"
+                     r"new zealand|australia|south africa|south sudan|(?:north|south) korea|north macedonia)$")
 LANDMARK = re.compile(r" (?:national volcanic monument|national monument|national park|state park|historic district)$")
 REGION_CODES = frozenset("""
-    AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO
-    MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY
-    AB BC MB NB NL NS NT NU ON PE QC SK YT
+    AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND
+    OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY AB BC MB NB NL NS NT NU ON PE QC SK YT
 """.split())
 SAINT_PLACES = frozenset("""
-    bay-louis bury-edmunds fort-james fort-john lake-clair lake-louis
-    mont-michel mount-helens mt-helens port-joe port-lucie port-john
-    cape-george fort-george
+    bay-louis bury-edmunds fort-james fort-john lake-clair lake-louis mont-michel mount-helens mt-helens
+    port-joe port-lucie port-john cape-george fort-george
 """.split())
 SAINT_NAMES = frozenset("""
-    albans andrews augustine catherine clair cloud david edmunds francis
-    george helens james john joseph lawrence louis lucia lucie luke mark
-    martin mary michael michel paul peter petersburg thomas vincent
+    albans andrews augustine catherine clair cloud david edmunds francis george helens james john joseph
+    lawrence louis lucia lucie luke mark martin mary michael michel paul peter petersburg thomas vincent
 """.split())
 GEOGRAPHY = frozenset("""
-    rivers hills oaks lakes forks springs bridges falls islands peaks pines cities
-    corners points palms harbors harbours sisters dials mountains valleys beaches
-    rocks cliffs wells canyons ponds parks trees meadows creeks bays
+    rivers hills oaks lakes forks springs bridges falls islands peaks pines cities corners points palms
+    harbors harbours sisters dials mountains valleys beaches rocks cliffs wells canyons ponds parks trees
+    meadows creeks bays
 """.split())
 POSTAL = re.compile(r"\b(?:rue|calle|avenida|p[. ]*o[. ]*box|post office box)\b", re.I)
-NUMBER = re.compile(
-    r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
-    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
-    r"forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)\b", re.IGNORECASE,
-)
+NUMBERS = frozenset("""
+    zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen
+    seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand
+""".split())
 
 
 def named_component(tokens, words):
@@ -374,25 +370,26 @@ def named_component(tokens, words):
         name = name.rsplit(" ", 1)[0]
     else:
         name = REGION.sub("", name)
-    name = LANDMARK.sub("", name)
-    name = re.sub(r"^(?:downtown|midtown|uptown) ", "", name)
+    name = re.sub(r"^(?:downtown|midtown|uptown) ", "", LANDMARK.sub("", name))
     if name in {
-        "west point", "north island", "south island", "east river", "south lake tahoe",
+        "south lake tahoe",
         "lake district", "lane county", "court house", "road town", "cottage grove", "cottage lake",
         "cottage city", "flat rock", "flat top", "sault ste marie", "ste genevieve", "ste anne",
     }:
         return True
     words = name.split()
+    if len(words) == 2 and words[0] in ("north", "south", "east", "west"):
+        return words[1] in {"point", "island", "river", "bend", "meadow", "bay", "fork", "shore", "lake", "hill"}
     if len(words) == 2 and words[0] == "st" and words[1] in SAINT_NAMES:
         return True
     if len(words) == 3 and words[1] == "st":
         if f"{words[0]}-{words[2]}" in SAINT_PLACES:
             return True
         return (words[0] == "greater" or words[0] in DIRECTIONS) and words[2] in SAINT_NAMES
-    if not words or not NUMBER.fullmatch(words[0]):
+    if not words or words[0] not in NUMBERS:
         return False
     # Only bounded geographic forms can begin with a number.
-    if words[-1] in GEOGRAPHY and all(NUMBER.fullmatch(w) for w in words[:-1]):
+    if words[-1] in GEOGRAPHY and NUMBERS.issuperset(words[:-1]):
         return True
     if len(words) == 3 and words[1] in ("mile", "miles"):
         return words[2] in ("bridge", "falls", "island", "lake", "beach", "creek", "canyon")
@@ -403,15 +400,12 @@ def named_component(tokens, words):
 
 
 def direction_positions(tokens):
-    # Suppress complete terminal regions, including dotted state codes.
-    name = COUNTRY.sub("", " ".join(tokens).lower())
-    words = REGION.sub("", name).split()
-    if len(words) >= 2 and len(words[-2]) == len(words[-1]) == 1:
-        code = "".join(tokens[len(words) - 2:len(words)])
-        if code in REGION_CODES and (code != "NE" or words[-4:-2] == ["grand", "island"]):
-            del words[-2:]
+    words = REGION.sub("", COUNTRY.sub("", " ".join(tokens).lower())).split()
     if words[-3:] == ["grand", "island", "ne"] and tokens[len(words) - 1] == "NE":
         words.pop()
+    end = len(words) - int(words[-1:] == ["ct"])
+    if end >= 2 and " ".join(words[end - 2:end]) in CT_LOCALITIES:
+        del words[end - 2:]
     return {i for i, word in enumerate(words) if word in DIRECTIONS}
 
 
@@ -430,17 +424,18 @@ def place_label(name):
             return False
     if not any(c.isalpha() for c in text):
         return False
-    # Compare on a folded copy so accents and full-width spellings cannot
-    # split street tokens. The JSON pointer still refers to the input text.
+    # Fold accents and compatibility forms for comparison only.
     folded = "".join(c for c in unicodedata.normalize("NFKD", text)
                      if not unicodedata.category(c).startswith("M"))
+    # Normalize possessives and dotted region codes before looking for compass directions.
+    folded = re.sub(r"(?<=\w)['’]s\b", "", folded, flags=re.I)
+    folded = re.sub(r"\b([A-Z])\. *([A-Z])\b", lambda m: m[1] + m[2] if m[1] + m[2] in REGION_CODES else m[0], folded)
     if POSTAL.search(folded):
         return False
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
     flat = [t for part in components for t in part]
     if [t.lower() for t in flat] in (["apt"], ["apt", "france"]):
         return True
-    # A complete locality such as Cottage Grove is neither a dwelling nor a street.
     directions = direction_positions(flat)
     dwelling = street = False
     offset = 0
@@ -451,10 +446,12 @@ def place_label(name):
         if named_component(tokens, words):
             continue
         # Unit identifiers can be arbitrary words. A named cottage needs street evidence.
-        if not UNITS.isdisjoint(words) or any(NUMBER.fullmatch(w) for w in words):
+        if not UNITS.isdisjoint(words) or not NUMBERS.isdisjoint(words):
             return False
-        # A designator with an identifier differs from a name ending in Building or House.
-        dwelling |= "cottage" in words or "residence" in words or not PREMISES.isdisjoint(words[:-1] or words)
+        # A street term alone is not a building identifier (Tower Bridge).
+        dwelling |= "cottage" in words or "residence" in words or any(
+            w in PREMISES and (len(words) == 1 or words[i + 1] not in STREET_FORMS)
+            for i, w in enumerate(words[:-1] or words))
         # Bind compass words only within this component or across its immediate boundaries.
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
         for i, word in enumerate(words):
@@ -463,10 +460,9 @@ def place_label(name):
                 continue
             if tokens[i] == "CT":
                 tail = [w.lower() for w in flat[start + i + 1:]]
-                if tail and not COUNTRY.fullmatch(" " + " ".join(tail)):
+                if directional or (tail and not COUNTRY.fullmatch(" " + " ".join(tail))):
                     return False
-                if i and " ".join(words[:i]) not in CT_LOCALITIES:
-                    street = True
+                street |= bool(i and " ".join(words[:i]) not in CT_LOCALITIES)
                 continue
             if word == "st" and i and words[i - 1] == "of" and following in SAINT_NAMES:
                 continue
