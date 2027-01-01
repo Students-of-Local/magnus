@@ -291,7 +291,7 @@ WORKS = ("Article", "NewsArticle", "BlogPosting", "SocialMediaPosting", "Book",
 
 # A suffix after a street name is stronger evidence than the same word at
 # the start of a locality. Keep ambiguous full names such as Terrace unless
-# a number, unit, building or compass direction corroborates the address.
+# a residential qualifier or compass direction corroborates the address.
 STREET_SUFFIX = frozenset("""
     st street rd road av ave avenue dr drive ln lane blvd boulevard ct court
     pkwy parkway hwy highway pl cir cres ter terr mews
@@ -316,16 +316,61 @@ DIRECTIONS = frozenset("""
 """.split())
 UNITS = frozenset("unit apartment apt suite ste flat".split())
 RESIDENTIAL = frozenset("cottage residence".split())
-SAINT_PREFIX = DIRECTIONS.union("mount mt fort ft port lake bay cape point isle island city de du sur".split())
-# Plural geographic names can start with a number word. Do not treat the
-# following uppercase Connecticut code as Court in that context.
-GEOGRAPHY = frozenset("rivers hills oaks lakes forks springs bridges falls islands peaks pines cities".split())
+# In an ambiguous label, prefer withholding the name. Only recognize
+# complete forms, never a prefix that could hide a trailing address.
+REGION_CODES = frozenset("""
+    AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO
+    MT NE NV NH NJ NM NY NC ND OH OK OR PA RI SC SD TN TX UT VT VA WA WV WI WY
+    AB BC MB NB NL NS NT NU ON PE QC SK YT
+""".split())
+SAINT_PLACES = frozenset("""
+    bay-louis bury-edmunds fort-james fort-john lake-clair lake-louis
+    mont-michel mount-helens mt-helens port-joe port-lucie port-john
+    cape-george fort-george
+""".split())
+SAINT_NAMES = frozenset("""
+    albans andrews augustine catherine clair cloud david edmunds francis
+    george helens james john joseph lawrence louis lucia lucie luke mark
+    martin mary michael michel paul peter petersburg thomas vincent
+""".split())
+GEOGRAPHY = frozenset("""
+    rivers hills oaks lakes forks springs bridges falls islands peaks pines cities
+    corners points palms harbors harbours sisters dials mountains valleys beaches
+    rocks cliffs wells canyons ponds parks trees meadows creeks bays
+""".split())
 POSTAL = re.compile(r"\b(?:rue|calle|avenida|p[. ]*o[. ]*box|post office box)\b", re.I)
 NUMBER = re.compile(
     r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
     r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
     r"forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)\b", re.IGNORECASE,
 )
+
+
+def named_component(tokens, words):
+    # Match the full component, allowing a trailing region code. Keep
+    # ambiguous Saint abbreviations bound to the name on both sides.
+    end = len(tokens)
+    if end and tokens[end - 1] == "USA":
+        end -= 1
+    if end > 2 and tokens[end - 1] in REGION_CODES:
+        end -= 1
+    words = words[:end]
+    if len(words) == 3 and words[1] == "st":
+        if f"{words[0]}-{words[2]}" in SAINT_PLACES:
+            return True
+        return (words[0] == "greater" or words[0] in DIRECTIONS) and words[2] in SAINT_NAMES
+    if not words or not NUMBER.fullmatch(words[0]):
+        return False
+    # A number plus an arbitrary street name is unsafe even when its
+    # suffix is unfamiliar or plural. Accept only bounded geographic forms.
+    if words[-1] in GEOGRAPHY and all(NUMBER.fullmatch(w) for w in words[:-1]):
+        return True
+    if len(words) == 3 and words[1] in ("mile", "miles"):
+        return words[2] in ("bridge", "falls", "island", "lake", "beach", "creek", "canyon")
+    return " ".join(words) in {
+        "one tree hill", "two medicine lake", "one world trade center",
+        "one world trade centre", "one canada square",
+    }
 
 
 def place_label(name):
@@ -350,37 +395,32 @@ def place_label(name):
     if POSTAL.search(folded):
         return False
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
-    # A named venue (e.g. an opera house) does not make another
-    # component a street. Residential premises and isolated numbers do
-    # provide extra evidence, even when separated by a comma.
+    # A residential qualifier can apply across a comma. A named venue
+    # such as an opera house does not make a different component a street.
     residence = any(t.lower() in RESIDENTIAL for part in components for t in part)
     if residence and NUMBER.search(folded):
         return False
-    separate_number = any(part and all(NUMBER.fullmatch(t) for t in part) for part in components)
     for tokens in components:
         words = [t.lower() for t in tokens]
-        if tokens == ["CT"]:
+        if named_component(tokens, words):
             continue
-        numbered = separate_number or any(NUMBER.fullmatch(w) for w in words)
-        locality = len(words) >= 2 and NUMBER.fullmatch(words[0]) and words[1] in GEOGRAPHY
+        if any(NUMBER.fullmatch(w) for w in words):
+            return False
         for i, word in enumerate(words):
             following = words[i + 1] if i + 1 < len(words) else ""
-            if word in UNITS and (numbered or len(following) == 1):
+            if word in UNITS and len(following) == 1:
                 return False
             if word not in STREET_TERMS:
                 continue
-            if (tokens[i] == "CT" and following in ("", "usa") and not separate_number
-                    and (not numbered or (i == 2 and locality))):
+            if tokens[i] == "CT" and following in ("", "usa"):
                 continue
-            if numbered or (residence and RESIDENTIAL.isdisjoint(words)):
+            if residence and RESIDENTIAL.isdisjoint(words):
                 return False
             if not i:
                 continue
-            # St. following a geographic prefix can introduce a saint's
-            # name. Otherwise the suffix is evidence even without a comma.
             if following in DIRECTIONS:
                 return False
-            if word == "st" and following and words[i - 1] in SAINT_PREFIX:
+            if word == "st" and words[i - 1] == "of" and following in SAINT_NAMES:
                 continue
             if word in STREET_SUFFIX:
                 return False

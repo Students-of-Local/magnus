@@ -2988,10 +2988,20 @@ test("pinned local history distinguishes observations, claims and people", async
     "Royal Opera House, Covent Garden, London","Sydney Opera House, Circular Quay, Sydney",
     "Sydney Opera House, Bennelong Point, Sydney","Opera House, Thousand Oaks, CA",
     "Crystal Cove","Natchez Trace, Tennessee","Port St. Lucie","Fort St. John","Bay St. Louis",
+    "Bury St Edmunds, Suffolk","Bury St. Edmunds","Cathedral of St. Paul, Minnesota",
+    "Mont St. Michel","Mont Saint Michel","Greater St. Louis","Greater Saint Louis","Lake St. Clair",
+    "One Tree Hill, Auckland","Two Medicine Lake, Montana","One World Trade Center, New York",
+    "Seven Mile Bridge, Florida","Nine Mile Falls","Three Mile Island","Four Corners","Two Harbors, MN",
+    "Three Rivers CT USA","Seven Hills OH","Bay St. Louis MS","Thousand Islands","Twenty-Nine Palms",
     "Three Rivers, CT","Cottage Grove, OR","Court House, VA","Road Town, BVI"];
   const excluded = [
     ...["Main Street","Downing Street","Market Street","Market St.","Elm Road","Maple Ave"].flatMap(
       name=>[name+" Springfield",name+", Springfield"]),
+    ...["Bay St. Toronto","Lake St Chicago","Lake St. Chicago","East St. London"].flatMap(
+      name=>[name,name.replace(/ (\w+)$/,", $1")]),
+    "Ten Elm Meadows, Springfield","Ten Elm Springs, Springfield","One Elm, London","Ten, Elm Meadows",
+    "Ten Elm Mdws","Ten Elm Spgs","One World Trade Center Road","One Tree Hill Rd","Seven Mile Bridge Drive",
+    "Bay St. Louis Street","One Bay St. Louis","Main St. Paul","Bay St. Louis Apt B",
     "Downing Street London","Ten Elm Cove, Springfield","One Oak Trace, Springfield","Ten Main CT",
     "Royal Opera House, Main Street, London","The Cottage, Main Place, Ontario",
     ...["Cove","Cv","Trace","Trce","Cir","Circle","Cres","Crescent","Ter","Terr","Terrace","Ct","Court","Ln","Lane"].flatMap(
