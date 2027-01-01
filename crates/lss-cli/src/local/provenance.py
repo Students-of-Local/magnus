@@ -290,13 +290,13 @@ WORKS = ("Article", "NewsArticle", "BlogPosting", "SocialMediaPosting", "Book",
 
 
 # Reject address-like labels even when house numbers are spelled out.
-# Match "St" only after a word, so a label like "St. Louis" survives.
+# Ambiguous suffixes must end a component (East St. Louis, New Haven, CT).
 ADDRESS = re.compile(
-    r"\b(?:street|road|rd|avenue|ave|drive|dr|lane|ln|boulevard|blvd|court|ct|terrace|"
-    r"parkway|pkwy|highway|hwy|way|circle|crescent|suite|apartment|apt|unit|"
+    r"\b(?:street|road|rd|avenue|ave|drive|dr|lane|ln|boulevard|blvd|court|terrace|"
+    r"parkway|pkwy|highway|hwy|way|circle|crescent|suite|apartment|apt|unit|flat|mews|"
     r"rue|calle|avenida|p[. ]*o[. ]*box|post office box)\b|"
-    r"\w[ .-]+(?:st|place|pl)\b|"
-    r"^\W*(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"\w[ .-]+(?:st|ct|place|pl)\.?(?= *(?:,|$))|"
+    r"\b(?:zero|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
     r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|"
     r"forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand)\b",
     re.IGNORECASE,

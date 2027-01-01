@@ -2978,9 +2978,11 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.deepEqual(Object.keys(result.profiles),[id]);
   assert.deepEqual(result.profiles[id].map(e=>[e.line,e.role]),[[1,"author"],[2,"self"],[3,"author"],[4,"author"],[5,"author"]]);
   assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
+  const address = "Flat Two, Ten Downing Mews, London";
+  const places = ["New Haven, CT","East St. Louis","Mount St. Helens"];
   const artwork = obs("2020-01-01T20:00:00-06:00", {
     "@type":"Painting", name:"Garden", artist:[{name:"J. Reed"},person], dateCreated:"1911",
-    locationCreated:[{"@type":["Place"],name:"São Paulo",address:"SENTINEL"}, "Paris"],
+    locationCreated:[{"@type":["Place"],name:"São Paulo",address:"SENTINEL"}, "Paris",...places],
     contentLocation:"Kyoto", spatialCoverage:{"@type":["Place","City"],name:["Lyon",null,"Lyons"],geo:"SENTINEL"}
   });
   artwork.page.json_ld[0]["@graph"].push(
@@ -2988,7 +2990,7 @@ test("pinned local history distinguishes observations, claims and people", async
       {"@type":"Person",name:"SENTINEL"}, "48.85, 2.35", {"@type":"Place",name:"12 Main Street"},
       {"@type":["Place","Person"],name:"SENTINEL"},"One Main Street, Springfield",
       {"@type":"Place",name:"One Main Street, Springfield"},"Market St., Springfield","Twenty-One Broadway",
-      {"@type":["Place","PostalAddress"],name:"SENTINEL"}]},
+      {"@type":["Place","PostalAddress"],name:"SENTINEL"},address,{"@type":"Place",name:address}]},
     {"@type":["Person","Photograph"],name:"Alex",locationCreated:"SENTINEL"},
     {"@type":"WebPage",locationCreated:"SENTINEL",dateCreated:"1900",datePublished:"1901",dateModified:"1902"});
   const types = ["CreativeWork","VisualArtwork","Sculpture","Photograph",
@@ -3013,7 +3015,11 @@ test("pinned local history distinguishes observations, claims and people", async
   const claimAt = (name,path)=>({name,pointer:graph+"0/"+path});
   assert.deepEqual(Object.keys(credits.profiles),[id]);
   assert.deepEqual(painting.artist[0],claimAt("J. Reed","artist/0"));
-  assert.deepEqual(painting.locationCreated,[claimAt("São Paulo","locationCreated/0/name"),claimAt("Paris","locationCreated/1")]);
+  assert.doesNotMatch(JSON.stringify(credits),/SENTINEL/);
+  assert.deepEqual(painting.locationCreated,[
+    claimAt("São Paulo","locationCreated/0/name"),claimAt("Paris","locationCreated/1"),
+    ...places.map((name,i)=>claimAt(name,"locationCreated/"+(i+2)))
+  ]);
   assert.deepEqual(painting.contentLocation,[claimAt("Kyoto","contentLocation")]);
   assert.deepEqual(painting.spatialCoverage,[claimAt("Lyon","spatialCoverage/name/0"),claimAt("Lyons","spatialCoverage/name/2")]);
   assert.deepEqual(later.claims.map(c=>c.type),["Painting","Movie",["Person","Photograph"],"WebPage"]);
