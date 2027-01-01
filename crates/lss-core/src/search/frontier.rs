@@ -16,6 +16,63 @@ fn words(s: &str) -> HashSet<String> {
         .collect()
 }
 
+pub(super) struct Medium {
+    pub(super) sources: [&'static str; 2],
+    pub(super) cues: &'static str,
+}
+
+pub(super) const MEDIA: [Medium; 3] = [
+    Medium {
+        sources: ["wikimedia", "openverse"],
+        cues: "art artwork artworks painting paintings portrait portraits sculpture sculptures photo photos photograph photographs engraving engravings illustration illustrations poster posters",
+    },
+    Medium {
+        sources: ["archive_video", "wikimedia_video"],
+        cues: "film films footage video videos documentary documentaries",
+    },
+    Medium {
+        sources: ["archive_audio", "openverse_audio"],
+        cues: "audio recording recordings sound sounds soundtrack soundtracks song songs",
+    },
+];
+
+const QUOTES: [char; 3] = ['"', '“', '”'];
+
+// Only unquoted cues select catalogs. Text requests such as film quotations
+// seek references. For conflicting formats, leave both slots to general search.
+fn media(query: &str) -> Option<&'static Medium> {
+    if query.starts_with(['\'', '‘']) && query.ends_with(['\'', '’']) {
+        return None;
+    }
+    let lower = query.to_ascii_lowercase();
+    let tokens: Vec<_> = lower
+        .split(QUOTES)
+        .step_by(2)
+        .flat_map(|s| s.split(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let any = |set: &str| set.split_whitespace().any(|word| tokens.contains(&word));
+    if any("lyrics")
+        || (any("quote quotes quotation quotations")
+            && !any("stock stocks price market insurance ticker"))
+    {
+        return Some(&Medium {
+            sources: ["gutenberg", "loc"],
+            cues: "",
+        });
+    }
+    let generic = tokens
+        .windows(4)
+        .any(|w| w == ["state", "of", "the", "art"]);
+    let mut matches = MEDIA.iter().filter(|m| {
+        m.cues
+            .split_whitespace()
+            .any(|cue| (cue != "art" || !generic) && tokens.contains(&cue))
+    });
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
 pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
     if raw.len() != 1 || !query.chars().any(char::is_alphanumeric) {
         return Err(LssError::InvalidArgument {
@@ -39,47 +96,6 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
         "review",
         "psychology",
     ]);
-    // Text requests take priority over their medium (e.g. film quotations).
-    // Do not send bare financial quotes or "state of the art" to media catalogs.
-    let media = if any(&["quotation", "quotations", "lyrics"])
-        || (any(&["quote", "quotes"])
-            && !any(&["stock", "stocks", "price", "market", "insurance", "ticker"]))
-    {
-        Some(["gutenberg", "loc"])
-    } else if any(&["film", "films", "footage", "video", "videos", "documentary"]) {
-        Some(["archive_video", "wikimedia_video"])
-    } else if any(&[
-        "audio",
-        "recording",
-        "recordings",
-        "sound",
-        "soundtrack",
-        "song",
-        "songs",
-    ]) {
-        Some(["archive_audio", "openverse_audio"])
-    } else if any(&[
-        "artwork",
-        "artworks",
-        "painting",
-        "paintings",
-        "portrait",
-        "portraits",
-        "sculpture",
-        "photo",
-        "photos",
-        "photograph",
-        "photographs",
-        "engraving",
-        "illustration",
-        "poster",
-        "posters",
-    ]) || (terms.contains("art") && !terms.contains("state"))
-    {
-        Some(["wikimedia", "openverse"])
-    } else {
-        None
-    };
     let pair = if any(&[
         "dataset",
         "datasets",
@@ -118,8 +134,8 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<Vec<String>> {
         "congress",
     ]) {
         ["loc", "documentcloud"]
-    } else if let Some(route) = media.filter(|_| !medical) {
-        route
+    } else if let Some(route) = media(query).filter(|_| !medical) {
+        route.sources
     } else if any(&[
         "book",
         "books",
@@ -156,6 +172,9 @@ pub(super) fn catalog_query<'a>(source: &str, query: &'a str) -> &'a str {
             .filter(|w| {
                 w.len() > 1
                     && !is_stopword(w)
+                    && !MEDIA
+                        .iter()
+                        .any(|m| m.cues.split_whitespace().any(|cue| cue == *w))
                     && !matches!(w.as_str(), "of" | "by" | "in" | "on" | "to" | "or" | "an")
             })
             .count()
@@ -166,10 +185,30 @@ pub(super) fn catalog_query<'a>(source: &str, query: &'a str) -> &'a str {
     query
 }
 
+fn modifier(word: &str) -> Option<&'static str> {
+    match word {
+        "hoax" | "hoaxes" => Some("hoax"),
+        "parody" | "parodies" => Some("parody"),
+        "spoof" | "spoofs" => Some("spoof"),
+        "commentary" | "commentaries" => Some("commentary"),
+        "remix" | "remixes" => Some("remix"),
+        "reenactment" | "reenactments" => Some("reenactment"),
+        "trailer" | "trailers" => Some("trailer"),
+        "debunked" => Some("debunked"),
+        "simulation" | "simulations" => Some("simulation"),
+        _ => None,
+    }
+}
+
 // Only infer a medium from a typed result. All remaining subject terms must
 // occur in its title or credit. Descriptions may mention unrelated works.
-fn media_preference(hit: &SearchHit, terms: &HashSet<String>, title: &str) -> Ordering {
-    if hit.category != "creative_asset" {
+fn media_preference(
+    hit: &SearchHit,
+    terms: &HashSet<String>,
+    title: &str,
+    medium: &Medium,
+) -> Ordering {
+    if hit.category != "creative_asset" || !medium.sources.contains(&hit.source.as_str()) {
         return Ordering::Equal;
     }
     if hit.source == "wikimedia"
@@ -181,54 +220,31 @@ fn media_preference(hit: &SearchHit, terms: &HashSet<String>, title: &str) -> Or
     {
         return Ordering::Equal;
     }
-    let cues: &[&str] = match hit.source.as_str() {
-        "openverse" | "wikimedia" => &[
-            "art",
-            "artwork",
-            "artworks",
-            "photo",
-            "photos",
-            "photograph",
-            "photographs",
-        ],
-        "archive_video" | "wikimedia_video" => &["footage", "video", "videos"],
-        "archive_audio" | "openverse_audio" => {
-            &["recording", "recordings", "audio", "song", "songs"]
-        }
-        _ => return Ordering::Equal,
-    };
-    if !cues.iter().any(|word| terms.contains(*word)) {
-        return Ordering::Equal;
+    // A label in the description can disqualify the format boost, but
+    // cannot establish the identity of the work.
+    let description = hit.snippet.to_lowercase();
+    let credit = hit.author.as_deref().unwrap_or_default().to_lowercase();
+    fn labels(s: &str) -> impl Iterator<Item = &'static str> {
+        s.split(|c: char| !c.is_alphanumeric()).filter_map(modifier)
     }
-    // A catalog can hold a discussion or a derivative alongside the work.
-    // Prefer other matches at equal coverage unless the modifier was sought.
-    if [
-        "hoax",
-        "parody",
-        "spoof",
-        "commentary",
-        "remix",
-        "reenactment",
-        "trailer",
-        "debunked",
-        "simulation",
-    ]
-    .iter()
-    .any(|word| !terms.contains(*word) && super::contains_term(title, word))
+    if labels(title)
+        .chain(labels(&description))
+        .any(|label| !terms.iter().any(|w| modifier(w) == Some(label)))
     {
         return Ordering::Less;
     }
-    let credit = hit.author.as_deref().unwrap_or_default().to_lowercase();
     let mut subject = false;
     for term in terms {
-        if cues.contains(&term.as_str()) {
+        if medium.cues.split_whitespace().any(|cue| cue == term) {
             continue;
         }
-        if super::contains_term(title, term) || super::contains_term(&credit, term) {
-            subject = true;
-        } else {
+        if !super::contains_term(title, term)
+            && !super::contains_term(&credit, term)
+            && !modifier(term).is_some_and(|m| labels(title).any(|word| m == word))
+        {
             return Ordering::Equal;
         }
+        subject = true;
     }
     if subject {
         Ordering::Greater
@@ -241,6 +257,8 @@ fn media_preference(hit: &SearchHit, terms: &HashSet<String>, title: &str) -> Or
 // one result before showing its next. Keep the original scores and provenance.
 pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
     let paper = super::archives::papers::lookup(query);
+    let format =
+        media(query).filter(|m| !m.cues.is_empty() && paper.is_none() && !query.contains(QUOTES));
     let mut terms = words(query);
     terms.retain(|w| {
         !is_stopword(w)
@@ -289,11 +307,9 @@ pub(super) fn order(query: &str, hits: &mut Vec<SearchHit>) {
             let named = host.split(['.', '-']).any(|label| {
                 label.len() >= 3 && terms.contains(label) && super::contains_term(&title, label)
             });
-            let preference = if paper.is_some() {
-                Ordering::Equal
-            } else {
-                media_preference(&hit, &terms, &title)
-            };
+            let preference = format.map_or(Ordering::Equal, |medium| {
+                media_preference(&hit, &terms, &title, medium)
+            });
             Some((
                 if preference.is_gt() {
                     terms.len()

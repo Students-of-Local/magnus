@@ -394,6 +394,26 @@ fn reference_limits(source: &str, network: &mut crate::config::NetworkConfig) {
     network.user_agent = "Magnus/1.0 (https://github.com/Students-of-Local/magnus)".into();
 }
 
+// Only web engines understand raw operators. Keep direct and filtered
+// requests literal even when their source also participates in Frontier.
+fn provider_query<'a>(
+    src: &str,
+    query: &'a str,
+    parsed: &'a operators::ParsedQuery,
+    opts: &SearchOptions,
+) -> &'a str {
+    if matches!(src, "ddg" | "bing" | "searxng" | "brave") {
+        query
+    } else if frontier::selected(&opts.sources)
+        && !parsed.has_filters()
+        && query == parsed.clean_query
+    {
+        frontier::catalog_query(src, query)
+    } else {
+        &parsed.clean_query
+    }
+}
+
 /// Parallel multi-engine search with bounded per-source deadlines, disk+memory TTL cache,
 /// Reciprocal Rank Fusion + BM25 lexical scoring, hidden-gem boosting, and optional Liquid d1 reranking.
 pub async fn meta_search(
@@ -626,15 +646,7 @@ pub async fn meta_search(
         let capture = capture.as_ref();
         let primary = lookup.as_ref().and_then(|p| p.for_slot(src));
         let src_name = primary.map_or_else(||src.clone(), |p|p.source.to_string());
-        // Web engines understand raw operators (site:, filetype:); structured APIs get clean_query.
-        let use_raw_ops = matches!(src_name.as_str(), "ddg" | "bing" | "searxng" | "brave");
-        let q = if use_raw_ops {
-            query.to_string()
-        } else if wide && query == parsed_q.clean_query {
-            frontier::catalog_query(&src_name, query).to_string()
-        } else {
-            parsed_q.clean_query.clone()
-        };
+        let q = provider_query(&src_name, query, filters, opts).to_string();
         let c = client.clone();
         let mut cfg_clone = cfg.clone();
         if discovery { cfg_clone.network.clone_from(&network); }
@@ -2582,7 +2594,20 @@ mod tests {
             ("film quotations", ["gutenberg", "loc"]),
             ("sheet music lyrics", ["gutenberg", "loc"]),
             ("state-of-the-art", ["openalex", "arxiv"]),
+            ("New York State art", ["wikimedia", "openverse"]),
             ("stock quote", ["openalex", "arxiv"]),
+            ("stock quotes", ["openalex", "arxiv"]),
+            ("stock quotation", ["openalex", "arxiv"]),
+            ("stock quotations", ["openalex", "arxiv"]),
+            ("stock quotations lyrics", ["gutenberg", "loc"]),
+            ("Apollo audio video", ["openalex", "arxiv"]),
+            ("Apollo photos recordings", ["openalex", "arxiv"]),
+            ("audio video", ["openalex", "arxiv"]),
+            (r#""Modern American Art""#, ["openalex", "arxiv"]),
+            (
+                r#""Modern American Art" film"#,
+                ["archive_video", "wikimedia_video"],
+            ),
             ("clinical video", ["pmc", "openalex"]),
             ("art dataset", ["zenodo", "dataverse"]),
             ("video software", ["github", "arxiv"]),
@@ -2607,13 +2632,31 @@ mod tests {
 
     #[test]
     fn frontier_distinguishes_the_work_from_mentions_and_partial_titles() {
+        let query = "Hokusai woodblock art";
         for src in ["wikimedia", "openverse"] {
-            assert_eq!(
-                frontier::catalog_query(src, "Hokusai woodblock art"),
-                "Hokusai woodblock"
-            );
+            for (source, timeout, expected) in [
+                ("builtin:frontier", 3000, "Hokusai woodblock"),
+                ("builtin:frontier", 1200, "Hokusai woodblock"),
+                (src, 3000, query),
+            ] {
+                let options = SearchOptions {
+                    sources: vec![source.into()],
+                    source_timeout_ms: timeout,
+                    ..Default::default()
+                };
+                for (raw, want) in [
+                    (query, expected),
+                    ("Hokusai woodblock art site:example.org", query),
+                ] {
+                    let parsed = operators::ParsedQuery::parse(raw, &[], &[], None);
+                    assert_eq!(provider_query(src, raw, &parsed, &options), want);
+                    assert_eq!(provider_query("ddg", raw, &parsed, &options), raw);
+                    assert_eq!(parsed.clean_query, query);
+                }
+            }
             for q in [
                 "modern art",
+                "Monet paintings art",
                 "the modern art",
                 r#""Modern American Art""#,
                 "state of the art",
@@ -2622,79 +2665,98 @@ mod tests {
                 assert_eq!(frontier::catalog_query(src, q), q);
             }
         }
-        assert_eq!(
-            frontier::catalog_query("ddg", "Hokusai woodblock art"),
-            "Hokusai woodblock art"
+        // The original query still ranks the rows. A bare mention in a
+        // description cannot lift a partial title over the entire subject.
+        let mut web = mk_hit(query, "https://b.org", "hn", "web");
+        web.score = 0.9;
+        let mut decoy = mk_hit("Hokusai", "https://c.org", "openverse", "creative_asset");
+        decoy.snippet = query.into();
+        let work = mk_hit(
+            "Hokusai woodblock",
+            "https://a.org",
+            "openverse",
+            "creative_asset",
         );
-        for (query, source, title, partial) in [
-            (
-                "Golden Gate Bridge photos",
-                "openverse",
-                "Golden Gate Bridge",
-                "Golden Retriever",
-            ),
-            (
-                "bird song recordings",
-                "openverse_audio",
-                "Bird whistling",
-                "Birdhouse",
-            ),
-            (
-                "Apollo 11 footage",
-                "archive_video",
-                "Apollo 11",
-                "Apollo 13",
-            ),
+        let mut hits = vec![web.clone(), decoy, work.clone()];
+        frontier::order(query, &mut hits);
+        assert_eq!(hits[0].url, work.url);
+        assert_eq!(hits[0].score, work.score);
+        assert_eq!(hits[1].url, web.url);
+    }
+
+    #[test]
+    fn frontier_media_intent_needs_a_subject_and_an_unambiguous_format() {
+        let mut asset = mk_hit(
+            "Water Lilies",
+            "https://a.org",
+            "openverse",
+            "creative_asset",
+        );
+        let mut web = mk_hit("", "https://web.example/b", "hn", "web");
+        web.score = 1.;
+        for medium in &frontier::MEDIA {
+            for cue in medium.cues.split_whitespace() {
+                asset.source = medium.sources[1].into();
+                web.title = format!("Monet {cue}");
+                for credited in [false, true] {
+                    asset.author = credited.then(|| "Monet".into());
+                    asset.snippet = web.title.clone();
+                    let mut hits = vec![web.clone(), asset.clone()];
+                    frontier::order(&web.title, &mut hits);
+                    assert_eq!(hits[0].url == asset.url, credited, "{cue}");
+                }
+            }
+        }
+        for (query, src, title) in [
+            ("Apollo audio video", "archive_video", "Apollo audio"),
+            ("Apollo photos recordings", "archive_audio", "Apollo photos"),
+            ("audio video", "archive_video", "audio"),
+            ("paintings art", "openverse", "paintings"),
+            (r#""Modern American Art""#, "openverse", "Modern American"),
+            ("'Modern American Art'", "openverse", "Modern American"),
         ] {
-            let mut discussion = mk_hit(query, "https://talk.example/a", "hn", "web");
-            discussion.score = 0.9;
-            let mut decoy = mk_hit(partial, "https://other.example/b", source, "creative_asset");
-            decoy.snippet = query.into();
-            let work = mk_hit(title, "https://gallery.example/c", source, "creative_asset");
-            let mut hits = vec![discussion.clone(), decoy, work.clone()];
+            web.title = query.into();
+            let short = mk_hit(title, "https://a.org", src, "creative_asset");
+            let mut hits = vec![short, web.clone()];
             frontier::order(query, &mut hits);
-            assert_eq!(hits[0].url, work.url);
-            assert_eq!(hits[0].score, work.score);
-            assert_eq!(hits[1].url, discussion.url);
+            assert_eq!(hits[0].url, web.url, "{query}");
         }
     }
 
     #[test]
     fn derivative_media_needs_matching_intent_for_a_format_boost() {
-        let mut original = mk_hit(
-            "Orion launch footage",
-            "https://agency.example/launch",
-            "hn",
-            "web",
-        );
-        original.score = 0.9;
-        for modifier in ["hoax", "commentary", "parody", "trailer", "remix"] {
-            let mut typed = mk_hit(
-                &format!("Orion launch {modifier}"),
-                "https://archive.example/work",
-                "archive_video",
-                "creative_asset",
-            );
-            // Even a better scored derivative can mention the entire topic.
-            typed.snippet = "Orion launch footage".into();
-            typed.score = 1.;
-            let mut hits = vec![typed.clone(), original.clone()];
-            frontier::order("Orion launch footage", &mut hits);
-            assert_eq!(hits[0].url, original.url);
-            assert_eq!(hits[1].url, typed.url);
-            frontier::order(&format!("Orion launch {modifier} footage"), &mut hits);
-            assert_eq!(hits[0].url, typed.url);
+        let query = "Orion launch footage";
+        let modifiers = "hoax hoaxes parody parodies spoof spoofs commentary commentaries remix remixes \
+                         reenactment reenactments trailer trailers debunked simulation simulations";
+        for modifier in modifiers.split_whitespace() {
+            let mut web = mk_hit(&format!("{query} {modifier}"), "https://b.org", "hn", "web");
+            web.score = 0.9;
+            let mut asset = mk_hit(query, "https://a.org", "archive_video", "creative_asset");
+            asset.score = 1.;
+            for description in [true, false] {
+                if description {
+                    asset.snippet = format!("Official {modifier}");
+                } else {
+                    asset.title = web.title.clone();
+                    asset.snippet.clear();
+                }
+                let mut hits = vec![asset.clone(), web.clone()];
+                frontier::order(query, &mut hits);
+                assert_eq!(hits[0].url, web.url, "{modifier} {description}");
+            }
+            asset.score = 0.1;
+            if modifier == "hoaxes" {
+                asset.title = format!("{query} hoax");
+            }
+            let mut hits = vec![asset.clone(), web.clone()];
+            frontier::order(&web.title, &mut hits);
+            assert_eq!(hits[0].url, asset.url, "{modifier}");
         }
     }
 
     #[test]
     fn frontier_matches_credits_once_without_guessing_identity() {
-        let mut work = mk_hit(
-            "Garden",
-            "https://gallery.example/work",
-            "wikimedia",
-            "image",
-        );
+        let mut work = mk_hit("Garden", "https://a.org", "wikimedia", "image");
         work.author = Some("Léa Frost".into());
         work.published_at = Some("1912".into());
         let mut repeated = mk_hit("Frost Frost", "https://art.example/ice", "loc", "image");
