@@ -51,7 +51,9 @@ fn isbn(raw: &str) -> Option<String> {
 pub(crate) fn book(query: &str) -> Option<String> {
     let q = query.trim().to_ascii_lowercase();
     if let Some(raw) = q.strip_prefix("isbn:") {
-        isbn(raw.trim())
+        let raw = raw.trim();
+        // A title can complete a checksum-valid ISBN-13 by coincidence.
+        isbn(raw).filter(|_| !isbn_with_title(raw))
     } else if !q.bytes().all(|b| b.is_ascii_digit() || b == b'x') {
         None
     } else {
@@ -98,6 +100,11 @@ fn isbn_with_title(raw: &str) -> bool {
         let words = rest.chars().any(char::is_alphanumeric);
         if code.len() == 10 {
             short_title = separated && words && isbn(prefix).is_some();
+            // A standalone hyphen explicitly ends the identifier. A hyphen
+            // inside the code (or spaces alone) can still group ISBN digits.
+            if short_title && rest.split_whitespace().next() == Some("-") {
+                return true;
+            }
             if code.ends_with('x') {
                 break;
             }
@@ -247,6 +254,36 @@ mod tests {
             "ISBN: 978 0 306 404 X57",
         ] {
             assert!(source(q).is_err(), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn standalone_separator_preserves_numeric_titles() {
+        // This ISBN-10 is also the prefix of 100 valid ISBN-13s.
+        for n in 0..1000 {
+            let q = format!("ISBN: 9780306404 - {n:03}");
+            assert_eq!(book(&q), None, "{q}");
+            assert!(matches!(source(&q), Ok(None)), "{q}");
+            assert!(matches!(source(&format!("{q} Years")), Ok(None)), "{q}");
+        }
+        for q in [
+            "ISBN: 9780306404 - 100 Years of Solitude",
+            "ISBN: 9780306404 - 101 Dalmatians",
+            "ISBN: 9780306404 - 300 Rise of an Empire",
+            "ISBN: 9780306404 - 451 Fahrenheit",
+            "ISBN: 978-0-306-404\t-\u{2009}153",
+        ] {
+            assert_eq!(
+                plan(&["builtin:frontier".into()], q).unwrap().len(),
+                6,
+                "{q}"
+            );
+        }
+        for q in ["ISBN: 9780306404-153", "ISBN: 9780306404 153"] {
+            assert_eq!(book(q).as_deref(), Some("9780306404153"));
+        }
+        for q in ["ISBN: 9780306404 -", "ISBN: 9780306405 - 100 Years"] {
+            assert!(source(q).is_err(), "{q}");
         }
     }
 

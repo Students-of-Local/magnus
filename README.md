@@ -509,7 +509,7 @@ ms search --sources builtin:frontier --no-cache --json -- "https://doi.org/10.10
 ms search --sources builtin:frontier --no-cache --json -- "ISBN: 978-0-262-03384-8"
 ```
 
-A bare DOI or `doi:` works with letters, digits and `-._()/` in the suffix. Use a contiguous ISBN-10 or ISBN-13, or prefix a spaced number with `ISBN:`. ISBN-10 lookups use the equivalent 978 number. Check the title and publisher too. A catalog can group multiple bindings, and a record does not guarantee a download. For a title search, use words without an identifier prefix.
+A DOI starts with `10.` and 4 to 9 digits, then a slash and 1 to 200 ASCII letters, digits or `-._()/` characters. Complete `.` and `..` path segments are excluded. A bare DOI or `doi:` prefix also works. Use a contiguous ISBN-10 or ISBN-13, or prefix a spaced number with `ISBN:`. ISBN-10 lookups use the equivalent 978 number. After a valid ISBN, a hyphen with spaces on both sides introduces a title. For example, `ISBN: 9780306404 - 101 Dalmatians` runs an ordinary search. Use attached hyphens or spaces alone to group digits. Check the title and publisher too. A catalog can group multiple bindings, and a record does not guarantee a download. For a title search, use words without an identifier prefix.
 
 ## Find a card in an unindexed census reel
 
