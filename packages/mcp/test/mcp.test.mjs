@@ -3006,7 +3006,10 @@ test("pinned local history distinguishes observations, claims and people", async
     "Rose Cottage, Lake Geneva","Dove Cottage, Lake District National Park","Flat Rock, Lane County, Oregon",
     "Downtown East St. Louis, IL","Downtown, East St. Louis, IL","Downtown St. Paul, MN",
     "Grand Island NE","Grand Island, NE","Grand Island NE, U.S.","Federal Way, WA, U.S.",
-    "Elm Grove, West Virginia","Rose Cottage, Street, Somerset",
+    "Elm Grove, West Virginia","Rose Cottage, Street, Somerset","Empire State Building, New York, NY",
+    "Central Park, New York, N.Y.","Central Park, New York, NY","West Point, New York","North Island, New Zealand",
+    "Hyde Park, Sydney, New South Wales, Australia","Building A, University Campus",
+    ...["Bennelong Point","Circular Quay"].map(place=>"Sydney Opera House, "+place+", Sydney, New South Wales, Australia"),
     "Rose Cottage, Lane County, Oregon","Rose Cottage, St. Louis","Rose Cottage, Road Town, BVI",
     ...["New Haven","Hartford","New London"].flatMap(city=>[" CT",", CT"," CT, US",", CT, USA"].map(
       state=>"Rose Cottage, "+city+state)),
@@ -3025,6 +3028,8 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["Elm Meadows","Elm Meadow","Broadway","Avenue of the Americas"].flatMap(street=>
       ["NW","N.W.","North West","North-West","South-West","NE"].flatMap(dir=>
         [" ",", "].flatMap(before=>[" ",", "].map(after=>street+before+dir+after+"New York")))),
+    ...["NW","N.W.","North-West","North West"].flatMap(dir=>["Broadway","Main Place","Elm Meadows"].flatMap(
+      street=>[dir+" "+street+", Portland, OR",dir+", "+street+", Portland, OR",street+" "+dir+", Portland, OR"])),
     "Elm Meadows, N.W., Springfield","Downtown Bay St. Toronto","Downtown Main St. Paul",
     "Downtown East St. Louis Road","Grand Island NE, Springfield",
     "Ten Elm Meadows, Springfield","Ten Elm Springs, Springfield","One Elm, London","Ten, Elm Meadows",
@@ -3033,7 +3038,7 @@ test("pinned local history distinguishes observations, claims and people", async
     "Downing Street London","Ten Elm Cove, Springfield","One Oak Trace, Springfield","Ten Main CT",
     ...["Place","CT","Ct","Way","Court","Grove","Meadows"].flatMap(
       suffix=>["The Cottage Main "+suffix+", Ontario","The Cottage, Main "+suffix+", Springfield"]),
-    ...["Apartment","Flat","Suite","Unit","Apt.","Ste."].flatMap(unit=>["A","AA","PH","Upper"].flatMap(
+    ...["Apartment","Flat","Suite","Unit","Apt.","Ste.","Building","Bldg","Bldg.","Block","House","Tower"].flatMap(unit=>["A","AA","PH","Upper"].flatMap(
       code=>[unit+" "+code+", Main Place, Springfield",unit+" "+code+" Elm Meadows, Ontario"])),
     ...["Pine","Pines","Shore","Shores","Branch","Branches","Isle","Neck","Fork","Meadows"].flatMap(
       suffix=>["The Cottage","Rose Cottage","Flat Upper"].map(unit=>unit+", Elm "+suffix+", Springfield")),

@@ -289,42 +289,33 @@ WORKS = ("Article", "NewsArticle", "BlogPosting", "SocialMediaPosting", "Book",
          "MusicComposition", "Movie", "ScholarlyArticle")
 
 
-# A suffix after a street name is stronger evidence than the same word at
-# the start of a locality. Keep ambiguous full names such as Terrace unless
-# a residential qualifier or compass direction corroborates the address.
+# Ambiguous suffixes like Terrace need a premise or a compass direction.
 STREET_SUFFIX = frozenset("""
     st street rd road av ave avenue dr drive ln lane blvd boulevard ct court
     pkwy parkway hwy highway pl cir cres ter terr mews
 """.split())
 STREET_TERMS = STREET_SUFFIX.union("""
-    place way circle crescent terrace broadway loop close cl walk square sq row
-    trail trl box plaza plz grove grv alley aly path pth route rte expressway expy
-    turnpike tpke arcade arc gardens gdns point pt heights hts commons cmns
-    park pk drv crt bypass byp crossing xing center centre
-    ctr junction jct ridge rdg view vw pass bend bnd wharf quay
-    esplanade mall manor mnr villas village vlg green grn garden gdn
-    orchard orch parade pde motorway mwy fwy freeway spur cove cv trace trce
-    landing lndg vista vis run knoll knl brook brk canyon cyn dale dl harbor hbr
-    summit smt bluff blf valley vly hill hl hollow holw meadow mdw lake lk
-    creek crk spring spg stream strm river riv ford frd field fld forest frst
-    woods wood bridge brg station sta extension ext private pvt common cmn
-    ranch rnch tunnel tunl line strand strip promenade rise pike turn track trak
-    passage psge glen gln glade glde mill ml villa via ramp roadstead
-    pine pne shore shr branch br neck nck fork frk isle island
-    peak bay bayou byu cliff clf inlet port prt estate est
-    mount mountain mtn gap cape cpe dam ferry fry
+    place way circle crescent terrace broadway loop close cl walk square sq row trail trl box plaza plz grove
+    grv alley aly path pth route rte expressway expy turnpike tpke arcade arc gardens gdns point pt heights
+    hts commons cmns park pk drv crt bypass byp crossing xing center centre ctr junction jct ridge rdg view
+    vw pass bend bnd wharf quay esplanade mall manor mnr villas village vlg green grn garden gdn orchard orch
+    parade pde motorway mwy fwy freeway spur cove cv trace trce landing lndg vista vis run knoll knl brook
+    brk canyon cyn dale dl harbor hbr summit smt bluff blf valley vly hill hl hollow holw meadow mdw lake lk
+    creek crk spring spg stream strm river riv ford frd field fld forest frst woods wood bridge brg station
+    sta extension ext private pvt common cmn ranch rnch tunnel tunl line strand strip promenade rise pike
+    turn track trak passage psge glen gln glade glde mill ml villa via ramp roadstead pine pne shore shr
+    branch br neck nck fork frk isle island peak bay bayou byu cliff clf inlet port prt estate est mount
+    mountain mtn gap cape cpe dam ferry fry
 """.split())
 STREET_FORMS = STREET_TERMS.union(
     term + ("es" if term.endswith(("ch", "sh", "x")) else "s") for term in STREET_TERMS
 ).union({"ferries"})
-# A road type can also precede the street name. Don't include landforms
-# (Lake Geneva) or a leading Saint abbreviation (St. Louis).
+# Leading road types exclude landforms (Lake Geneva) and Saint (St. Louis).
 STREET_PREFIX = STREET_SUFFIX.difference({"st"}).union({
     "place", "way", "route", "rte", "circle", "crescent", "terrace",
     "square", "plaza", "alley", "broadway", "expressway", "turnpike", "promenade",
 })
-# With a dwelling in the label, a trailing CT can still mean Court.
-# Only exempt complete locality names in that ambiguous form.
+# With a premise in the label, a trailing CT can still mean Court.
 CT_LOCALITIES = frozenset({
     "new haven", "west haven", "east haven", "north haven", "hartford", "west hartford",
     "east hartford", "stamford", "new london", "bridgeport", "greenwich", "waterbury",
@@ -334,9 +325,7 @@ DIRECTIONS = frozenset("""
     n s e w ne nw se sw north south east west northeast northwest southeast southwest
 """.split())
 UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse".split())
-RESIDENTIAL = frozenset({"cottage", "residence"})
-# In an ambiguous label, prefer withholding the name. Only recognize
-# complete forms, never a prefix that could hide a trailing address.
+PREMISES = frozenset("building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer".split())
 REGION = re.compile(
     r" (?:alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|"
     r"hawaii|idaho|illinois|indiana|iowa|kansas|kentucky|louisiana|maine|maryland|massachusetts|"
@@ -345,9 +334,9 @@ REGION = re.compile(
     r"south carolina|south dakota|tennessee|texas|utah|vermont|virginia|washington|west virginia|"
     r"wisconsin|wyoming|district of columbia|alberta|british columbia|manitoba|new brunswick|"
     r"newfoundland and labrador|northwest territories|nova scotia|nunavut|ontario|prince edward island|"
-    r"quebec|saskatchewan|yukon|suffolk|auckland)(?: state)?$"
+    r"quebec|saskatchewan|yukon|suffolk|auckland|new south wales|south australia|western australia)(?: state)?$"
 )
-COUNTRY = re.compile(r" (?:u ?s(?: ?a)?|united states(?: of america)?|canada|england|u ?k|united kingdom|new zealand)$")
+COUNTRY = re.compile(r" (?:u ?s(?: ?a)?|united states(?: of america)?|canada|england|u ?k|united kingdom|new zealand|australia)$")
 LANDMARK = re.compile(r" (?:national volcanic monument|national monument|national park|state park|historic district)$")
 REGION_CODES = frozenset("""
     AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO
@@ -378,8 +367,7 @@ NUMBER = re.compile(
 
 
 def named_component(tokens, words):
-    # Match the full component, allowing a trailing region code. Keep
-    # ambiguous Saint abbreviations bound to the name on both sides.
+    # Match the full locality, optionally followed by a region and country.
     name = COUNTRY.sub("", " ".join(words))
     end = name.count(" ") + 1
     if end > 2 and tokens[end - 1] in REGION_CODES:
@@ -387,9 +375,9 @@ def named_component(tokens, words):
     else:
         name = REGION.sub("", name)
     name = LANDMARK.sub("", name)
-    # A neighborhood qualifier must still leave a complete locality.
     name = re.sub(r"^(?:downtown|midtown|uptown) ", "", name)
     if name in {
+        "west point", "north island", "south island", "east river", "south lake tahoe",
         "lake district", "lane county", "court house", "road town", "cottage grove", "cottage lake",
         "cottage city", "flat rock", "flat top", "sault ste marie", "ste genevieve", "ste anne",
     }:
@@ -403,8 +391,7 @@ def named_component(tokens, words):
         return (words[0] == "greater" or words[0] in DIRECTIONS) and words[2] in SAINT_NAMES
     if not words or not NUMBER.fullmatch(words[0]):
         return False
-    # A number plus an arbitrary street name is unsafe even when its
-    # suffix is unfamiliar or plural. Accept only bounded geographic forms.
+    # Only bounded geographic forms can begin with a number.
     if words[-1] in GEOGRAPHY and all(NUMBER.fullmatch(w) for w in words[:-1]):
         return True
     if len(words) == 3 and words[1] in ("mile", "miles"):
@@ -415,15 +402,17 @@ def named_component(tokens, words):
     }
 
 
-def last_direction(tokens):
-    # Each part of N.W. is a direction. Exclude trailing qualifiers like U.S. and West Virginia.
+def direction_positions(tokens):
+    # Suppress complete terminal regions, including dotted state codes.
     name = COUNTRY.sub("", " ".join(tokens).lower())
-    words = name.split()
+    words = REGION.sub("", name).split()
+    if len(words) >= 2 and len(words[-2]) == len(words[-1]) == 1:
+        code = "".join(tokens[len(words) - 2:len(words)])
+        if code in REGION_CODES and (code != "NE" or words[-4:-2] == ["grand", "island"]):
+            del words[-2:]
     if words[-3:] == ["grand", "island", "ne"] and tokens[len(words) - 1] == "NE":
-        words.pop()  # Nebraska
-    else:
-        words = REGION.sub("", name).split()
-    return max((i for i, word in enumerate(words) if word in DIRECTIONS), default=-1)
+        words.pop()
+    return {i for i, word in enumerate(words) if word in DIRECTIONS}
 
 
 def place_label(name):
@@ -452,7 +441,7 @@ def place_label(name):
     if [t.lower() for t in flat] in (["apt"], ["apt", "france"]):
         return True
     # A complete locality such as Cottage Grove is neither a dwelling nor a street.
-    direction = last_direction(flat)
+    directions = direction_positions(flat)
     dwelling = street = False
     offset = 0
     for tokens in components:
@@ -464,7 +453,10 @@ def place_label(name):
         # Unit identifiers can be arbitrary words. A named cottage needs street evidence.
         if not UNITS.isdisjoint(words) or any(NUMBER.fullmatch(w) for w in words):
             return False
-        dwelling |= not RESIDENTIAL.isdisjoint(words)
+        # A designator with an identifier differs from a name ending in Building or House.
+        dwelling |= "cottage" in words or "residence" in words or not PREMISES.isdisjoint(words[:-1] or words)
+        # Bind compass words only within this component or across its immediate boundaries.
+        directional = not directions.isdisjoint(range(start - 1, offset + 1))
         for i, word in enumerate(words):
             following = words[i + 1] if i + 1 < len(words) else ""
             if word not in STREET_FORMS:
@@ -480,7 +472,7 @@ def place_label(name):
                 continue
             if not i and word not in STREET_PREFIX:
                 continue
-            if (i and word in STREET_SUFFIX) or direction > start + i:
+            if (i and word in STREET_SUFFIX) or directional:
                 return False
             if i or following or word == "broadway":
                 street = True
