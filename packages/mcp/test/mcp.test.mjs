@@ -3004,6 +3004,9 @@ test("pinned local history distinguishes observations, claims and people", async
     "Flat Top, WV","Flat Rock CT","Cottage Grove, CT","Sault Ste. Marie, Ontario",
     "Dove Cottage, Grasmere, Lake District","Cottage Grove, Lane County, Oregon",
     "Rose Cottage, Lake Geneva","Dove Cottage, Lake District National Park","Flat Rock, Lane County, Oregon",
+    "Downtown East St. Louis, IL","Downtown, East St. Louis, IL","Downtown St. Paul, MN",
+    "Grand Island NE","Grand Island, NE","Grand Island NE, U.S.","Federal Way, WA, U.S.",
+    "Elm Grove, West Virginia","Rose Cottage, Street, Somerset",
     "Rose Cottage, Lane County, Oregon","Rose Cottage, St. Louis","Rose Cottage, Road Town, BVI",
     ...["New Haven","Hartford","New London"].flatMap(city=>[" CT",", CT"," CT, US",", CT, USA"].map(
       state=>"Rose Cottage, "+city+state)),
@@ -3018,6 +3021,11 @@ test("pinned local history distinguishes observations, claims and people", async
     "Avenue of the Americas NW, New York","Elm Meadows, NW, Springfield","Main Meadows South",
     "The Cottage, Avenue of the Americas, New York","The Cottage, Avenue Montaigne, Paris",
     "Rose Cottage, New Haven CT, Springfield","The Cottage, Old Mill CT","Rose Cottage, New Haven Ct",
+    ...["Elm Meadows","Elm Meadow","Broadway","Avenue of the Americas"].flatMap(street=>
+      ["NW","N.W.","North West","North-West","South-West","NE"].flatMap(dir=>
+        [" ",", "].flatMap(before=>[" ",", "].map(after=>street+before+dir+after+"New York")))),
+    "Elm Meadows, N.W., Springfield","Downtown Bay St. Toronto","Downtown Main St. Paul",
+    "Downtown East St. Louis Road","Grand Island NE, Springfield",
     "Ten Elm Meadows, Springfield","Ten Elm Springs, Springfield","One Elm, London","Ten, Elm Meadows",
     "Ten Elm Mdws","Ten Elm Spgs","One World Trade Center Road","One Tree Hill Rd","Seven Mile Bridge Drive",
     "Bay St. Louis Street","One Bay St. Louis","Main St. Paul","Bay St. Louis Apt B",

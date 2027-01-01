@@ -387,12 +387,17 @@ def named_component(tokens, words):
     else:
         name = REGION.sub("", name)
     name = LANDMARK.sub("", name)
+    # Strip only a neighborhood qualifier, then require the rest to match
+    # a complete locality. An arbitrary street before "St." is still unsafe.
+    name = re.sub(r"^(?:downtown|midtown|uptown) ", "", name)
     if name in {
         "lake district", "lane county", "court house", "road town", "cottage grove", "cottage lake",
         "cottage city", "flat rock", "flat top", "sault ste marie", "ste genevieve", "ste anne",
     }:
         return True
     words = name.split()
+    if len(words) == 2 and words[0] == "st" and words[1] in SAINT_NAMES:
+        return True
     if len(words) == 3 and words[1] == "st":
         if f"{words[0]}-{words[2]}" in SAINT_PLACES:
             return True
@@ -409,6 +414,19 @@ def named_component(tokens, words):
         "one tree hill", "two medicine lake", "one world trade center",
         "one world trade centre", "one canada square",
     }
+
+
+def last_direction(tokens):
+    # Dots, hyphens, commas and spaces all delimit words. Each part of
+    # N.W. or North-West is itself a direction. Ignore only complete
+    # trailing geographic qualifiers, so U.S. cannot supply a false South.
+    name = COUNTRY.sub("", " ".join(tokens).lower())
+    words = REGION.sub("", name).split()
+    # NE is also Nebraska. Only discount it after a known locality,
+    # never in the middle of a street followed by another city.
+    if words[-3:] == ["grand", "island", "ne"] and tokens[len(words) - 1] == "NE" and name.endswith(" ne"):
+        words.pop()
+    return max((i for i, word in enumerate(words) if word in DIRECTIONS), default=-1)
 
 
 def place_label(name):
@@ -433,12 +451,17 @@ def place_label(name):
     if POSTAL.search(folded):
         return False
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
-    if [t.lower() for part in components for t in part] in (["apt"], ["apt", "france"]):
+    flat = [t for part in components for t in part]
+    if [t.lower() for t in flat] in (["apt"], ["apt", "france"]):
         return True
     # Classify each component first. A locality such as Cottage Grove
     # contributes neither a dwelling nor a street to its neighbors.
+    direction = last_direction(flat)
     dwelling = street = False
-    for index, tokens in enumerate(components):
+    offset = 0
+    for tokens in components:
+        start = offset
+        offset += len(tokens)
         words = [t.lower() for t in tokens]
         if named_component(tokens, words):
             continue
@@ -453,7 +476,7 @@ def place_label(name):
             if word not in STREET_FORMS:
                 continue
             if tokens[i] == "CT":
-                tail = words[i + 1:] + [w.lower() for part in components[index + 1:] for w in part]
+                tail = [w.lower() for w in flat[start + i + 1:]]
                 if tail and not COUNTRY.fullmatch(" " + " ".join(tail)):
                     return False
                 if i and " ".join(words[:i]) not in CT_LOCALITIES:
@@ -461,21 +484,12 @@ def place_label(name):
                 continue
             if word == "st" and i and words[i - 1] == "of" and following in SAINT_NAMES:
                 continue
-            if not i:
-                if word == "broadway" or (following and word in STREET_PREFIX):
-                    if following in DIRECTIONS or words[-1] in DIRECTIONS:
-                        return False
-                    street = True
+            if not i and word not in STREET_PREFIX:
                 continue
-            street = True
-            if following in DIRECTIONS:
+            if (i and word in STREET_SUFFIX) or direction > start + i:
                 return False
-            if not following and index + 1 < len(components):
-                qualifier = components[index + 1]
-                if len(qualifier) == 1 and qualifier[0].lower() in DIRECTIONS and qualifier[0] not in REGION_CODES:
-                    return False
-            if word in STREET_SUFFIX:
-                return False
+            if i or following or word == "broadway":
+                street = True
     return not (dwelling and street)
 
 
