@@ -387,8 +387,7 @@ def named_component(tokens, words):
     else:
         name = REGION.sub("", name)
     name = LANDMARK.sub("", name)
-    # Strip only a neighborhood qualifier, then require the rest to match
-    # a complete locality. An arbitrary street before "St." is still unsafe.
+    # A neighborhood qualifier must still leave a complete locality.
     name = re.sub(r"^(?:downtown|midtown|uptown) ", "", name)
     if name in {
         "lake district", "lane county", "court house", "road town", "cottage grove", "cottage lake",
@@ -417,15 +416,13 @@ def named_component(tokens, words):
 
 
 def last_direction(tokens):
-    # Dots, hyphens, commas and spaces all delimit words. Each part of
-    # N.W. or North-West is itself a direction. Ignore only complete
-    # trailing geographic qualifiers, so U.S. cannot supply a false South.
+    # Each part of N.W. is a direction. Exclude trailing qualifiers like U.S. and West Virginia.
     name = COUNTRY.sub("", " ".join(tokens).lower())
-    words = REGION.sub("", name).split()
-    # NE is also Nebraska. Only discount it after a known locality,
-    # never in the middle of a street followed by another city.
-    if words[-3:] == ["grand", "island", "ne"] and tokens[len(words) - 1] == "NE" and name.endswith(" ne"):
-        words.pop()
+    words = name.split()
+    if words[-3:] == ["grand", "island", "ne"] and tokens[len(words) - 1] == "NE":
+        words.pop()  # Nebraska
+    else:
+        words = REGION.sub("", name).split()
     return max((i for i, word in enumerate(words) if word in DIRECTIONS), default=-1)
 
 
@@ -442,8 +439,6 @@ def place_label(name):
             attached = False
         elif not (attached and unicodedata.category(c) in ("Mn", "Mc")):
             return False
-    if not any(c.isalpha() for c in text):
-        return False
     # Compare on a folded copy so accents and full-width spellings cannot
     # split street tokens. The JSON pointer still refers to the input text.
     folded = "".join(c for c in unicodedata.normalize("NFKD", text)
@@ -454,8 +449,7 @@ def place_label(name):
     flat = [t for part in components for t in part]
     if [t.lower() for t in flat] in (["apt"], ["apt", "france"]):
         return True
-    # Classify each component first. A locality such as Cottage Grove
-    # contributes neither a dwelling nor a street to its neighbors.
+    # A complete locality such as Cottage Grove is neither a dwelling nor a street.
     direction = last_direction(flat)
     dwelling = street = False
     offset = 0
@@ -465,12 +459,10 @@ def place_label(name):
         words = [t.lower() for t in tokens]
         if named_component(tokens, words):
             continue
-        # Unit identifiers can be arbitrary words, even without a known
-        # street suffix. A named cottage needs separate street evidence.
+        # Unit identifiers can be arbitrary words. A named cottage needs street evidence.
         if not UNITS.isdisjoint(words) or any(NUMBER.fullmatch(w) for w in words):
             return False
-        if not RESIDENTIAL.isdisjoint(words):
-            dwelling = True
+        dwelling |= not RESIDENTIAL.isdisjoint(words)
         for i, word in enumerate(words):
             following = words[i + 1] if i + 1 < len(words) else ""
             if word not in STREET_FORMS:
