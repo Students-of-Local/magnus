@@ -311,8 +311,7 @@ CT_LOCALITIES = frozenset(("new haven|west haven|east haven|north haven|hartford
 DIRECTIONS = frozenset("n s e w ne nw se sw north south east west northeast northwest southeast southwest".split())
 UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse".split())
 APARTMENTS = frozenset("wohnung wohnungseinheit whg woning apartamento appartamento appartement appt piso apartman квартира кв".split())
-HOUSE_UNITS = frozenset("дом д корпус корп строение стр владение вл подъезд офис помещение пом этаж литер литера участок уч".split())
-NUMBERED_UNITS = APARTMENTS | HOUSE_UNITS
+NUMBERED_UNITS = APARTMENTS.union("дом д корпус корп строение стр владение вл подъезд офис помещение пом этаж литер литера участок уч".split())
 PREMISES = NUMBERED_UNITS.union("""building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer cottage residence haus gebaude gebaeude bau
     geb blok gebouw huis gebouwdeel batiment bat immeuble maison edificio edif palazzo palazzina fabbricato stabile scala casa bloco
     bloque torre pavilhao predio hus byggnad bygg bygning talo dom budova bina hauser
@@ -423,20 +422,18 @@ def place_label(name):
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
     flat = [t for part in components for t in part]
     directions, area = direction_context(flat)
-    if not NUMBERED_UNITS.isdisjoint(area) and any(map(HOUSE_NUMBER.fullmatch, area)):
-        return False
-    # A house or building code need not be numeric or include a street type.
-    if not HOUSE_UNITS.isdisjoint(area):
-        if not NUMBERED_UNITS.isdisjoint(area[1:]) or not re.fullmatch(r"дом (?:книги|культуры|музыки|искусств|кино|ученых|художника|литераторов|архитектора)(?: [а-я]{3,})*", " ".join(area)):
-            return False
     if not APARTMENTS.isdisjoint(area):
         return len(flat) == 1 or (list(map(len, components)) == [1, 1] and area[0] in APARTMENTS and flat[1].casefold() in {"berlin", "paris", "madrid", "roma", "lisboa", "amsterdam", "москва"})
+    # House and building codes need no street or number. Only keep named cultural institutions.
+    if not NUMBERED_UNITS.isdisjoint(area):
+        if not NUMBERED_UNITS.isdisjoint(area[1:]) or any(map(HOUSE_NUMBER.fullmatch, area)) or not re.fullmatch(
+                r"дом (?:книги|культуры|музыки|искусств|кино|ученых|художника|литераторов|архитектора)(?: [а-я]{3,})*", " ".join(area)):
+            return False
     if len(area) >= 3 and area[:2] == ["city", "hall"] and area[2] in {"park", "plaza", "square", "gardens", "green"}:
         # Validate the entire qualifier so an appended premise cannot hide behind a landmark.
         return not area[3:] or bool(re.fullmatch(r"(?:(?:(?:lower |upper |midtown )?manhattan )?(?:new york(?: city)?|city of new york|n ?y ?c)|"
             r"(?:lower |upper |midtown )?manhattan)(?: n ?y| new york(?: state)?)?|(?:downtown )?boston(?: m ?a| massachusetts)?|london", " ".join(area[3:])))
-    if re.fullmatch(r"apt(?: france)?|halle marktplatz|"
-                    r"(?:royal albert hall kensington gardens|buckingham palace st james park)(?: london)?", " ".join(area)):
+    if re.fullmatch(r"apt(?: france)?|halle marktplatz|(?:royal albert hall kensington gardens|buckingham palace st james park)(?: london)?", " ".join(area)):
         return True
     candidates, borders, offset = [], set(), 0
     for tokens in components:
