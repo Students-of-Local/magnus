@@ -300,8 +300,15 @@ fn windows_provenance_keeps_large_source_off_argv_and_reads_stdin() {
          print(sys.argv[1], sys.stdin.read())",
         "x".repeat(35_000)
     );
-    let mut cmd = Command::new("python3");
+    let runtime = std::env::var_os("LSS_LOCAL_PYTHON").unwrap_or_else(|| "python3".into());
+    let mut cmd = Command::new(&runtime);
     let program = windows_program(&mut cmd, &Tool::Provenance, &source);
+    let mut control = Command::new(&runtime);
+    assert_eq!(windows_program(&mut control, &Tool::Audit, &source), source);
+    assert_eq!(
+        windows_program(&mut control, &Tool::Evidence, &source),
+        program
+    );
     assert!(program.len() < 256);
     let mut child = cmd
         .args(["-I", "-c", START, program, "provenance", "--history"])
