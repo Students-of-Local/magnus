@@ -3004,10 +3004,10 @@ test("pinned local history distinguishes observations, claims and people", async
     "Flat Top, WV","Flat Rock CT","Cottage Grove, CT","Sault Ste. Marie, Ontario",
     "Dove Cottage, Grasmere, Lake District","Cottage Grove, Lane County, Oregon",
     "Rose Cottage, Lake Geneva","Dove Cottage, Lake District National Park","Flat Rock, Lane County, Oregon",
-    "Howard Park, South Bend, IN","Potawatomi Park, South Bend, Indiana","Memorial Park, North Bay, Ontario",
-    "Memorial Park East St. Louis IL","Memorial Park Thousand Oaks CA","Rose House, Grand Island, NE",
-    "Rose Lodge, Grand Island NE","Tower Bridge London","Memorial Park, East St. Louis, IL","Memorial Park, Thousand Oaks, CA",
-    "Howard Park South Bend IN","Howard Park South Bend, IN","Memorial Park North Bay Ontario","Memorial Park North Bay, Ontario",
+    "Clara-Zetkin-Park, Leipzig","Hauptstraße, Leipzig","Rose House, Grand Island, NE","Rose Lodge, Grand Island NE","Tower Bridge London",
+    ...["Memorial Park, St. Louis, MO","Memorial Park, East St. Louis, IL","Memorial Park, Thousand Oaks, CA",
+      "Howard Park, South Bend, IN","Potawatomi Park, South Bend, Indiana","Memorial Park, North Bay, Ontario"
+    ].flatMap(label=>[label,label.replace(", "," "),label.replaceAll(", "," ")]),
     "Rose House, Federal Way, WA","Rose Lodge, College Place, WA","Metropolitan Opera House, Lincoln Center, New York",
     "東京","東京都新宿区西新宿","六本木","八王子市","Lindenweg, Berlin","Via Roma, Roma","Haus A, Berlin",
     "Hauptstraße, Berlin","Rose House, Rome","Rose Lodge, Berlin","Rose House, Lake District",
@@ -3015,8 +3015,8 @@ test("pinned local history distinguishes observations, claims and people", async
     "King’s Park, Perth","Tower Bridge, London","Kruger National Park, South Africa","Elizabeth Park, West Hartford, CT",
     "South Bend, IN","North Bay, Ontario","East Meadow, NY","Thousand Oaks C.A.","East St. Louis I.L.","West Hartford C.T.",
     "Downtown East St. Louis, IL","Downtown, East St. Louis, IL","Downtown St. Paul, MN",
-    "Grand Island NE","Grand Island, NE","Grand Island NE, U.S.","Federal Way, WA, U.S.",
-    "Elm Grove, West Virginia","Rose Cottage, Street, Somerset","Empire State Building, New York, NY",
+    "Grand Island NE","Grand Island, NE","Grand Island NE, U.S.","Federal Way, WA, U.S.","Elm Grove, West Virginia",
+    "Rose Cottage, Street, Somerset","Empire State Building, New York, NY",
     "Central Park, New York, N.Y.","Central Park, New York, NY","West Point, New York","North Island, New Zealand",
     "Hyde Park, Sydney, New South Wales, Australia","Building A, University Campus",
     ...["Bennelong Point","Circular Quay"].map(place=>"Sydney Opera House, "+place+", Sydney, New South Wales, Australia"),
@@ -3041,7 +3041,10 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["NW","N.W.","North-West","North West"].flatMap(dir=>["Broadway","Main Place","Elm Meadows"].flatMap(
       street=>[dir+" "+street+", Portland, OR",dir+", "+street+", Portland, OR",street+" "+dir+", Portland, OR"])),
     "Hauptstraße zwölf, Berlin","Hauptstraße zehn, Berlin","Via Roma dieci, Roma","東京都新宿区西新宿二ノ八ノ一",
-    ...["College Place","Federal Way"].flatMap(place=>["NW ","NW, "].map(dir=>"Building A, "+dir+place+", Portland, OR")),
+    ...["College Place","Federal Way"].flatMap(place=>["Building A, "+place+" NE USA",
+      ...["NW ","NW, ","NW Old ","NW, Old "].map(dir=>"Building A, "+dir+place+", Portland, OR")]),
+    ...["einhundert","einhunderteins","einhundertzwölf"].map(n=>"Hauptstraße "+n+", Berlin"),
+    ...["cento","centouno","centoventi"].map(n=>"Via Roma "+n+", Roma"),
     "東京都新宿区西新宿二丁目八番一号","東京都新宿区西新宿二の八の一","臺北市中正區中山南路一號","Edificio A, Via Roma, Roma",
     ...["Hauptstraße","Lindenweg"].flatMap(road=>[road+" NW, Berlin","NW "+road+", Berlin"]),
     ...["Building A","The Cottage","Tower A","Rose House","Rose Lodge","Gebäude A","Haus A","Edificio A"].flatMap(premise=>
@@ -3073,10 +3076,9 @@ test("pinned local history distinguishes observations, claims and people", async
     "One Main St Springfield","Ｏｎｅ Main Way","\u0301Orphan","A \u0301B","Main St NW, Washington, DC","The Cottage, Main St. West, Toronto",
     "The Cottage, Main St W, Hamilton, ON","Main St. N.E.","Main St.W","One Infinite Loop","Broadway Ct","Market St., Springfield",
     "Twenty-One Broadway","The Cottage, Two Old Mill","One Main Street, Springfield",address];
-  const fields = ["locationCreated","contentLocation","spatialCoverage"];
   const labels = [...excluded,...localities].flatMap(name=>[name,{"@type":"Place",name}]);
   // Keep each synchronous input below 128 KiB while checking every label against every field.
-  for (const field of fields) {
+  for (const field of ["locationCreated","contentLocation","spatialCoverage"]) {
     const example = obs(first.seen,{"@type":"Painting",[field]:labels});
     const checked = run(lines([example])).pages[url][0].claims[0];
     const prefix = checked.pointer+"/"+field+"/";
@@ -3117,15 +3119,13 @@ test("pinned local history distinguishes observations, claims and people", async
   const root = graph+"0";
   assert.deepEqual(run(lines([ordered])).profiles[id].map(e=>[e.role,e.claim_pointer,e.pointer]),[
     ["director",root,root+"/director"],
-    ["editor",root+"/@graph/0",root+"/@graph/0/editor"],
-    ["author",root+"/@graph/0",root+"/@graph/0/author"],
+    ...["editor","author"].map(role=>[role,root+"/@graph/0",root+"/@graph/0/"+role]),
     ["creator",root,root+"/creator/0"],["creator",root,root+"/creator/1/1"],
     ["artist",root,root+"/artist"]
   ]);
   const [earlier,later] = credits.pages[url];
-  assert.equal(earlier.claims[0].datePublished,"2019-01-02");
+  assert.deepEqual([earlier.claims[0].datePublished,earlier.claims[0].contentLocation[0].name],["2019-01-02","Berlin"]);
   assert.deepEqual(earlier.claims[1].type,types);
-  assert.equal(earlier.claims[0].contentLocation[0].name,"Berlin");
   const painting = later.claims[0];
   assert.equal(painting.dateCreated,"1911");
   const claimAt = (name,path)=>({name,pointer:graph+"0/"+path});
