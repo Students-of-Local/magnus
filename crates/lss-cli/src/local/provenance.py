@@ -289,7 +289,8 @@ WORKS = tuple("""Article NewsArticle BlogPosting SocialMediaPosting Book Creativ
 
 # Ambiguous suffixes like Terrace need a premise or a compass direction.
 STREET_SUFFIX = frozenset("st street rd road av ave avenue dr drive ln lane blvd boulevard ct court pkwy parkway hwy highway pl cir cres ter terr mews".split())
-ROAD_TYPES = frozenset("strasse straße weg gasse platz via viale piazza vicolo corso strada rue calle rua avenida travessa camino paseo chemin quai".split())
+ROAD_TYPES = frozenset("""strasse straße weg gasse platz via viale piazza vicolo corso strada rue calle rua avenida travessa camino paseo chemin quai
+    улица ул бульвар бул б проспект просп пр переулок пер шоссе ш набережная наб площадь пл проезд проулок тракт аллея тупик линия""".split())
 NORDIC_ROADS = tuple("gatan gata vagen vag veien vei veg vegen vej gade gaden gate gaten".split())
 ROAD_ENDINGS = NORDIC_ROADS + tuple("strasse str weg gasse platz allee damm steig chaussee straat laan plein gracht steeg straatje kuja tie katu".split())
 STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """place way circle crescent terrace broadway loop close cl walk square sq row trail trl box plaza plz
@@ -311,8 +312,9 @@ DIRECTIONS = frozenset("n s e w ne nw se sw north south east west northeast nort
 UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse".split())
 PREMISES = frozenset("""building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer cottage residence haus gebaude gebaeude bau
     wohnung geb blok gebouw huis gebouwdeel woning batiment bat immeuble maison edificio edif palazzo palazzina fabbricato stabile scala casa bloco
-    bloque torre pavilhao predio apartamento appartamento appartement piso hus byggnad bygg bygning talo dom budova дом корпус строение bina hauser
-    warehouse palace depot bloc wohnhaus bauteil blokki apartman kat pavilion paviljon pavillon batiments immeubles""".split())
+    bloque torre pavilhao predio apartamento appartamento appartement piso hus byggnad bygg bygning talo dom budova дом д корпус корп строение стр квартира кв владение вл подъезд офис bina hauser
+    warehouse palace depot bloc wohnhaus bauteil blokki apartman kat pavilion paviljon pavillon batiments immeubles
+    hall halle atelier pabellon sala salle annexe paviljoen""".split())
 REGION = re.compile(r" (?:alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|idaho|illinois|indiana|iowa|"
     r"kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|missouri|montana|nebraska|nevada|new hampshire|new jersey|"
     r"new mexico|new york|north carolina|north dakota|ohio|oklahoma|oregon|pennsylvania|rhode island|south carolina|south dakota|tennessee|texas|utah|"
@@ -341,19 +343,21 @@ POSTAL = re.compile(r"^(?=.*\b(?:rural|r ?r|r ?f ?d|h ?c|highway contract|route|
                     rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之] *{CJK_NUMBER})", re.I)
 QUALIFIER = re.compile(r"\b(?:(?:north|south|east|west) (?:point|island|river|bend|meadow|bay|fork|shore|lake|hills?|village|heights|valley|harbou?r|beach|end|side)"
                        r"(?: park| gardens| bridge| reserve| preserve| waterfront)?|south lake tahoe|federal way|college place|mountlake terrace|"
-                       r"lincoln center|grand island|circular quay|bennelong point|covent garden|tower bridge(?: london)?|lake district|^lane county|"
+                       r"hall (?:park|plaza|square|gardens|green)|kensington gardens|lincoln center|grand island|circular quay|bennelong point|covent garden|tower bridge(?: london)?|lake district|^lane county|"
                        r"^(?:court house|road town|cottage (?:grove|lake|city)|flat (?:rock|top)|sault ste marie|ste (?:genevieve|anne)))$")
 # Match whole number words, including inflections and compound hundreds.
 DE = r"(?:ein|zwei|drei|vier|fue?nf|sechs|sieben|acht|neun)"
 DE_LOW = rf"(?:{DE}|eins|eine|elf|zwoe?lf|(?:{DE}|sech|sieb)?zehn|(?:{DE}und)?(?:zwanzig|dreissig|(?:vier|fue?nf|sech|sieb|acht|neun)zig))"
 IT = r"(?:uno|due|tre|quattro|cinque|sei|sette|otto|nove)"
 HOUSE_NUMBER = re.compile(
+    r"ноль|один|одна|дв[ае]|три|четыре|пять|шесть|семь|восемь|девять|десять|(?:один|две|три|четыр|пят|шест|сем|восем|девят)надцать|"
+    r"двадцать|тридцать|сорок|(?:пять|шесть|семь|восемь)десят|девяносто|сто|двести|триста|четыреста|(?:пять|шесть|семь|восемь|девять)сот|"
     rf"null?|noll|nolla|(?=.)(?:{DE_LOW}?tausend)?(?:{DE_LOW}?hundert(?:und)?)?{DE_LOW}?|"
     rf"(?=.)(?:mille|{IT}mila)?(?:{IT}?cento?)?(?:(?:venti?|trenta?|quaranta?|cinquanta?|sessanta?|settanta?|ottanta?|novanta?){IT}?|"
     rf"{IT}|dieci|undici|dodici|tredici|quattordici|quindici|sedici|diciassette|diciotto|diciannove)?|"
-    r"un[ae]?|septante|huitante|octante|nonante|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|treize|quatorze|quinze|seize|vingts?|trente|quarante|cinquante|soixante|"
+    r"un[ae]?|septante|huitante|octante|nonante|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|treize|seize|vingts?|trente|quarante|cinquante|soixante|"
     r"uma?|duas|dois|dos|tres|cuatro|quatro|cinco|seis|siete|sete|ocho|oito|nueve|diez|dez|once|doce|doze|trece|catorce|"
-    r"quince|treze|catorze|dezoito|dez[ae](?:sseis|ssete|nove)|dieci(?:seis|siete|ocho|nueve)|veint[ei](?:un[oa]?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)?|"
+    r"quince|treze|catorze|quatorze|quinze|dezoito|dez[ae](?:sseis|ssete|nove)|dieci(?:seis|siete|ocho|nueve)|veint[ei](?:un[oa]?|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)?|"
     r"ciento|(?:dos|tres|cuatro|seis|sete|ocho|nove)cient[oa]s|quinient[oa]s|duzent[oa]s|trezent[oa]s|(?:quatro|seis|sete|oito|nove)cent[oa]s|quinhent[oa]s|"
     r"vinte|trinta|treinta|cuarenta|cincuenta|sesenta|setenta|ochenta|noventa|quarenta|cinquenta|sessenta|oitenta|cien|cem|mil|"
     r"(?:(?:een|twee|drie|vier|vijf|zes|zeven|acht|negen)(?:en|honderd)?|honderd|tien|elf|twaalf|dertien|veertien|"
@@ -417,7 +421,7 @@ def place_label(name):
         return False
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
     flat = [t for part in components for t in part]
-    if [t.lower() for t in flat] in (["apt"], ["apt", "france"]):
+    if [t.lower() for t in flat] in (["apt"], ["apt", "france"], ["halle", "marktplatz"]):
         return True
     directions, area = direction_context(flat)
     candidates, borders, offset = [], set(), 0
@@ -446,15 +450,6 @@ def place_label(name):
     opera_sites = set(re.findall(r"\b(\w+) opera house\b", " ".join(area)))
     # Look for identifiers before punctuation splitting so French elisions remain attached.
     dwelling = bool(re.search(r"\b[a-z]{3,}[ -]+[a-z]\b(?!['’.]\w)", folded, re.I))
-    # Even regional codes like DE can identify a hall when paired with a street.
-    for match in re.finditer(r"\b(?:halle?|atelier|pabellon|sala|salle|annexe|paviljoen)([ .,-]+)(\w+)\b(?!['’]\w)", folded, re.I):
-        sep, code = match.groups()
-        # Allow "Halle, Marktplatz" and "Royal Albert Hall, Kensington Gardens".
-        if "," in sep and len(code) > 3:
-            venue = folded[:match.start()].rsplit(",", 1)[-1].strip()
-            if code.casefold().endswith(ROAD_ENDINGS) or (venue and code.istitle() and re.match(r" +[A-Z][a-z]", folded[match.end():])):
-                continue
-        dwelling = True
     dwelling |= any(c not in REGION_CODES for c in re.findall(r"(?:^|, *)[A-Z][a-z]{2,} +([A-Z]{2,})(?= *, *\w)", folded))
     street = venue_road = False
     for start, offset, tokens, words in candidates:
