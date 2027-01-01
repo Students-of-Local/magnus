@@ -283,13 +283,14 @@ def profile(node):
     return None
 
 
+CREDIT_ROLES = frozenset("author editor maintainer publisher copyrightHolder artist creator composer director".split())
 WORKS = tuple("""Article NewsArticle BlogPosting SocialMediaPosting Book CreativeWork VisualArtwork Painting Sculpture
     Photograph ImageObject VideoObject AudioObject MusicRecording MusicComposition Movie ScholarlyArticle""".split())
 
 # Ambiguous suffixes like Terrace need a premise or a compass direction.
 STREET_SUFFIX = frozenset("""st street rd road av ave avenue dr drive ln lane blvd boulevard ct court pkwy parkway hwy highway pl
     cir cres ter terr mews""".split())
-ROAD_TYPES = frozenset("strasse straße weg gasse platz via viale piazza vicolo corso strada rua avenida travessa camino paseo chemin quai".split())
+ROAD_TYPES = frozenset("strasse straße weg gasse platz via viale piazza vicolo corso strada rue calle rua avenida travessa camino paseo chemin quai".split())
 NORDIC_ROADS = tuple("gatan gata vagen vag veien vei veg vegen vej gade gaden gate gaten".split())
 ROAD_ENDINGS = NORDIC_ROADS + tuple("strasse str weg gasse platz allee damm steig chaussee straat laan plein gracht steeg straatje kuja tie katu".split())
 STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """place way circle crescent terrace broadway loop close cl walk square sq row trail trl box plaza plz
@@ -312,7 +313,7 @@ UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse".sp
 PREMISES = frozenset("""building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer cottage residence haus gebaude gebaeude bau
     wohnung geb blok gebouw huis gebouwdeel woning batiment bat immeuble maison edificio edif palazzo palazzina fabbricato stabile scala casa bloco
     bloque torre pavilhao predio apartamento appartamento appartement piso hus byggnad bygg bygning talo dom budova дом корпус строение bina hauser
-    wohnhaus bauteil blokki apartman kat pavilion paviljon pavillon batiments immeubles""".split())
+    warehouse palace depot bloc wohnhaus bauteil blokki apartman kat pavilion paviljon pavillon batiments immeubles""".split())
 REGION = re.compile(r" (?:alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|idaho|illinois|indiana|iowa|"
     r"kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|missouri|montana|nebraska|nevada|new hampshire|new jersey|"
     r"new mexico|new york|north carolina|north dakota|ohio|oklahoma|oregon|pennsylvania|rhode island|south carolina|south dakota|tennessee|texas|utah|"
@@ -334,7 +335,7 @@ GEOGRAPHY = frozenset("""rivers hills oaks lakes forks springs bridges falls isl
     dials mountains valleys beaches rocks cliffs wells canyons ponds parks trees meadows creeks bays""".split())
 CJK_NUMBER = "[〇零一二三四五六七八九十百千万萬壱壹弐贰貳参參叁肆伍陸陆柒捌玖拾佰仟廿卅两兩]"
 POSTAL = re.compile(r"^(?=.*\b(?:rural|r ?r|r ?f ?d|h ?c|highway contract|route|rte?|r ?d|hcr)\b).*\b(?:box(?:es)?|bx|drawer|bag|bin)\b|"
-                    r"\b(?:rue|calle|avenida|(?:(?:(?:[a-z] ?)?p ?o|post(?:al)?(?: ?office)?|locked|private)(?: ?mail)?|mail|letter) ?(?:box(?:es)?|bx|drawer|bag|bin)|"
+                    r"\b(?:(?:(?:(?:[a-z] ?)?p ?o|post(?:al)?(?: ?office)?|locked|private)(?: ?mail)?|mail|letter) ?(?:box(?:es)?|bx|drawer|bag|bin)|"
                     r"p ?[om] ?b|parcel ?locker|lock ?box|general delivery|mail ?stop|poste ?restante|post ?(?:fach|bus|boks|ilokero|lagernd)|"
                     r"boite ?(?:postale|aux lettres)|casella ?postale|apartado|caixa ?postal|case ?postale)\b|私書箱|邮政信箱|郵政信箱|"
                     rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之] *{CJK_NUMBER})", re.I)
@@ -433,7 +434,8 @@ def place_label(name):
                 continue
             j, tail = start + i, area[start + i + 2:]
             state = len(tail) == 1 and flat[j + 2] in REGION_CODES and tail != ["ct"] or REGION.fullmatch(" " + " ".join(tail))
-            if LANDMARK.search(landmark) or landmark == word + " park" or (j and state and words[i + 1] not in DIRECTIONS and words[i + 1] not in STREET_FORMS):
+            park = not i and words[1] == "park" and STREET_FORMS.isdisjoint(words[2:])
+            if park or LANDMARK.search(landmark) or (j and state and words[i + 1] not in DIRECTIONS and words[i + 1] not in STREET_FORMS):
                 directions.discard(j)
         if count < len(words):
             # Only the initial compass word belongs to the matched locality.
@@ -441,24 +443,23 @@ def place_label(name):
             directions.discard(start + count)
         candidates.append((start, start + count, tokens[:count], words[:count]))
     nordic = any(t.lower().endswith(NORDIC_ROADS) for t in flat)
-    # A second premise anywhere invalidates the venue exception, even if it follows the landmark.
+    # Count a shared venue landmark as a street only when a separate premise occurs anywhere.
     opera_sites = set(re.findall(r"\b(\w+) opera house\b", sites := " ".join(area)))
-    if opera_sites and any(w in PREMISES or HOUSE_NUMBER.fullmatch(w) for w in re.sub(r"\bopera house\b", "", sites).split()):
-        opera_sites.clear()
-    dwelling = street = False
+    dwelling = bool(re.search(r"\b[a-z]{3,} [a-z]\b", sites))
+    street = venue_road = False
     for start, offset, tokens, words in candidates:
         if not UNITS.isdisjoint(words) or not NUMBERS.isdisjoint(words):
             return False
         compounds = {i for i, w in enumerate(words) if w.casefold().endswith(ROAD_ENDINGS)}
         roads = compounds.union(i for i, w in enumerate(words) if w in STREET_FORMS)
         # Disambiguate Nordic words and interior Portuguese and French connectors before counting house numbers.
-        dwelling |= not PREMISES.isdisjoint(words) or bool(re.fullmatch(r"[a-z]{3,} [a-z]", " ".join(words)))
         for j, word in enumerate(words):
             if word in {"fire", "et", "to", "og"} and not nordic:
                 continue
-            if 0 < j < len(words) - 1 and ((word == "dos" and words[j - 1] in {"rua", "travessa"}) or
+            if 0 < j < len(words) - 1 and ((word == "dos" and words[j - 1] in {"rua", "travessa", "avenida"}) or
                                           (word == "en" and j - 1 not in roads and j + 1 not in roads)):
                 continue
+            dwelling |= word in PREMISES and not (word == "house" and j and words[j - 1] == "opera" and opera_sites)
             dwelling |= bool(HOUSE_NUMBER.fullmatch(word.casefold()))
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
         for i in roads:
@@ -473,6 +474,7 @@ def place_label(name):
                 k = i - (word == "bridge")
                 if (k and words[k - 1] in opera_sites and words[k] in {"harbor", "harbour", "bay", "river"} or
                         word in {"quay", "point", "garden", "center"} and QUALIFIER.fullmatch(" ".join(words[i - 1:i + 1]))):
+                    venue_road = True
                     continue
             if (word == "st" and i and words[i - 1] == "of" and following in SAINT_NAMES) or (
                     not i and i not in compounds and word not in STREET_PREFIX):
@@ -480,23 +482,19 @@ def place_label(name):
             if (i and word in STREET_SUFFIX) or directional:
                 return False
             street |= bool(i in compounds or i or following or word == "broadway")
-    return bool(flat) and borders.isdisjoint(directions) and not (dwelling and street)
+    return bool(flat) and borders.isdisjoint(directions) and not (street and (dwelling or opera_sites) or venue_road and dwelling)
 
 
 def work_places(node, claim, pointer):
     for field in ("locationCreated", "contentLocation", "spatialCoverage"):
         for item, path in items(node.get(field), pointer + "/" + field):
             if isinstance(item, dict):
-                types = kinds(item)
-                if "Place" not in types or "Person" in types or "PostalAddress" in types:
+                if "Place" not in (types := kinds(item)) or "Person" in types or "PostalAddress" in types:
                     continue
                 item, path = item.get("name"), path + "/name"
             for name, source in items(item, path):
                 if place_label(name):
                     append_claim(claim, field, dict(name=name, pointer=source))
-
-
-CREDIT_ROLES = frozenset("author editor maintainer publisher copyrightHolder artist creator composer director".split())
 
 
 def claims(value, path, inherited, record, profiles):

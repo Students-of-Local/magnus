@@ -2980,7 +2980,7 @@ test("pinned local history distinguishes observations, claims and people", async
   assert.equal(result.profiles[id][0].pointer,"/page/json_ld/0/@graph/0/author/0");
   const address = "Flat Two, Ten Downing Mews, London";
   const localities = ["East Village, New York","West Village, New York","East River Park, New York","Box Hill, Victoria","Box Canyon, California",
-    "North Park, San Diego, CA","South Park, Colorado","Sydney Opera House, Sydney Harbour Bridge, Australia",
+    "Rue de Rivoli, Paris","Avenida Paulista, São Paulo","Calle Mayor, Madrid","Avenida dos Aliados, Porto",
     "Storgatan, Stockholm","Kerkstraat, Amsterdam","Camino Real, Madrid","Rua Nova, Lisboa","Rua dos Fanqueiros, Lisboa","Kirkeveien, Oslo",
     "North Cascades National Park, Washington","Gateway Arch St. Louis MO","Fire Island, NY","Valley of Fire State Park, Nevada",
     "Gateway Arch, St. Louis, MO","Rose House, Mountlake Terrace, WA","New Haven CT","New Haven, CT","East St. Louis","Mount St. Helens","Montréal",
@@ -3001,9 +3001,9 @@ test("pinned local history distinguishes observations, claims and people", async
     "Anne Hathaway's Cottage, Stratford-upon-Avon","Dove Cottage, Grasmere","Apt, France","Flat Top, WV","Flat Rock CT","Cottage Grove, CT",
     "Sault Ste. Marie, Ontario","Dove Cottage, Grasmere, Lake District","Cottage Grove, Lane County, Oregon","Rose Cottage, Lake Geneva",
     "Dove Cottage, Lake District National Park","Flat Rock, Lane County, Oregon","Clara-Zetkin-Park, Leipzig","Hauptstraße, Leipzig",
-    "Rose House, Grand Island, NE","Rose Lodge, Grand Island NE","Tower Bridge London",
+    "Rose House, Grand Island, NE","Rose Lodge, Grand Island NE","Tower Bridge London","South Park, Colorado","Sydney Opera House, Sydney Harbour Bridge, Australia",
     ...["Place de la Rotonde, Aix-en-Provence","Place de la Rotonde, Aix en Provence","Yellowstone National Park, West Yellowstone, MT",
-      "Memorial Park, St. Louis, MO","Memorial Park, East St. Louis, IL","Memorial Park, Thousand Oaks, CA",
+      "North Park, San Diego, CA","Memorial Park, St. Louis, MO","Memorial Park, East St. Louis, IL","Memorial Park, Thousand Oaks, CA",
       "Howard Park, South Bend, IN","Potawatomi Park, South Bend, Indiana","Memorial Park, North Bay, Ontario"].flatMap(
       label=>[...new Set([label,label.replace(", "," "),label.replaceAll(", "," ")])]),
     "Rose House, Federal Way, WA","Rose Lodge, College Place, WA","Metropolitan Opera House, Lincoln Center, New York","東京","東京都新宿区西新宿","六本木","八王子市",
@@ -3043,7 +3043,8 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["zehn","zwölf","einhundert","einhunderteins","einhundertzwölf"].map(n=>"Hauptstraße "+n+", Berlin"),
     ...["dieci","cento","centouno","centoventi"].map(n=>"Via Roma "+n+", Roma"),
     "東京都新宿区西新宿二ノ八ノ一","東京都新宿区西新宿二丁目八番一号","東京都新宿区西新宿二の八の一","臺北市中正區中山南路一號","Edificio A, Via Roma, Roma",
-    ...["Hauptstraße","Lindenweg"].flatMap(road=>[road+" NW, Berlin","NW "+road+", Berlin"]),
+    "Rue de Rivoli douze, Paris","Avenida Paulista dez, São Paulo","Calle Mayor dos, Madrid","North Park Road, San Diego, CA",
+    ...["Hauptstraße","Lindenweg","Rue de Rivoli","Avenida Paulista","Calle Mayor"].flatMap(road=>[road+" NW, Berlin","NW "+road+", Berlin"]),
     ...["Building A","The Cottage","Tower A","Rose House","Rose Lodge","Gebäude A","Haus A","Edificio A"].flatMap(premise=>
       ["Via Roma, Rome","Main Place, Springfield","Hauptstraße, Berlin","Hauptstrasse, Berlin","Elm Harbor, Springfield","Elm Harbour, Springfield"]
         .map(street=>premise+", "+street)),
@@ -3063,7 +3064,8 @@ test("pinned local history distinguishes observations, claims and people", async
     "Apartment AA, Main Place, Ontario","The Cottage, Main CT, US","The Cottage, MAIN CT, Springfield, IL","Main CT, Springfield","Residence Elm Place",
     "Mount St. Helens National Volcanic Monument Rd","Thousand Oaks Road California","Royal Opera House, Main Street, London",
     "The Cottage, Main Place, Ontario",...["Rural Route","RR","R.R.","HC","RFD"].flatMap(route=>[route+" A, Box ABC, Springfield","Box ABC, "+route+" A, Springfield"]),
-    ...["Harbor","Harbour","Bay","River"].flatMap(w=>["Elm Opera House, Building A, Elm "+w+", Springfield","Elm Opera House, Elm "+w+", Building A"]),
+    ...["Building A","Palace B","Warehouse A","Halle H"].flatMap(unit=>["Harbor","Harbour","Bay","River"].flatMap(w=>[
+      unit+", Elm "+w+", Springfield","Elm Opera House, "+unit+", Elm "+w+", Springfield","Elm Opera House, Elm "+w+", "+unit])),
     ...["Cove","Cv","Trace","Trce","Cir","Circle","Cres","Crescent","Ter","Terr","Terrace","Ct","Court","Ln","Lane"].flatMap(
       suffix=>["One Main "+suffix+" NW, Springfield","Ten Elm "+suffix+", Ottawa"]),
     "One Main Cir NW, Washington, DC","One Main Ter, Springfield","Flat Two, London","Flat B, London","Ten, Elm Terrace, Springfield",
