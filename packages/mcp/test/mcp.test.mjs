@@ -3015,7 +3015,7 @@ test("pinned local history distinguishes observations, claims and people", async
   const claimAt = (name,path)=>({name,pointer:graph+"0/"+path});
   assert.deepEqual(Object.keys(credits.profiles),[id]);
   assert.deepEqual(painting.artist[0],claimAt("J. Reed","artist/0"));
-  assert.doesNotMatch(JSON.stringify(credits),/SENTINEL/);
+  assert.equal(JSON.stringify(credits).includes("SENTINEL"),false);
   assert.deepEqual(painting.locationCreated,[
     claimAt("São Paulo","locationCreated/0/name"),claimAt("Paris","locationCreated/1"),
     ...places.map((name,i)=>claimAt(name,"locationCreated/"+(i+2)))
