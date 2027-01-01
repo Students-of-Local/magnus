@@ -93,6 +93,19 @@ print('{"error":"Check local inputs, optional packages and docs/local.md"}')
 sys.exit(2)
 "#;
 
+// Windows limits the whole command line to 32,767 UTF-16 units, including quoting.
+// Pass large embedded sources in two child-only variables and keep stdin for data.
+#[cfg(any(windows, test))]
+fn windows_program<'a>(cmd: &mut Command, tool: &Tool, program: &'a str) -> &'a str {
+    if matches!(tool, Tool::Evidence | Tool::Provenance) {
+        let (first, last) = program.split_at(program.floor_char_boundary(program.len() / 2));
+        cmd.env("LSS_INDEX_A", first).env("LSS_INDEX_B", last);
+        "import os; exec(os.environ.pop('LSS_INDEX_A') + os.environ.pop('LSS_INDEX_B'))"
+    } else {
+        program
+    }
+}
+
 pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     use clap::ValueEnum;
     const TREE: &str = concat!(
@@ -194,16 +207,8 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
         args => args,
     };
     let mut cmd = Command::new(runtime);
-    // The embedded indexer exceeds Windows' command-line limit. Keep stdin for
-    // the response and supply the fixed source in two child-only variables.
     #[cfg(windows)]
-    let program = if matches!(tool, Tool::Evidence) {
-        let (first, last) = program.split_at(program.floor_char_boundary(program.len() / 2));
-        cmd.env("LSS_INDEX_A", first).env("LSS_INDEX_B", last);
-        "import os; exec(os.environ.pop('LSS_INDEX_A') + os.environ.pop('LSS_INDEX_B'))"
-    } else {
-        program
-    };
+    let program = windows_program(&mut cmd, tool, program);
     if matches!(
         tool,
         Tool::Coverage | Tool::Feedback | Tool::Evidence | Tool::Semantic
@@ -283,4 +288,39 @@ fn evidence_startup_error_stays_off_stdout() {
     assert!(!result.status.success());
     assert!(result.stdout.is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains("SQLite FTS5"));
+}
+
+#[test]
+fn windows_provenance_keeps_large_source_off_argv_and_reads_stdin() {
+    use std::io::Write;
+
+    let source = format!(
+        "import os, sys\r\ntext = '{}'\r\nassert len(text) == 35000\r\n\
+         assert 'LSS_INDEX_A' not in os.environ and 'LSS_INDEX_B' not in os.environ\r\n\
+         print(sys.argv[1], sys.stdin.read())",
+        "x".repeat(35_000)
+    );
+    let runtime = std::env::var_os("LSS_LOCAL_PYTHON").unwrap_or_else(|| "python3".into());
+    let mut cmd = Command::new(&runtime);
+    let program = windows_program(&mut cmd, &Tool::Provenance, &source);
+    let mut control = Command::new(&runtime);
+    assert_eq!(windows_program(&mut control, &Tool::Audit, &source), source);
+    assert_eq!(
+        windows_program(&mut control, &Tool::Evidence, &source),
+        program
+    );
+    assert!(program.len() < 256);
+    let mut child = cmd
+        .args(["-I", "-c", START, program, "provenance", "--history"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(b"record").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        "--history record"
+    );
 }
