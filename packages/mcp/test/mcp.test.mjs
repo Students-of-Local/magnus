@@ -3015,7 +3015,8 @@ test("pinned local history distinguishes observations, claims and people", async
     "West Point, New York","North Island, New Zealand","Hyde Park, Sydney, New South Wales, Australia","Building A, University Campus",
     "Hyde Park, Sydney NSW, Australia","Hyde Park, Sydney, NSW, Australia","City Park, Melbourne VIC, Australia",
     ...["Royal Albert Hall, Kensington Gardens, London","City Hall Park, New York","City Hall Square, Boston","City Hall Square, Boston, MA","City Hall Square, Boston, Massachusetts",
-      "Halle, Marktplatz","улица Ленина, Москва","Дом книги, Москва","City Hall Park New York NY"].flatMap(
+      "Halle, Marktplatz","улица Ленина, Москва","Дом книги, Москва","Дом культуры, Москва","City Hall Park New York NY",
+      "City Hall Park, Manhattan, New York, NY","City Hall Park, Manhattan, New York","City Hall Park, New York City, NY","City Hall Park, New York City"].flatMap(
       name=>[name,name.toUpperCase(),name.toLowerCase(),name.replaceAll(", "," "),name.replace(/, (?=[^,]+$)/," ")]),
     ...["Bennelong Point","Circular Quay","Sydney Harbor","Sydney Harbour"].flatMap(p=>["The Sydney Opera House, "+p+", Australia",
       ...[", Sydney, New South Wales"," Sydney, New South Wales",", Sydney Harbor"].map(s=>"Sydney Opera House, "+p+s+", Australia"),"Sydney Opera House, "+p+", Sydney"]),
@@ -3028,6 +3029,8 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["Lincoln Center","Grand Island","Covent Garden","Tower Bridge","Bennelong Point","Circular Quay"].map(s=>"Building A, Old "+s+", Springfield"),
     "Абонентский ящик пять, Москва","Почтовый ящик АБВ, Москва",...["zwölf","dreißig","dreissig","A","AB"].map(n=>"Rosenhof, Wohnung "+n+", Berlin"),
     ...["douze","B","PH","Upper"].map(n=>"Appartement "+n+", Paris"),"Building A, City Hall Square, Boston, MA",
+    "City Hall Park, Manhattan, Building A, NY","City Hall Park, New York City, Main Street","Ленина, дом А, корпус В, Москва","Ленина, дом А, корпус Б, Москва",
+    ...["дом","д.","корпус","корп.","строение","стр.","офис"].flatMap(unit=>["А","АВ","C","пять"].map(code=>"Ленина, "+unit+" "+code+", Москва")),
     "Ленина, дом пять, Москва","Ленина, д. пять, Москва","Ленина, дом пять, квартира семь, Москва","Ленина, кв. семь, Москва",
     ...["улица","ул.","проспект","пер."].flatMap(road=>[road+" Ленина, дом пять, Москва",road+" Ленина, д. пять, Москва",road+" Ленина пять, Москва"]),
     ..."dez onze doze treze catorze quatorze quinze dezasseis dezesseis dezassete dezessete dezoito dezanove dezenove".split(" ").map(n=>"Rua Nova "+n+", Lisboa"),
