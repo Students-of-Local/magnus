@@ -3005,6 +3005,8 @@ test("pinned local history distinguishes observations, claims and people", async
     "Dove Cottage, Grasmere, Lake District","Cottage Grove, Lane County, Oregon",
     "Rose Cottage, Lake Geneva","Dove Cottage, Lake District National Park","Flat Rock, Lane County, Oregon",
     "Howard Park, South Bend, IN","Potawatomi Park, South Bend, Indiana","Memorial Park, North Bay, Ontario",
+    "Memorial Park East St. Louis IL","Memorial Park Thousand Oaks CA","Rose House, Grand Island, NE",
+    "Rose Lodge, Grand Island NE","Tower Bridge London","Memorial Park, East St. Louis, IL","Memorial Park, Thousand Oaks, CA",
     "Howard Park South Bend IN","Howard Park South Bend, IN","Memorial Park North Bay Ontario","Memorial Park North Bay, Ontario",
     "Rose House, Federal Way, WA","Rose Lodge, College Place, WA","Metropolitan Opera House, Lincoln Center, New York",
     "東京","東京都新宿区西新宿","六本木","八王子市","Lindenweg, Berlin","Via Roma, Roma","Haus A, Berlin",
@@ -3038,6 +3040,8 @@ test("pinned local history distinguishes observations, claims and people", async
         [" ",", "].flatMap(before=>[" ",", "].map(after=>street+before+dir+after+"New York")))),
     ...["NW","N.W.","North-West","North West"].flatMap(dir=>["Broadway","Main Place","Elm Meadows"].flatMap(
       street=>[dir+" "+street+", Portland, OR",dir+", "+street+", Portland, OR",street+" "+dir+", Portland, OR"])),
+    "Hauptstraße zwölf, Berlin","Hauptstraße zehn, Berlin","Via Roma dieci, Roma","東京都新宿区西新宿二ノ八ノ一",
+    ...["College Place","Federal Way"].flatMap(place=>["NW ","NW, "].map(dir=>"Building A, "+dir+place+", Portland, OR")),
     "東京都新宿区西新宿二丁目八番一号","東京都新宿区西新宿二の八の一","臺北市中正區中山南路一號","Edificio A, Via Roma, Roma",
     ...["Hauptstraße","Lindenweg"].flatMap(road=>[road+" NW, Berlin","NW "+road+", Berlin"]),
     ...["Building A","The Cottage","Tower A","Rose House","Rose Lodge","Gebäude A","Haus A","Edificio A"].flatMap(premise=>

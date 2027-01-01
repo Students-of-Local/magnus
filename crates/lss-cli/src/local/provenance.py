@@ -294,8 +294,7 @@ STREET_SUFFIX = frozenset("""st street rd road av ave avenue dr drive ln lane bl
     cir cres ter terr mews""".split())
 ROAD_TYPES = frozenset("strasse straße weg gasse platz via viale piazza vicolo corso strada rua avenida travessa camino paseo chemin quai".split())
 ROAD_ENDINGS = tuple("strasse str weg gasse platz allee damm steig chaussee straat laan plein gracht steeg straatje gatan gata vagen vei veien vej kuja tie katu".split())
-STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """
-    place way circle crescent terrace broadway loop close cl walk square sq row trail trl box plaza plz grove
+STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """place way circle crescent terrace broadway loop close cl walk square sq row trail trl box plaza plz grove
     grv alley aly path pth route rte expressway expy turnpike tpke arcade arc gardens gdns point pt heights
     hts commons cmns park pk drv crt bypass byp crossing xing center centre ctr junction jct ridge rdg view
     vw pass bend bnd wharf quay esplanade mall manor mnr villas village vlg green grn garden gdn orchard orch
@@ -305,22 +304,16 @@ STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """
     sta extension ext private pvt common cmn ranch rnch tunnel tunl line strand strip promenade rise pike
     turn track trak passage psge glen gln glade glde mill ml villa ramp roadstead pine pne shore shr
     branch br neck nck fork frk isle island peak bay bayou byu cliff clf inlet port prt estate est mount
-    mountain mtn gap cape cpe dam ferry fry
-""".split())
+    mountain mtn gap cape cpe dam ferry fry""".split())
 STREET_FORMS = STREET_TERMS.union(
     term + ("es" if term.endswith(("ch", "sh", "x")) else "s") for term in STREET_TERMS
 ).union({"ferries"})
 # Leading road types exclude landforms (Lake Geneva) and Saint (St. Louis).
-STREET_PREFIX = STREET_SUFFIX.difference({"st"}).union(ROAD_TYPES, {
-    "place", "way", "route", "rte", "circle", "crescent", "terrace",
-    "square", "plaza", "alley", "broadway", "expressway", "turnpike", "promenade",
-})
-# With a premise in the label, a trailing CT can still mean Court.
-CT_LOCALITIES = frozenset({
-    "new haven", "west haven", "east haven", "north haven", "hartford", "west hartford",
-    "east hartford", "stamford", "new london", "bridgeport", "greenwich", "waterbury",
-    "norwalk", "danbury", "new britain", "milford", "fairfield", "middletown",
-})
+STREET_PREFIX = STREET_SUFFIX.difference({"st"}).union(ROAD_TYPES, """place way route rte circle crescent terrace
+    square plaza alley broadway expressway turnpike promenade""".split())
+# A trailing CT can mean Court outside a recognized Connecticut locality.
+CT_LOCALITIES = frozenset(("new haven|west haven|east haven|north haven|hartford|west hartford|east hartford|stamford|"
+    "new london|bridgeport|greenwich|waterbury|norwalk|danbury|new britain|milford|fairfield|middletown").split("|"))
 DIRECTIONS = frozenset("n s e w ne nw se sw north south east west northeast northwest southeast southwest".split())
 UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse".split())
 PREMISES = frozenset("""building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer cottage residence
@@ -350,12 +343,23 @@ SAINT_NAMES = frozenset("""albans andrews augustine catherine clair cloud david 
 GEOGRAPHY = frozenset("""rivers hills oaks lakes forks springs bridges falls islands peaks pines cities corners points palms
     harbors harbours sisters dials mountains valleys beaches rocks cliffs wells canyons ponds parks trees
     meadows creeks bays""".split())
+CJK_NUMBER = "[〇零一二三四五六七八九十百千万萬壱壹弐贰貳参參叁肆伍陸陆柒捌玖拾佰仟廿卅两兩]"
 POSTAL = re.compile(r"\b(?:rue|calle|avenida|p[. ]*o[. ]*box|post office box)\b|"
-                    r"[〇零一二三四五六七八九十百千万萬壱壹弐贰貳参參叁肆伍陸陆柒捌玖拾佰仟廿卅两兩] *"
-                    r"(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-の] *[一二三四五六七八九十百千])", re.I)
+                    rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之] *{CJK_NUMBER})", re.I)
 QUALIFIER = re.compile(r"\b(?:(?:north|south|east|west) (?:point|island|river|bend|meadow|bay|fork|shore|lake|hill)|"
-                       r"south lake tahoe|federal way|college place|mountlake terrace|lincoln center|"
-                       r"circular quay|bennelong point|covent garden|tower bridge)$")
+                       r"south lake tahoe|federal way|college place|mountlake terrace|lincoln center|grand island|"
+                       r"circular quay|bennelong point|covent garden|tower bridge(?: london)?|lake district|^lane county|"
+                       r"^(?:court house|road town|cottage (?:grove|lake|city)|flat (?:rock|top)|sault ste marie|ste (?:genevieve|anne)))$")
+# Number words only count as house numbers alongside street evidence.
+HOUSE_NUMBER = re.compile(r"\b(?:null|eins?|eine|zwei|drei|vier|fue?nf|sechs|sieben|acht|neun|zehn|elf|zwolf|zwoelf|"
+    r"un[oa]?|due|tre|quattro|cinque|sei|sette|otto|nove|dieci|undici|dodici|tredici|quattordici|quindici|sedici|diciassette|diciotto|diciannove|"
+    r"deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|treize|quatorze|quinze|seize|vingts?|trente|quarante|cinquante|soixante|"
+    r"um|dois|dos|tres|cuatro|quatro|cinco|seis|siete|sete|ocho|oito|nueve|diez|dez|once|doce|doze|trece|catorce|"
+    r"quince|treze|catorze|dez[ae][a-z]+|dieci[a-z]+|veint[a-z]+|vinte|trinta|treinta|cuarenta|cincuenta|"
+    r"sesenta|setenta|ochenta|noventa|quarenta|cinquenta|sessenta|oitenta|een|twee|drie|vijf|zes|zeven|negen|tien|twaalf|en|ett|tva|to|fyra|fire|fem|sex|seks|sju|syv|atta|otte|ni|"
+    r"nio|tio|ti|elva|elleve|tolv|tjugo|tyve|tretton|tretten|fjorton|fjorten|femton|femten|yksi|kaksi|kolme|nelja|viisi|kuusi|seitseman|kahdeksan|yhdeksan|kymmenen|"
+    r"cien|cent|cem|mil|mille|tausend|[a-z]*(?:zehn|zig|ssig|hundert|tien|tig|honderd|hundra|hundrede|toista|kymmenta)|"
+    r"(?:vent|trent|quarant|cinquant|sessant|settant|ottant|novant)(?:[ia]|uno|otto|[ia]?(?:due|tre|quattro|cinque|sei|sette|nove))|cento)\b")
 NUMBERS = frozenset("""zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen
     seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand""".split())
 
@@ -364,37 +368,24 @@ def address_prefix(tokens, words):
     # Strip a geographic suffix without hiding address terms before it.
     name = COUNTRY.sub("", " ".join(words))
     end = name.count(" ") + 1
-    if end > 2 and tokens[end - 1] in REGION_CODES:
-        name = name.rsplit(" ", 1)[0]
-    else:
-        name = REGION.sub("", name)
+    name = name.rsplit(" ", 1)[0] if end > 2 and tokens[end - 1] in REGION_CODES else REGION.sub("", name)
     name = LANDMARK.sub("", name)
-    if match := QUALIFIER.search(name):
+    if (match := QUALIFIER.search(name)) and not HOUSE_NUMBER.search(name[:match.start()].casefold()):
         return len(name[:match.start()].split())
-    name = re.sub(r"^(?:downtown|midtown|uptown) ", "", name)
-    return 0 if named_component(name, name.split()) else len(words)
-
-
-def named_component(name, words):
-    if name in {
-        "lake district", "lane county", "court house", "road town", "cottage grove", "cottage lake",
-        "cottage city", "flat rock", "flat top", "sault ste marie", "ste genevieve", "ste anne",
-    }:
-        return True
-    if len(words) in (2, 3) and words[-2] == "st":
-        if len(words) == 3 and f"{words[0]}-{words[2]}" in SAINT_PLACES:
-            return True
-        return (len(words) == 2 or words[0] == "greater" or words[0] in DIRECTIONS) and words[-1] in SAINT_NAMES
-    if not words or words[0] not in NUMBERS:
-        return False
-    if words[-1] in GEOGRAPHY and NUMBERS.issuperset(words[:-1]):
-        return True
-    if len(words) == 3 and words[1] in ("mile", "miles"):
-        return words[2] in ("bridge", "falls", "island", "lake", "beach", "creek", "canyon")
-    return name in {
-        "one tree hill", "two medicine lake", "one world trade center",
-        "one world trade centre", "one canada square",
-    }
+    parts = name.split()
+    for pos in range(max(0, len(parts) - 4), len(parts) - 1):
+        tail = parts[pos:]
+        if tail[-2] == "st" and len(tail) <= 3:
+            if len(tail) == 3 and (f"{tail[0]}-{tail[2]}" in SAINT_PLACES or
+                    (tail[0] == "greater" or tail[0] in DIRECTIONS) and tail[2] in SAINT_NAMES):
+                return pos
+            if len(tail) == 2 and tail[1] in SAINT_NAMES and (not pos or parts[pos - 1] in ("uptown", "midtown", "downtown")):
+                return pos
+        if tail[0] in NUMBERS and ((tail[-1] in GEOGRAPHY and NUMBERS.issuperset(tail[:-1])) or
+                re.fullmatch(r"\w+ miles? (?:bridge|falls|island|lake|beach|creek|canyon)|one tree hill|two medicine lake|"
+                             r"one world trade cent(?:er|re)|one canada square", " ".join(tail))):
+            return pos
+    return len(words)
 
 
 def direction_positions(tokens):
@@ -433,16 +424,20 @@ def place_label(name):
     if [t.lower() for t in flat] in (["apt"], ["apt", "france"]):
         return True
     directions = direction_positions(flat)
-    candidates, offset = [], 0
+    candidates, borders, offset = [], set(), 0
     for tokens in components:
         start, offset = offset, offset + len(tokens)
         words = [t.lower() for t in tokens]
         count = address_prefix(tokens, words)
-        directions.difference_update(range(start + count, offset))
+        if count < len(words):
+            borders.update((start + count - 1, offset))
+            if words[-1] == "ne" and offset - 1 in directions:
+                return False
+            directions.difference_update(range(start + count, offset))
         if count:
             candidates.append((start, start + count, tokens[:count], words[:count]))
     # Only unresolved components can supply street or premise evidence.
-    dwelling = street = False
+    dwelling, street = bool(HOUSE_NUMBER.search(folded.casefold())), False
     for start, offset, tokens, words in candidates:
         if not UNITS.isdisjoint(words) or not NUMBERS.isdisjoint(words):
             return False
@@ -466,7 +461,7 @@ def place_label(name):
             if (i and word in STREET_SUFFIX) or directional:
                 return False
             street |= bool(compound or i or following or word == "broadway")
-    return bool(flat) and not (dwelling and street)
+    return bool(flat) and borders.isdisjoint(directions) and not (dwelling and street)
 
 
 def work_places(node, claim, pointer):
@@ -508,8 +503,7 @@ def claims(value, path, inherited, record, profiles):
             person_details(node, claim, pointer)
         elif any(kind in WORKS for kind in supported):
             work_places(node, claim, pointer)
-        # A Person's own link precedes its members. Interleave nested
-        # graphs with credits in source order. Ignore any literal "self" key.
+        # Visit the profile first, then interleave nested graphs and credits in source order.
         for role in itertools.chain((None,), node):
             if role is None:
                 role = "self"
