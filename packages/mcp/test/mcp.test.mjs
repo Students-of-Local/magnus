@@ -2988,8 +2988,7 @@ test("pinned local history distinguishes observations, claims and people", async
     "Storgatan, Stockholm","Kerkstraat, Amsterdam","Camino Real, Madrid","Rua Nova, Lisboa","Rua dos Fanqueiros, Lisboa","Kirkeveien, Oslo",
     "North Cascades National Park, Washington","Gateway Arch St. Louis MO","Gateway Arch, St. Louis, MO","Fire Island, NY","Valley of Fire State Park, Nevada",
     "Rose House, Mountlake Terrace, WA","East St. Louis","Mount St. Helens","Mount St. Helens National Volcanic Monument","Montréal","Montre\u0301al","दिल्ली",
-    "Federal Way","Federal Way, WA","College Place, WA","Crescent City, CA","Downtown, Thousand Oaks, CA","California, Thousand Oaks","Ohio, Seven Hills",
-    "Sydney Opera House","Flat Rock, NC","Flat Rock, MI","Lane County, Oregon","Mountlake Terrace, WA","Terrace, BC","Crystal Cove","Natchez Trace, Tennessee",
+    "Federal Way","Federal Way, WA","College Place, WA","Crescent City, CA","Downtown, Thousand Oaks, CA","California, Thousand Oaks","Ohio, Seven Hills","Sydney Opera House","Flat Rock, NC","Flat Rock, MI","Lane County, Oregon","Mountlake Terrace, WA","Terrace, BC","Crystal Cove","Natchez Trace, Tennessee",
     "Royal Opera House, Covent Garden, London","Opera House, Thousand Oaks, CA","Port St. Lucie","Fort St. John","Bay St. Louis","Bay St. Louis MS",
     "Bury St. Edmunds","Cathedral of St. Paul, Minnesota","Mont St. Michel","Mont Saint Michel","Greater St. Louis","Greater Saint Louis","Lake St. Clair",
     "One Tree Hill, Auckland","Two Medicine Lake, Montana","One World Trade Center, New York","Seven Mile Bridge, Florida","Nine Mile Falls","Three Mile Island",
@@ -3001,8 +3000,7 @@ test("pinned local history distinguishes observations, claims and people", async
     "Dove Cottage, Lake District National Park","Flat Rock, Lane County, Oregon","Clara-Zetkin-Park, Leipzig","Hauptstraße, Leipzig","Rose House, Grand Island, NE","Rose Lodge, Grand Island NE","Tower Bridge London","South Park, Colorado","Sydney Opera House, Sydney Harbour Bridge, Australia",
     ...["Place de la Rotonde, Aix-en-Provence","Place de la Rotonde, Aix en Provence","Yellowstone National Park, West Yellowstone, MT",
       "North Park, San Diego, CA","Memorial Park, St. Louis, MO","Memorial Park, East St. Louis, IL","Memorial Park, Thousand Oaks, CA",
-      "Howard Park, South Bend, IN","Potawatomi Park, South Bend, Indiana","Memorial Park, North Bay, Ontario"].flatMap(
-      label=>[label,label.replace(", "," "),label.replaceAll(", "," ")]),
+      "Howard Park, South Bend, IN","Potawatomi Park, South Bend, Indiana","Memorial Park, North Bay, Ontario"].flatMap(label=>[label,label.replace(", "," "),label.replaceAll(", "," ")]),
     "Rose House, Federal Way, WA","Rose Lodge, College Place, WA","Metropolitan Opera House, Lincoln Center, New York","東京","東京都新宿区西新宿","六本木","八王子市",
     "Buckingham Palace, St. James’s Park, London","Wohnung, Berlin","Appartement, Paris","Lindenweg, Berlin","Via Roma, Roma","Haus A, Berlin","Hauptstraße, Berlin","Rose House, Rome","Rose Lodge, Berlin","Rose House, Lake District",
     "Queen's Park, Toronto","St. Peter's Square, Vatican City","King’s Cross Station, London","St. James's Park, London","King’s Park, Perth",
@@ -3014,13 +3012,13 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["Royal Albert Hall, Kensington Gardens, London","City Hall Park, New York",...["",", MA",", Massachusetts"].map(s=>"City Hall Square, Boston"+s),
       "Halle, Marktplatz","улица Ленина, Москва","Дом книги, Москва","Дом культуры, Москва","City Hall Park New York NY","City Hall Square, Copenhagen, Denmark",
       ...["Downtown, New Haven, CT","Federal Way, WA","College Place, WA","Mountlake Terrace, WA","Burlington, VT","Burlington, Vermont","Seattle, WA","Manhattan, New York, NY","Manhattan, New York","New York City, NY","New York City"].map(c=>"City Hall Park, "+c),
-      ...["Park","Square"].flatMap(v=>["New Haven, CT","Hartford, CT","St. Louis, MO"].map(c=>"City Hall "+v+", "+c))].flatMap(name=>[name,name.toUpperCase(),name.toLowerCase(),name.replaceAll(", "," "),name.replace(/, (?=[^,]+$)/," ")]),
+      ...["Park","Square","Gardens","Green","Plaza"].flatMap(v=>["Salt Lake City, UT","Three Rivers, CT","New Haven, CT","Hartford, CT","St. Louis, MO"].map(c=>"City Hall "+v+", "+c))].flatMap(name=>[name,name.toUpperCase(),name.toLowerCase(),name.replaceAll(", "," "),name.replace(/, (?=[^,]+$)/," ")]),
     ...["Bennelong Point","Circular Quay","Sydney Harbor","Sydney Harbour"].flatMap(p=>["The Sydney Opera House, "+p+", Australia",
       ...[", Sydney, New South Wales"," Sydney, New South Wales",", Sydney Harbor"].map(s=>"Sydney Opera House, "+p+s+", Australia"),"Sydney Opera House, "+p+", Sydney"]),
     "Rose Cottage, Lane County, Oregon","Rose Cottage, St. Louis","Rose Cottage, Road Town, BVI","Sydney Opera House, Sydney Harbor, Australia",
     ...["New Haven","Hartford","New London"].flatMap(city=>[" CT",", CT"," CT, US",", CT, USA"].map(state=>"Rose Cottage, "+city+state)),
-    "Four Corners","Two Harbors, MN","Thousand Islands","Twenty-Nine Palms","Cottage Grove, OR","Court House, VA","Road Town, BVI"])];
-  const excluded = [" ", ".", ",", "'", "---", "’", ", .-'",
+    "Nine Elms, London","Five Dock, NSW","Am Markt, Leipzig","La Rambla, Barcelona","Four Corners","Two Harbors, MN","Thousand Islands","Twenty-Nine Palms","Cottage Grove, OR","Court House, VA","Road Town, BVI"])];
+  const excluded = ["La Rambla, número doce, Barcelona","Am Markt zwölf, Leipzig","Am Markt, Haus zwölf, Leipzig","Haus A, Am Markt, Berlin","Mercado, número doce, Madrid"," ", ".", ",", "'", "---", "’", ", .-'",
     ...["Halle","Messe Halle","Main Halle","Exhibition Hall"].flatMap(name=>[name+", Upper Hauptstraße, Berlin",name+", Upper Main Place, Springfield"]),
     ...["Square","Park","Gardens","Green","Plaza"].flatMap(s=>["Building A, Old Hall "+s+", Springfield","Old Hall "+s+", Building A, Springfield"]),
     ...["Lincoln Center","Grand Island","Covent Garden","Tower Bridge","Bennelong Point","Circular Quay"].map(s=>"Building A, Old "+s+", Springfield"),
@@ -3050,13 +3048,13 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["zehn","zwölf","einhundert","einhunderteins","einhundertzwölf"].map(n=>"Hauptstraße "+n+", Berlin"),...["dieci","cento","centouno","centoventi"].map(n=>"Via Roma "+n+", Roma"),
     ...["ノ","の","ー","ｰ"].map(s=>"東京都新宿区西新宿二"+s+"八"+s+"一"),"東京都新宿区西新宿二丁目八番一号","臺北市中正區中山南路一號","Edificio A, Via Roma, Roma",
     "Rue de Rivoli douze, Paris","Avenida Paulista dez, São Paulo","Calle Mayor dos, Madrid","North Park Road, San Diego, CA",
-    ...["Hauptstraße","Lindenweg","Rue de Rivoli","Avenida Paulista","Calle Mayor"].flatMap(road=>[road+" NW, Berlin","NW "+road+", Berlin"]),
+    ...["Am Markt","An der Alster","Im Winkel","La Rambla","Hauptstraße","Lindenweg","Rue de Rivoli","Avenida Paulista","Calle Mayor"].flatMap(road=>[road+" NW, Berlin","NW "+road+", Berlin"]),
     ...["Halle AA","Halle H","Halle PH","Building A","The Cottage","Tower A","Rose House","Rose Lodge","Gebäude A","Haus A","Edificio A"].flatMap(premise=>
-      ["Unter den Linden, Berlin","Via Roma, Rome","Main Place, Springfield","Hauptstraße, Berlin","Hauptstrasse, Berlin","Elm Harbor, Springfield","Elm Harbour, Springfield",
+      ["Am Markt, Leipzig","Im Winkel, Bonn","La Rambla, Barcelona","Unter den Linden, Berlin","Via Roma, Rome","Main Place, Springfield","Hauptstraße, Berlin","Hauptstrasse, Berlin","Elm Harbor, Springfield","Elm Harbour, Springfield",
        "Rue d'Assas, Paris","Place d’Italie, Paris"].map(street=>premise+", "+street)),
     "Elm Meadows, NW, Springfield","Main Meadows South","Elm Grove S.W.","Main Place S","Ten Main CT","East River Park Road, New York",
     "The Cottage, Avenue of the Americas, New York","Sydney Opera House, Main Place, Sydney Harbor",
-    ...["CT","Ct","C.T."].flatMap(ct=>["NW MAIN "+ct,"NW MAIN "+ct+", USA","Main "+ct+" NW"]),
+    ...["Main Street","Building A"].map(a=>"City Hall Park, Salt Lake City, UT, "+a),...["CT","Ct","C.T."].flatMap(ct=>["NW MAIN "+ct,"NW MAIN "+ct+", USA","Main "+ct+" NW"]),
     "Elm Meadows, N.W., Springfield","Downtown Bay St. Toronto","Downtown Main St. Paul","Downtown East St. Louis Road","Grand Island NE, Springfield",
     ...["Meadows","Springs","Cove"].map(s=>"Ten Elm "+s+", Springfield"),"One Elm, London","Ten, Elm Meadows","Ten Elm Mdws","Ten Elm Spgs","One Oak Trace, Springfield","Downing Street London","Bay St. Louis Apt B",
     "One World Trade Center Road","One Tree Hill Rd","Seven Mile Bridge Drive","Bay St. Louis Street","One Bay St. Louis","Main St. Paul",
@@ -3079,11 +3077,9 @@ test("pinned local history distinguishes observations, claims and people", async
     "One Infinite Loop","Broadway Ct","Market St., Springfield","Twenty-One Broadway","The Cottage, Two Old Mill","One Main Street, Springfield","Flat Two, Ten Downing Mews, London"];
   const labels = [...excluded,...localities].flatMap(name=>[name,{"@type":"Place",name}]);
   // Keep each synchronous input below 128 KiB while checking every label against every field.
-  for (const field of ["locationCreated","contentLocation","spatialCoverage"]) {
-    const checked = run(lines([obs(first.seen,{"@type":"Painting",[field]:labels})])).pages[url][0].claims[0];
-    const prefix = checked.pointer+"/"+field+"/";
-    assert.deepEqual(checked[field],localities.flatMap((name,i)=>["","/name"].map(
-      (suffix,j)=>({name,pointer:prefix+(2*(excluded.length+i)+j)+suffix}))));
+  for (const field of ["locationCreated","contentLocation","spatialCoverage"]) for (const [j,suffix] of ["","/name"].entries()) {
+    const checked = run(lines([obs(first.seen,{"@type":"Painting",[field]:labels.filter((_,i)=>i%2===j)})])).pages[url][0].claims[0];
+    assert.deepEqual(checked[field],localities.map((name,i)=>({name,pointer:checked.pointer+"/"+field+"/"+(excluded.length+i)+suffix})));
   }
   const places = ["Paris","New Haven, CT","East St. Louis","Mount St. Helens"];
   const artwork = obs("2020-01-01T20:00:00-06:00", {"@type":"Painting",name:"Garden",artist:[{name:"J. Reed"},person],dateCreated:"1911",

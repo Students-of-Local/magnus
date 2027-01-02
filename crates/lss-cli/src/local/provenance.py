@@ -289,7 +289,7 @@ WORKS = tuple("""Article NewsArticle BlogPosting SocialMediaPosting Book Creativ
 
 # Ambiguous suffixes like Terrace need a premise or a compass direction.
 STREET_SUFFIX = frozenset("st street rd road av ave avenue dr drive ln lane blvd boulevard ct court pkwy parkway hwy highway pl cir cres ter terr mews".split())
-ROAD_TYPES = frozenset("""strasse straße weg gasse platz via viale piazza vicolo corso strada rue calle rua avenida travessa camino paseo chemin quai
+ROAD_TYPES = frozenset("""strasse straße weg gasse platz via viale piazza vicolo corso strada rue calle rambla paseo alameda rua avenida travessa camino chemin quai
     улица ул бульвар бул б проспект просп пр переулок пер шоссе ш набережная наб площадь пл проезд проулок тракт аллея тупик линия""".split())
 NORDIC_ROADS = tuple("gatan gata vagen vag veien vei veg vegen vej gade gaden gate gaten".split())
 ROAD_ENDINGS = NORDIC_ROADS + tuple("strasse str weg gasse platz allee damm steig chaussee straat laan plein gracht steeg straatje kuja tie katu".split())
@@ -320,7 +320,7 @@ REGION = re.compile(r" (?:alabama|alaska|arizona|arkansas|california|colorado|co
     r"kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|missouri|montana|nebraska|nevada|new hampshire|new jersey|"
     r"new mexico|new york|north carolina|north dakota|ohio|oklahoma|oregon|pennsylvania|rhode island|south carolina|south dakota|tennessee|texas|utah|"
     r"vermont|virginia|washington|west virginia|wisconsin|wyoming|district of columbia|alberta|british columbia|manitoba|new brunswick|"
-    r"newfoundland and labrador|northwest territories|nova scotia|nunavut|ontario|prince edward island|quebec|saskatchewan|yukon|suffolk|auckland|"
+    r"newfoundland and labrador|northwest territories|nova scotia|nunavut|ontario|prince edward island|quebec|saskatchewan|yukon|suffolk|auckland|london|"
     r"new south wales|south australia|western australia)(?: state)?$")
 COUNTRY = re.compile(r" (?:u ?s(?: ?a)?|united states(?: of america)?|canada|england|u ?k|united kingdom|"
                      r"new zealand|australia|south africa|south sudan|(?:north|south) korea|north macedonia)$")
@@ -334,12 +334,12 @@ SAINT_NAMES = frozenset("""albans andrews augustine catherine clair cloud david 
 VENUES = PREMISES.union("uptown midtown downtown park plaza museum square garden gardens bridge station theater theatre gallery library center centre hall cathedral "
                         "arch stadium memorial monument palace chapel university arena airport opera abbey basilica aquarium courthouse zoo amphitheater lighthouse castle".split())
 GEOGRAPHY = frozenset("""rivers hills oaks lakes forks springs bridges falls islands peaks pines cities corners points palms harbors harbours sisters
-    dials mountains valleys beaches rocks cliffs wells canyons ponds parks trees meadows creeks bays""".split())
+    elms dock docks dials mountains valleys beaches rocks cliffs wells canyons ponds parks trees meadows creeks bays""".split())
 CJK_NUMBER = "[〇零一二三四五六七八九十百千万萬壱壹弐贰貳参參叁肆伍陸陆柒捌玖拾佰仟廿卅两兩]"
 POSTAL = re.compile(r"^(?=.*\b(?:rural|r ?r|r ?f ?d|h ?c|highway contract|route|rte?|r ?d|hcr)\b).*\b(?:box(?:es)?|bx|drawer|bag|bin)\b|"
                     r"\b(?:(?:(?:(?:[a-z] ?)?p ?o|post(?:al)?(?: ?office)?|locked|private)(?: ?mail)?|mail|letter) ?(?:box(?:es)?|bx|drawer|bag|bin)|"
                     r"p ?[om] ?b|parcel ?locker|lock ?box|general delivery|mail ?stop|poste ?restante|(?:абон(?:ентскии)?|почтовыи) ?ящик|[ап] я|post ?(?:fach|bus|boks|ilokero|lagernd)|"
-                    r"(?:(?:haus|hs|h) ?)?(?:nummer|nr)|house ?(?:number|no)|huis ?(?:nummer|nr)|numero civico|boites? ?(?:postales?|aux lettres?)|apartados?|(?:casilla|casillero|casella|case|caixa|caja|buzon)s? ?"
+                    r"(?:(?:haus|hs|h) ?)?(?:nummer|nr)|house ?(?:number|no)|huis ?(?:nummer|nr)|numero(?: civico)?|nro|num|number|boites? ?(?:postales?|aux lettres?)|apartados?|(?:casilla|casillero|casella|case|caixa|caja|buzon)s? ?"
                     r"(?:postale?s?|(?:del? ?)?correi?os?))\b|私書箱|邮政信箱|郵政信箱|"
                     rf"{CJK_NUMBER} *(?:丁目|番|号|號|棟|栋|階|室|楼|樓|弄|巷|単元|单元|單元|[-のノ之ー]+ *{CJK_NUMBER})", re.I)
 QUALIFIER = re.compile(r"\b(?:(?:north|south|east|west) (?:point|island|river|bend|meadow|bay|fork|shore|lake|hills?|village|heights|valley|harbou?r|beach|end|side)"
@@ -420,8 +420,8 @@ def place_label(name):
     folded = re.sub(r"\b([A-Z])\. *([A-Z])\b", lambda m: m[1] + m[2] if m[1] + m[2] in REGION_CODES else m[0], folded)
     if POSTAL.search(folded) or POSTAL.search(re.sub(r"[ .,'’-]+", " ", folded)):
         return False
-    # Treat German street names like Unter den Linden as a road for classification only.
-    folded = re.sub(r"\bunter[ .,-]+den[ .,-]+(?=\w)", "Strasse ", folded, flags=re.I)
+    # German prepositional street names often lack a road suffix. Keep the original for output.
+    folded = re.sub(r"\b(?:(?:unter|an|auf|in|vor|hinter|bei|neben)[ .,-]+de[mnr]|am|im|zum|zur)[ .,-]+(\w+)", r"\1strasse", folded, flags=re.I)
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
     flat = [t for part in components for t in part]
     directions, area = direction_context(flat)
@@ -433,9 +433,11 @@ def place_label(name):
         return False
     if len(area) >= 3 and area[:2] == ["city", "hall"] and area[2] in {"park", "plaza", "square", "gardens", "green"}:
         tail = re.sub(r"\b([a-z]) ([a-z])$", lambda m: "".join(m.groups()) if "".join(m.groups()).upper() in REGION_CODES else m[0], " ".join(area[3:])).split()
-        region = tail and tail[-1].upper() in REGION_CODES and (tail[-1] != "ct" or any(" ".join(tail[-n:-1]) in CT_LOCALITIES for n in (2, 3)))
-        locality = tail[:-1] if region else tail
-        tail = locality[:address_prefix(REGION.sub("", " ".join(locality)), locality, tail)]
+        locality = tail[:-1] if tail and tail[-1].upper() in REGION_CODES else tail
+        count = address_prefix(REGION.sub("", " ".join(locality)), locality, tail)
+        if tail[-1:] == ["ct"] and count == len(locality) and not any(" ".join(locality[-n:]) in CT_LOCALITIES for n in (1, 2)):
+            return False
+        tail = [w for i, w in enumerate(locality[:count]) if not (w in {"lake", "river", "bay", "mount", "hill"} and i + 1 < count and (not i or locality[i + 1] == "city"))]
         return ADDRESS_WORDS.isdisjoint(tail) and all(len(w) > 1 and not w.endswith(ROAD_ENDINGS) and not HOUSE_NUMBER.fullmatch(w) for w in tail)
     if re.fullmatch(r"apt(?: france)?|halle marktplatz|(?:royal albert hall kensington gardens|buckingham palace st james park)(?: london)?", " ".join(area)):
         return True
@@ -475,7 +477,9 @@ def place_label(name):
                     or interior and word == "en" and j - 1 not in roads and j + 1 not in roads):
                 continue
             dwelling |= word in PREMISES and not (word == "house" and j and words[j - 1] == "opera" and opera_sites)
-            dwelling |= bool(HOUSE_NUMBER.fullmatch(word))
+            if (number := HOUSE_NUMBER.fullmatch(word)) and (j == len(words) - 1 or not PREMISES.isdisjoint(area)):
+                return False
+            dwelling |= bool(number)
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
         for i in roads:
             word, following = words[i], words[i + 1] if i + 1 < len(words) else ""
