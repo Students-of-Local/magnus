@@ -3,6 +3,7 @@ pub(super) mod audio;
 pub(super) mod books;
 pub(super) mod catalogs;
 pub(super) mod datacite;
+pub(super) mod health;
 pub(super) mod hub;
 pub(super) mod inventory;
 pub(super) mod licenses;
@@ -50,6 +51,7 @@ pub(super) fn selected(raw: &[String]) -> bool {
             || audio::selected(&source)
             || source.starts_with(books::SOURCE)
             || source.starts_with(prices::SOURCE)
+            || health::selected(&source)
             || terms::selected(&source)
             || source.starts_with(symbols::SOURCE)
     })
@@ -60,6 +62,14 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
         return Ok(false);
     }
     let source = raw[0].trim().to_ascii_lowercase();
+    if health::selected(&source) && health::request(&source, query).is_none() {
+        return Err(LssError::InvalidArgument {
+            field: "query".into(),
+            message:
+                "Use one public topic, WHO code or CODE CAN 2019, or PubChem name or CID 2519."
+                    .into(),
+        });
+    }
     if terms::selected(&source) && terms::request(&source, query).is_none() {
         return Err(LssError::InvalidArgument {
             field: "query".into(),
@@ -166,6 +176,9 @@ pub(super) fn plan(raw: &[String], query: &str) -> Result<bool> {
 }
 
 fn request(source: &str, query: &str, limit: usize, today: NaiveDate) -> String {
+    if health::selected(source) {
+        return health::request(source, query).expect("validated public reference");
+    }
     if terms::selected(source) {
         return terms::request(source, query).expect("validated ontology lookup");
     }
@@ -279,6 +292,7 @@ pub(super) async fn search_with_index(
     } else {
         None
     };
+    health::reserve(source).await;
     let body = fetch(url.clone()).await.map_err(|_| invalid())?;
     if body.status != 200 || body.final_url != url {
         return Err(invalid());
@@ -306,6 +320,9 @@ pub(super) async fn search_with_index(
 }
 
 fn parse(source: &str, query: &str, now: DateTime<Utc>, body: &[u8]) -> Option<Vec<SearchHit>> {
+    if health::selected(source) {
+        return health::parse(source, query, body);
+    }
     if source == hub::FILES {
         if body.len() > hub::BODY_LIMIT {
             return None;
