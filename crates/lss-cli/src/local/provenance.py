@@ -369,8 +369,7 @@ HOUSE_NUMBER = re.compile(
     r"yksi|kaksi|kolme|nelja|viisi|kuusi|seitseman|kahdeksan|yhdeksan|kymmenen|sata|sataa|toista|kymmenta|tuhat){1,7}")
 NUMBERS = frozenset("""zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen
     nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand""".split())
-LANDFORMS = GEOGRAPHY.union("lake river bay mount mountain hill spring green forest view island creek beach valley harbor harbour peak shore canyon".split())
-ADDRESS_WORDS = PREMISES | UNITS | NUMBERS | (STREET_FORMS - LANDFORMS)
+ADDRESS_WORDS = PREMISES | UNITS | NUMBERS | STREET_PREFIX | STREET_SUFFIX
 
 
 def address_prefix(landmark, words, area):
@@ -417,12 +416,13 @@ def place_label(name):
         if not (attached := c.isalpha()) and c not in " .,-'’":
             return False
     folded = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.category(c).startswith("M"))
+    folded = " ".join(folded.split())
     folded = re.sub(r"(?<=\w)['’]s\b", "", folded, flags=re.I)
     folded = re.sub(r"\b([A-Z])\. *([A-Z])\b", lambda m: m[1] + m[2] if m[1] + m[2] in REGION_CODES else m[0], folded)
     if POSTAL.search(folded) or POSTAL.search(re.sub(r"[ .,'’-]+", " ", folded)):
         return False
     # German prepositional street names often lack a road suffix. Keep the original for output.
-    folded = re.sub(r"\b(\w+) (?:am|im|an der) (main|rhein|oder|breisgau|neckar|bodensee|donau)\b", r"\1 \2", folded, flags=re.I)
+    folded = re.sub(r"\b(\w+)[ -]+(?:am|im|an[ -]+der)[ -]+(main|rhein|oder|breisgau|neckar|bodensee|donau)\b", r"\1 \2", folded, flags=re.I)
     folded = re.sub(r"\b(?:(?:unter|an|auf|in|vor|hinter|bei|neben)[ .,-]+de[mnr]|am|im|zum|zur)[ .,-]+(\w+)", r"\1strasse", folded, flags=re.I)
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
     flat = [t for part in components for t in part]
@@ -435,14 +435,22 @@ def place_label(name):
         return False
     if len(area) >= 3 and area[:2] == ["city", "hall"] and area[2] in {"park", "plaza", "square", "gardens", "green"}:
         tail = re.sub(r"\b([a-z]) ([a-z])$", lambda m: "".join(m.groups()) if "".join(m.groups()).upper() in REGION_CODES else m[0], " ".join(area[3:])).split()
-        locality = tail[:-1] if tail and tail[-1].upper() in REGION_CODES else tail
+        region = tail and tail[-1].upper() in REGION_CODES and (tail[-1] not in DIRECTIONS or tail[-3:-1] == ["grand", "island"])
+        locality = tail[:-1] if region else tail
         count = address_prefix(REGION.sub("", " ".join(locality)), locality, tail)
         if tail[-1:] == ["ct"] and count == len(locality) and not any(" ".join(locality[-n:]) in CT_LOCALITIES for n in (1, 2)):
             return False
-        tail = locality[:count]
-        if tail and (tail[0] in GEOGRAPHY or locality[count:count + 1] == ["st"] and tail[-1] not in {"downtown", "midtown", "uptown"}):
+        # Remove the landmark and recognized locality only. Check the remainder like any other label.
+        if not count:
+            return True
+        if (locality[0] in GEOGRAPHY and count == len(tail) and len(components[0]) != 3 or
+                locality[count:count + 1] == ["st"] and locality[count - 1] not in {"downtown", "midtown", "uptown"}):
             return False
-        return ADDRESS_WORDS.isdisjoint(tail) and all(len(w) > 1 and not w.endswith(ROAD_ENDINGS) and not HOUSE_NUMBER.fullmatch(w) for w in tail)
+        flat = locality[:count]
+        if not ADDRESS_WORDS.isdisjoint(flat) or any(len(w) == 1 or w.endswith(ROAD_ENDINGS) for w in flat):
+            return False
+        components = [flat]
+        directions, area = direction_context(flat)
     if re.fullmatch(r"apt(?: france)?|halle marktplatz|(?:royal albert hall kensington gardens|buckingham palace st james park)(?: london)?", " ".join(area)):
         return True
     candidates, borders, offset = [], set(), 0
@@ -484,7 +492,7 @@ def place_label(name):
                 continue
             dwelling |= word in PREMISES and not (word == "house" and j and words[j - 1] == "opera" and opera_sites)
             if (number := HOUSE_NUMBER.fullmatch(word)) and (j == len(words) - 1 or not PREMISES.isdisjoint(area)
-                    or j and words[j - 1] not in {"les", "los", "las", "le", "la", "el", "des"}):
+                    or start + j and flat[start + j - 1].casefold() not in {"les", "los", "las", "le", "la", "el", "des"}):
                 return False
             dwelling |= bool(number)
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
