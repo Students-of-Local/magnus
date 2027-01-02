@@ -3002,13 +3002,15 @@ test("pinned local history distinguishes observations, claims and people", async
     "West Point, New York","North Island, New Zealand","Hyde Park, Sydney, New South Wales, Australia","Building A, University Campus","Hyde Park, Sydney NSW, Australia","Hyde Park, Sydney, NSW, Australia","City Park, Melbourne VIC, Australia",
     ...["Royal Albert Hall, Kensington Gardens, London","City Hall Park, New York",...["",", MA",", Massachusetts"].map(s=>"City Hall Square, Boston"+s),"Halle, Marktplatz","улица Ленина, Москва","Дом книги, Москва","Дом культуры, Москва","City Hall Park New York NY","City Hall Square, Copenhagen, Denmark",
       ...["Downtown, New Haven, CT","Federal Way, WA","College Place, WA","Mountlake Terrace, WA","Burlington, VT","Burlington, Vermont","Seattle, WA","Manhattan, New York, NY","Manhattan, New York","New York City, NY","New York City"].map(c=>"City Hall Park, "+c),
-      ...["Park","Square","Gardens","Green","Plaza"].flatMap(v=>["Grand Island, NE","College Station, TX","Falls Church, VA","Park City, UT","Beverly Hills, CA","Colorado Springs, CO","Green Bay, WI","Salt Lake City, UT","Three Rivers, CT","New Haven, CT","Hartford, CT","St. Louis, MO"].map(c=>"City Hall "+v+", "+c))].flatMap(name=>[name,name.toUpperCase(),name.toLowerCase(),name.replaceAll(", "," "),name.replace(/, (?=[^,]+$)/," ")]),
+      ...["Park","Square","Gardens","Green","Plaza"].flatMap(v=>["Grand Island, NE","College Station, TX","Falls Church, VA","Falls Church, Virginia","Park City, UT","Beverly Hills, CA","Colorado Springs, CO","Green Bay, WI","Salt Lake City, UT","Three Rivers, CT","New Haven, CT","Hartford, CT","St. Louis, MO"].map(c=>"City Hall "+v+", "+c))].flatMap(name=>[name,name.toUpperCase(),name.toLowerCase(),name.replaceAll(", "," "),name.replace(/, (?=[^,]+$)/," ")]),
     ...["Bennelong Point","Circular Quay","Sydney Harbor","Sydney Harbour"].flatMap(p=>["The Sydney Opera House, "+p+", Australia",...[", Sydney, New South Wales"," Sydney, New South Wales",", Sydney Harbor"].map(s=>"Sydney Opera House, "+p+s+", Australia"),"Sydney Opera House, "+p+", Sydney"]),
-    "Rose Cottage, Lane County, Oregon","Rose Cottage, St. Louis","Rose Cottage, Road Town, BVI","Sydney Opera House, Sydney Harbor, Australia",
+    "Rose House, Ulm an der Donau","Rose Cottage, Lane County, Oregon","Rose Cottage, St. Louis","Rose Cottage, Road Town, BVI","Sydney Opera House, Sydney Harbor, Australia",
     ...["New Haven","Hartford","New London"].flatMap(city=>[" CT",", CT"," CT, US",", CT, USA"].map(state=>"Rose Cottage, "+city+state)),
     ...["Rose House, Frankfurt am Main","Rose Lodge, Frankfurt am Main","Rose Lodge, Freiburg im Breisgau"].flatMap(c=>[c,c.replaceAll(" ","  "),c.replace(" am ","  am ")]),
-    "Nine Elms, London","Five Dock, NSW","Am Markt, Leipzig","La Rambla, Barcelona","Four Corners","Two Harbors, MN","Thousand Islands","Twenty-Nine Palms","Cottage Grove, OR","Court House, VA","Road Town, BVI"])];
+    "Liguria, Cinque Terre, Italy","Monterosso, Cinque Terre, Italy","Québec, Trois-Rivières","Nine Elms, London","Five Dock, NSW","Am Markt, Leipzig","La Rambla, Barcelona","Four Corners","Two Harbors, MN","Thousand Islands","Twenty-Nine Palms","Cottage Grove, OR","Court House, VA","Road Town, BVI"])];
   const excluded = ["Building A, Park St. Paul, MN","Building A, Park St. Louis MO","BP ABC, Paris","B.P. ABC, Paris",...[" ",", "].flatMap(a=>[" ",", "].map(b=>"Neumarkt"+a+"zwölf"+b+"Bonn")),
+    ...[". "," ","."].flatMap(s=>["Calle Mayor, Depto"+s+"B, Madrid","Rue de Rivoli, App"+s+"B, Paris"]),
+    ...[" ",", ","-"].flatMap(s=>["Haus A"+s+"Am Rhein, Köln","Hauptstraße zwölf"+s+"A, Berlin"]),"Hauptstraße zwölfA, Berlin","Hauptstraße zwölfAB, Berlin",
     "La Rambla, número doce, Barcelona","Am Markt zwölf, Leipzig","Am Markt, Haus zwölf, Leipzig","Haus A, Am Markt, Berlin","Mercado, número doce, Madrid"," ", ".", ",", "'", "---", "’", ", .-'",
     ...["Halle","Messe Halle","Main Halle","Exhibition Hall"].flatMap(name=>[name+", Upper Hauptstraße, Berlin",name+", Upper Main Place, Springfield"]),
     ...["Square","Park","Gardens","Green","Plaza"].flatMap(s=>["Building A, Old Hall "+s+", Springfield","Old Hall "+s+", Building A, Springfield"]),
@@ -3056,8 +3058,7 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["Building A","Palace B","Warehouse A","Halle H","Halle AA","Halle PH","Atelier AB","Halle, AA"].flatMap(unit=>["Harbor","Harbour","Bay","River"].flatMap(w=>[unit+", Elm "+w+", Springfield","Elm Opera House, "+unit+", Elm "+w+", Springfield","Elm Opera House, Elm "+w+", "+unit])),
     ..."Cove Cv Trace Trce Cir Circle Cres Crescent Ter Terr Terrace Ct Court Ln Lane".split(" ").flatMap(s=>["One Main "+s+" NW, Springfield","Ten Elm "+s+", Ottawa"]),
     "One Main Cir NW, Washington, DC","One Main Ter, Springfield","Flat Two, London","Flat B, London","Ten, Elm Terrace, Springfield","Main Cir NW Washington DC","One Main St NW Washington DC","One Main St NW, Washington DC","Main St NW Washington DC","One College Place, WA",
-    "Ten Park Way","One Main Crescent, Ottawa","Ten Elm Circle","One Main St. N.E. Washington","One Main St Springfield","Ｏｎｅ Main Way","\u0301Orphan",
-    "A \u0301B","Main St NW, Washington, DC","The Cottage, Main St. West, Toronto","The Cottage, Main St W, Hamilton, ON","Main St. N.E.","Main St.W",
+    "Ten Park Way","One Main Crescent, Ottawa","Ten Elm Circle","One Main St. N.E. Washington","One Main St Springfield","Ｏｎｅ Main Way","\u0301Orphan","A \u0301B","Main St NW, Washington, DC","The Cottage, Main St. West, Toronto","The Cottage, Main St W, Hamilton, ON","Main St. N.E.","Main St.W",
     "One Infinite Loop","Broadway Ct","Market St., Springfield","Twenty-One Broadway","The Cottage, Two Old Mill","One Main Street, Springfield","Flat Two, Ten Downing Mews, London"];
   const labels = [...excluded,...localities].flatMap(name=>[name,{"@type":"Place",name}]);
   // Keep each synchronous input below 128 KiB while checking every label against every field.
@@ -3068,10 +3069,8 @@ test("pinned local history distinguishes observations, claims and people", async
   const places = ["Paris","New Haven, CT","East St. Louis","Mount St. Helens"];
   const artwork = obs("2020-01-01T20:00:00-06:00", {"@type":"Painting",name:"Garden",artist:[{name:"J. Reed"},person],dateCreated:"1911",
     locationCreated:[{"@type":["Place"],name:"São Paulo",address:"SENTINEL"},...places],
-    contentLocation:"Kyoto", spatialCoverage:{"@type":["Place","City"],name:["Lyon",null,"Lyons"],geo:"SENTINEL"}
-  });
-  artwork.page.json_ld[0]["@graph"].push(
-    {"@type":"Movie",name:"The Bridge",director:person,locationCreated:[...labels.slice(0,excluded.length*2),
+    contentLocation:"Kyoto", spatialCoverage:{"@type":["Place","City"],name:["Lyon",null,"Lyons"],geo:"SENTINEL"}});
+  artwork.page.json_ld[0]["@graph"].push({"@type":"Movie",name:"The Bridge",director:person,locationCreated:[...labels.slice(0,excluded.length*2),
       {"@type":"Person",name:"SENTINEL"}, "48.85, 2.35", {"@type":"Place",name:"12 Main Street"},
       {"@type":["Place","Person"],name:"SENTINEL"},{"@type":["Place","PostalAddress"],name:"SENTINEL"}]},
     {"@type":["Person","Photograph"],name:"Alex",locationCreated:"SENTINEL"},
@@ -3082,11 +3081,9 @@ test("pinned local history distinguishes observations, claims and people", async
   const credits = run(lines([artwork,post])), graph = "/page/json_ld/0/@graph/", root = graph+"0", laterTime="2020-01-02T02:00:00+00:00";
   assert.deepEqual(credits.profiles[id].map(e=>[e.line,e.role,e.claim_pointer,e.pointer,e.seen_utc]),[
     [1,"artist",root,root+"/artist/1",laterTime],[1,"director",graph+"1",graph+"1/director",laterTime],
-    [2,"author",graph+"0",graph+"0/author","2020-01-01T23:30:00+00:00"],
-    ...["creator","composer"].map(role=>[2,role,graph+"1",graph+"1/"+role,"2020-01-01T23:30:00+00:00"])
+    [2,"author",graph+"0",graph+"0/author","2020-01-01T23:30:00+00:00"], ...["creator","composer"].map(role=>[2,role,graph+"1",graph+"1/"+role,"2020-01-01T23:30:00+00:00"])
   ]);
-  const ordered = obs(first.seen,{"@type":"Movie",director:person,self:person,
-    "@graph":[{"@type":"Book",editor:person,author:person}],creator:[person,[null,person]],artist:person});
+  const ordered = obs(first.seen,{"@type":"Movie",director:person,self:person,"@graph":[{"@type":"Book",editor:person,author:person}],creator:[person,[null,person]],artist:person});
   assert.deepEqual(run(lines([ordered])).profiles[id].map(e=>[e.role,e.claim_pointer,e.pointer]),[
     ["director",root,root+"/director"], ...["editor","author"].map(role=>[role,root+"/@graph/0",root+"/@graph/0/"+role]),
     ["creator",root,root+"/creator/0"],["creator",root,root+"/creator/1/1"],["artist",root,root+"/artist"]

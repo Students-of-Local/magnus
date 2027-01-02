@@ -292,7 +292,7 @@ STREET_SUFFIX = frozenset("st street rd road av ave avenue dr drive ln lane blvd
 ROAD_TYPES = frozenset("""strasse straße weg gasse platz via viale piazza vicolo corso strada rue calle rambla paseo alameda rua avenida travessa camino chemin quai
     улица ул бульвар бул б проспект просп пр переулок пер шоссе ш набережная наб площадь пл проезд проулок тракт аллея тупик линия""".split())
 NORDIC_ROADS = tuple("gatan gata vagen vag veien vei veg vegen vej gade gaden gate gaten".split())
-ROAD_ENDINGS = NORDIC_ROADS + tuple("strasse str weg gasse platz allee damm steig chaussee straat laan plein gracht steeg straatje kuja tie katu".split())
+ROAD_ENDINGS = NORDIC_ROADS + tuple("strasse str weg gasse platz markt allee damm steig chaussee straat laan plein gracht steeg straatje kuja tie katu".split())
 STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """place way circle crescent terrace broadway loop close cl walk square sq row trail trl box plaza plz
     grove grv alley aly path pth route rte expressway expy turnpike tpke arcade arc gardens gdns point pt heights hts commons cmns park pk drv crt
     bypass byp crossing xing center centre ctr junction jct ridge rdg view vw pass bend bnd wharf quay esplanade mall manor mnr villas village vlg
@@ -310,7 +310,7 @@ CT_LOCALITIES = frozenset(("new haven|west haven|east haven|north haven|hartford
     "new london|bridgeport|greenwich|waterbury|norwalk|danbury|new britain|milford|fairfield|middletown").split("|"))
 DIRECTIONS = frozenset("n s e w ne nw se sw north south east west northeast northwest southeast southwest".split())
 UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse".split())
-APARTMENTS = frozenset("wohnung wohnungseinheit whg woning apartamento appartamento appartement appt piso apartman квартира кв".split())
+APARTMENTS = frozenset("wohnung wohnungseinheit whg woning apartamento appartamento appartement appt piso apartman квартира кв depto dpto dto departamento apto app appart appto ap zi zimmer aptmt dept flatlet".split())
 NUMBERED_UNITS = APARTMENTS.union("дом д корпус корп строение стр владение вл подъезд офис помещение пом этаж литер литера участок уч".split())
 PREMISES = NUMBERED_UNITS.union("""building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer cottage residence haus gebaude gebaeude bau
     geb blok gebouw huis gebouwdeel batiment bat immeuble maison edificio edif palazzo palazzina fabbricato stabile scala casa bloco
@@ -334,7 +334,7 @@ SAINT_NAMES = frozenset("""albans andrews augustine catherine clair cloud david 
 VENUES = PREMISES.union("uptown midtown downtown park plaza museum square garden gardens bridge station theater theatre gallery library center centre hall cathedral "
                         "arch stadium memorial monument palace chapel university arena airport opera abbey basilica aquarium courthouse zoo amphitheater lighthouse castle".split())
 GEOGRAPHY = frozenset("""rivers hills oaks lakes forks springs bridges falls islands peaks pines cities corners points palms harbors harbours sisters
-    elms dock docks dials mountains valleys beaches rocks cliffs wells canyons ponds parks trees meadows creeks bays""".split())
+    elms dock docks dials mountains valleys beaches rocks cliffs wells canyons ponds parks trees meadows creeks bays terre rivieres montagnes alpes lagos castella laghi lacs collines iles vallees islas rios""".split())
 CJK_NUMBER = "[〇零一二三四五六七八九十百千万萬壱壹弐贰貳参參叁肆伍陸陆柒捌玖拾佰仟廿卅两兩]"
 POSTAL = re.compile(r"^(?=.*\b(?:rural|r ?r|r ?f ?d|h ?c|highway contract|route|rte?|r ?d|hcr)\b).*\b(?:box(?:es)?|bx|drawer|bag|bin)\b|"
                     r"\b(?:(?:(?:(?:[a-z] ?)?p ?o|post(?:al)?(?: ?office)?|locked|private)(?: ?mail)?|mail|letter) ?(?:box(?:es)?|bx|drawer|bag|bin)|"
@@ -422,7 +422,9 @@ def place_label(name):
     if POSTAL.search(folded) or POSTAL.search(re.sub(r"[ .,'’-]+", " ", folded)):
         return False
     # German prepositional street names often lack a road suffix. Keep the original for output.
-    folded = re.sub(r"\b(\w+)[ -]+(?:am|im|an[ -]+der)[ -]+(main|rhein|oder|breisgau|neckar|bodensee|donau)\b", r"\1 \2", folded, flags=re.I)
+    folded = re.sub(r"\b(\w{3,})[ -]+(?:am|im|an[ -]+der)[ -]+(main|rhein|oder|breisgau|neckar|bodensee|donau)\b",
+                    lambda m: m[0] if m[1].casefold() in PREMISES or m[1].casefold() in DIRECTIONS or
+                    folded[:m.start()].rsplit(",", 1)[-1].strip(" -").casefold() in PREMISES else m[1] + " " + m[2], folded, flags=re.I)
     folded = re.sub(r"\b(?:(?:unter|an|auf|in|vor|hinter|bei|neben)[ .,-]+de[mnr]|am|im|zum|zur)[ .,-]+(\w+)", r"\1strasse", folded, flags=re.I)
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
     flat = [t for part in components for t in part]
@@ -435,9 +437,9 @@ def place_label(name):
         return False
     if len(area) >= 3 and area[:2] == ["city", "hall"] and area[2] in {"park", "plaza", "square", "gardens", "green"}:
         tail = re.sub(r"\b([a-z]) ([a-z])$", lambda m: "".join(m.groups()) if "".join(m.groups()).upper() in REGION_CODES else m[0], " ".join(area[3:])).split()
-        region = tail and tail[-1].upper() in REGION_CODES and (tail[-1] not in DIRECTIONS or tail[-3:-1] == ["grand", "island"])
-        locality = tail[:-1] if region else tail
-        count = address_prefix(REGION.sub("", " ".join(locality)), locality, tail)
+        region = tail and tail[-1].upper() in REGION_CODES and (tail[-1] not in DIRECTIONS or tail[-3:-1] == ["grand", "island"] or tail[-2:-1] == ["city"])
+        locality = tail[:-1] if region else REGION.sub("", " ".join(tail)).split()
+        count = address_prefix(" ".join(locality), locality, tail)
         if tail[-1:] == ["ct"] and count == len(locality) and not any(" ".join(locality[-n:]) in CT_LOCALITIES for n in (1, 2)):
             return False
         # Remove the landmark and recognized locality only. Check the remainder like any other label.
@@ -492,9 +494,10 @@ def place_label(name):
                 continue
             dwelling |= word in PREMISES and not (word == "house" and j and words[j - 1] == "opera" and opera_sites)
             if (number := HOUSE_NUMBER.fullmatch(word)) and (j == len(words) - 1 or not PREMISES.isdisjoint(area)
-                    or start + j and flat[start + j - 1].casefold() not in {"les", "los", "las", "le", "la", "el", "des"}):
+                    or start + j and words[j + 1] not in GEOGRAPHY and flat[start + j - 1].casefold() not in {"les", "los", "las", "le", "la", "el", "des"}):
                 return False
-            dwelling |= bool(number)
+            dwelling |= bool(number) or word not in STREET_FORMS and word not in GEOGRAPHY and any(
+                len(stem) >= 3 and (stem in NUMBERS or HOUSE_NUMBER.fullmatch(stem)) for stem in (word[:-1], word[:-2]))
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
         for i in roads:
             word, following = words[i], words[i + 1] if i + 1 < len(words) else ""
