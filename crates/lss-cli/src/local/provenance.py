@@ -321,14 +321,14 @@ REGION = re.compile(r" (?:alabama|alaska|arizona|arkansas|california|colorado|co
     r"kansas|kentucky|louisiana|maine|maryland|massachusetts|michigan|minnesota|mississippi|missouri|montana|nebraska|nevada|new hampshire|new jersey|"
     r"new mexico|new york|north carolina|north dakota|ohio|oklahoma|oregon|pennsylvania|rhode island|south carolina|south dakota|tennessee|texas|utah|"
     r"vermont|virginia|washington|west virginia|wisconsin|wyoming|district of columbia|alberta|british columbia|manitoba|new brunswick|"
-    r"newfoundland and labrador|northwest territories|nova scotia|nunavut|ontario|prince edward island|quebec|saskatchewan|yukon|suffolk|auckland|london|"
+    r"newfoundland and labrador|northwest territories|nova scotia|nunavut|ontario|prince edward island|quebec|saskatchewan|yukon|suffolk|auckland|london|(?:east|west) sussex|"
     r"new south wales|south australia|western australia)(?: state)?$")
-COUNTRY = re.compile(r" (?:u ?s(?: ?a)?|united states(?: of america)?|canada|england|u ?k|united kingdom|"
+COUNTRY = re.compile(r" (?:u ?s(?: ?a)?|united states(?: of america)?|canada|(?:england |scotland |wales )?(?:u ?k|g ?b|(?:great )?britain|united kingdom)|england|scotland|wales|"
                      r"new zealand|australia|south africa|south sudan|(?:north|south) korea|north macedonia)$")
 LANDMARK = re.compile(r" (?:national volcanic monument|national monument|national park|state park|historic district)$")
 REGION_CODES = frozenset("""AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI
     SC SD TN TX UT VT VA WA WV WI WY AB BC MB NB NL NS NT NU ON PE QC SK YT ACT NSW QLD SA TAS VIC""".split())
-DOTTED_CODE = re.compile(r"\b(?:" + "|".join(r"\. *".join(c) for c in sorted(REGION_CODES | {"US", "USA", "UK"}, key=len, reverse=True)) + r")\b", re.I)
+DOTTED_CODE = re.compile(r"\b(?:" + "|".join(r"\. *".join(c) for c in sorted(REGION_CODES | {"US", "USA", "UK", "GB"}, key=len, reverse=True)) + r")\b", re.I)
 SAINT_PLACES = frozenset("""bay-louis bury-edmunds fort-james fort-john lake-clair lake-louis mont-michel mount-helens mt-helens port-joe port-lucie
     port-john cape-george fort-george""".split())
 SAINT_NAMES = frozenset("""albans andrews augustine catherine clair cloud david edmunds francis george helens james john joseph lawrence louis lucia
@@ -423,7 +423,12 @@ def place_label(name):
     folded = re.sub(r"(?<=\w)['’]s\b", "", folded, flags=re.I)
     if POSTAL.search(folded) or POSTAL.search(re.sub(r"[ .,'’-]+", " ", folded)):
         return False
-    folded = DOTTED_CODE.sub(lambda m: m[0].replace(".", "").replace(" ", ""), folded)
+    folded = DOTTED_CODE.sub(lambda m: m[0].replace(".", "").replace(" ", ""), folded.rstrip(" .,"))
+    civic = re.sub(r"\b(?:museo|palazzo|teatro|centro|archivio|ospedale|tempio|parco) civico(?= *,| di | del | della |$)", "istituto", folded.casefold())
+    words = " ".join(re.findall(r"\w+", civic))
+    floor = r"(?:primo|secondo|terzo|quarto|quinto|sesto|settimo|ottavo|nono|\w*decimo|\w+esimo|terra|rialzato|ammezzato|seminterrato|interrato|[a-z]{1,2}|[ivxlcdm]+)"
+    if re.search(rf"\b(?:civ(?:ic[oi])? (?!museo |teatro |ospedale )\w+|{floor} piano|piano (?!di |di$){floor})\b", words):
+        return False
     # German prepositional street names often lack a road suffix. Keep the original for output.
     folded = re.sub(r"\b(\w{3,})[ -]+(?:am|im|an[ -]+der)[ -]+(main|rhein|oder|breisgau|neckar|bodensee|donau)\b",
                     lambda m: m[0] if m[1].casefold() in PREMISES or m[1].casefold() in DIRECTIONS or
