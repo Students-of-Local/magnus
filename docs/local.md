@@ -203,6 +203,10 @@ Supply one PNG or JPEG on stdin, up to 8 MiB. The CLI checks the declared dimens
 
 Only a literal HTTP origin with an explicit port on `127.0.0.1` or `[::1]` works. Leave OCR credentials unset. This CLI mode uses no proxy, redirects, downloads or fallback. It rejects schemas, paths, URLs, incomplete generations and responses over 1 MiB. The request timeout is capped at 90 seconds. If a page fails, try a tighter crop with the same reader.
 
+## Use a trusted renderer
+
+Only use `--browser` with an executable you trust and a page you are willing to load. If a launcher exits but its helper keeps writing, cancelling the read or hitting the byte or time limit stops the request's process group on Unix or job on Windows. On Unix the group leader supervises the renderer, collects its exit status and watches the request socket. This lets the renderer wait for all of its own children. When a read finishes, Magnus waits up to 500 ms for the supervisor to acknowledge shutdown and close its socket. If shutdown cannot be confirmed, Magnus rejects the page. Hosts that discard child status cannot start local renderers. A renderer can still run scripts and load other resources. This cleanup does not isolate hostile programs or catch workers that leave the group.
+
 ## Read a saved web page offline
 
 Use `ms page < saved.html` to inspect a copy without opening it in a browser. The command reads stdin before loading configuration. It never requests links, images, stylesheets, redirects or scripts. The original download is a separate activity and can disclose your address.
