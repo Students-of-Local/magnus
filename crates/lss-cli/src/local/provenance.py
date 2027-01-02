@@ -369,6 +369,8 @@ HOUSE_NUMBER = re.compile(
     r"yksi|kaksi|kolme|nelja|viisi|kuusi|seitseman|kahdeksan|yhdeksan|kymmenen|sata|sataa|toista|kymmenta|tuhat){1,7}")
 NUMBERS = frozenset("""zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen
     nineteen twenty thirty forty fifty sixty seventy eighty ninety hundred thousand""".split())
+# The lookbehind requires a nonempty number even for the optional compound forms.
+NUMBER_CODE = re.compile(rf"(?:{HOUSE_NUMBER.pattern}|{'|'.join(sorted(NUMBERS))})(?<=\w)(?:..|[ivxlcdm]{{3,}}|bis|ter|quater|quinquies|sexies|septies|octies|nonies|decies)")
 ADDRESS_WORDS = PREMISES | UNITS | NUMBERS | STREET_PREFIX | STREET_SUFFIX
 
 
@@ -426,6 +428,8 @@ def place_label(name):
                     lambda m: m[0] if m[1].casefold() in PREMISES or m[1].casefold() in DIRECTIONS or
                     folded[:m.start()].rsplit(",", 1)[-1].strip(" -").casefold() in PREMISES else m[1] + " " + m[2], folded, flags=re.I)
     folded = re.sub(r"\b(?:(?:unter|an|auf|in|vor|hinter|bei|neben)[ .,-]+de[mnr]|am|im|zum|zur)[ .,-]+(\w+)", r"\1strasse", folded, flags=re.I)
+    if folded.partition(" ")[0].casefold() in {"via", "piazza", "viale", "corso", "strada", "vicolo"}:
+        folded = re.sub(r", *(?:mi|fi|rm|ve|to|bo|ge|na|pa|ba|vr|tn|pd|bs|pi|si|lu|pr|mo|fe|pg|ts)(?:,? *ital(?:ia|y))?$", "", folded, flags=re.I)
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
     flat = [t for part in components for t in part]
     directions, area = direction_context(flat)
@@ -450,7 +454,7 @@ def place_label(name):
                 locality[count:count + 1] == ["st"] and locality[count - 1] not in {"downtown", "midtown", "uptown"}):
             return False
         flat = locality[:count]
-        if not ADDRESS_WORDS.isdisjoint(flat) or any(len(w) == 1 or w.endswith(ROAD_ENDINGS) for w in flat):
+        if not ADDRESS_WORDS.isdisjoint(flat) or any(len(w) == 1 or w.endswith(ROAD_ENDINGS) and not w.endswith("gate") for w in flat):
             return False
         components = [flat]
         directions, area = direction_context(flat)
@@ -500,11 +504,10 @@ def place_label(name):
             if (number := HOUSE_NUMBER.fullmatch(word)) and (j == len(words) - 1 or not PREMISES.isdisjoint(area)
                     or start + j and words[j + 1] not in GEOGRAPHY and flat[start + j - 1].casefold() not in {"les", "los", "las", "le", "la", "el", "des"}):
                 return False
-            # Short stems overlap ordinary names. Require road evidence or a case-independent unit code.
+            locality_name = word in {"nice", "milan"} and area[start + j + 1:] in ([], ["italy"], ["italia"], ["france"]) or j and words[j - 1] == "di" and word == "trevi"
             single = word[:-1] if explicit_road or len(word) > 4 else ""
-            double = word[:-2] if len(word) >= 6 or re.search(r"(?:[a-d]{2}|(.)\1|[b-df-hj-np-tv-z]{2})$", word) else ""
-            dwelling |= bool(number) or word not in STREET_FORMS and word not in GEOGRAPHY and any(
-                stem in NUMBERS or HOUSE_NUMBER.fullmatch(stem) for stem in (single, double))
+            dwelling |= bool(number) or not locality_name and word not in STREET_FORMS and word not in GEOGRAPHY and bool(
+                single in NUMBERS or HOUSE_NUMBER.fullmatch(single) or NUMBER_CODE.fullmatch(word))
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
         for i in roads:
             word, following = words[i], words[i + 1] if i + 1 < len(words) else ""
