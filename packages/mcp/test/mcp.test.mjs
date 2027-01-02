@@ -3035,17 +3035,17 @@ test("pinned local history distinguishes observations, claims and people", async
     ...["Building A","Palace B","Warehouse A","Halle H","Halle AA","Halle PH","Atelier AB","Halle, AA"].flatMap(unit=>["Harbor","Harbour","Bay","River"].flatMap(w=>[unit+", Elm "+w+", Springfield","Elm Opera House, "+unit+", Elm "+w+", Springfield","Elm Opera House, Elm "+w+", "+unit])),
     ..."Cove Cv Trace Trce Cir Circle Cres Crescent Ter Terr Terrace Ct Court Ln Lane".split(" ").flatMap(s=>["One Main "+s+" NW, Springfield","Ten Elm "+s+", Ottawa"]), "One Main Cir NW, Washington, DC","One Main Ter, Springfield","Flat Two, London","Flat B, London","Ten, Elm Terrace, Springfield","Main Cir NW Washington DC","One Main St NW Washington DC","One Main St NW, Washington DC","Main St NW Washington DC","One College Place, WA",
     "Ten Park Way","One Main Crescent, Ottawa","Ten Elm Circle","One Main St. N.E. Washington","One Main St Springfield","Ｏｎｅ Main Way","\u0301Orphan","A \u0301B","Main St NW, Washington, DC","The Cottage, Main St. West, Toronto","The Cottage, Main St W, Hamilton, ON","Main St. N.E.","Main St.W", "One Infinite Loop","Broadway Ct","Market St., Springfield","Twenty-One Broadway","The Cottage, Two Old Mill","One Main Street, Springfield","Flat Two, Ten Downing Mews, London"];
-  const labels = [...excluded,...localities].flatMap(name=>[name,{"@type":"Place",name}]);
-  // Keep each synchronous input below 128 KiB while checking every label against every field.
-  for (const field of ["locationCreated","contentLocation","spatialCoverage"]) for (const [j,suffix] of ["","/name"].entries()) {
-    const checked = run(lines([obs(first.seen,{"@type":"Painting",[field]:labels.filter((_,i)=>i%2===j)})])).pages[url][0].claims[0];
-    assert.deepEqual(checked[field],localities.map((name,i)=>({name,pointer:checked.pointer+"/"+field+"/"+(excluded.length+i)+suffix})));
+  const mixed = excluded.flatMap(name=>[name,{"@type":"Place",name}]);
+  for (const field of ["locationCreated","contentLocation","spatialCoverage"]) for (const suffix of ["","/name"]) for (let start=0;start<excluded.length;start+=700) {
+    const batch = excluded.slice(start,start+700), values = [...batch,...localities].map(name=>suffix ? {"@type":"Place",name} : name);
+    const checked = run(lines([obs(first.seen,{"@type":"Painting",[field]:values})])).pages[url][0].claims[0];
+    assert.deepEqual(checked[field],localities.map((name,i)=>({name,pointer:checked.pointer+"/"+field+"/"+(batch.length+i)+suffix})));
   }
   const places = ["Paris","New Haven, CT","East St. Louis","Mount St. Helens"];
   const artwork = obs("2020-01-01T20:00:00-06:00", {"@type":"Painting",name:"Garden",artist:[{name:"J. Reed"},person],dateCreated:"1911",
     locationCreated:[{"@type":["Place"],name:"São Paulo",address:"SENTINEL"},...places],
     contentLocation:"Kyoto", spatialCoverage:{"@type":["Place","City"],name:["Lyon",null,"Lyons"],geo:"SENTINEL"}});
-  artwork.page.json_ld[0]["@graph"].push({"@type":"Movie",name:"The Bridge",director:person,locationCreated:[...labels.slice(0,excluded.length*2),
+  artwork.page.json_ld[0]["@graph"].push({"@type":"Movie",name:"The Bridge",director:person,locationCreated:[...mixed,
       {"@type":"Person",name:"SENTINEL"}, "48.85, 2.35", {"@type":"Place",name:"12 Main Street"},
       {"@type":["Place","Person"],name:"SENTINEL"},{"@type":["Place","PostalAddress"],name:"SENTINEL"}]},
     {"@type":["Person","Photograph"],name:"Alex",locationCreated:"SENTINEL"},
