@@ -434,6 +434,16 @@ async fn crop_matches_the_candidate_only_and_preserves_variable_timing() {
             "0.29,0.29,0.02,0.02",
         ),
         (
+            "precise.png",
+            "color=black:s=100x100,format=rgb24,drawbox=13:6:1:1:white:fill",
+            "0.13333333333333333,0.06999999999999999,0.00666666666666667,0.00000000000000001",
+        ),
+        (
+            "crossing.png",
+            "color=black:s=100x100,format=rgb24,drawbox=49:49:2:2:white:fill",
+            "0.499999999999999999,0.499999999999999999,2e-18,2e-18",
+        ),
+        (
             "partial.png",
             "color=black:s=100x100,format=rgb24,drawbox=1:1:1:1:white:fill",
             "0.019,0.019,0.0005,0.0005",
