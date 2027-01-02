@@ -33,6 +33,59 @@ def node(parent, text="SENTINEL", **extra):
     return {"parent": parent, "message": {**msg, **extra}}
 
 
+def test_repaired_exports(folder):
+    text = folder / "log.md"
+    text.write_bytes(b"password:\r\nSENTINEL\r\npublic note\nsecret:\n\nSENTINEL\nsecond public note\n"
+                     b"Authorization: Bearer\nSENTINEL\nsecret=other password:\nSENTINEL\n")
+    call("build", text)
+    assert b"SENTINEL" not in db.read_bytes() and not call("search", "SENTINEL")["hits"]
+    assert sorted(h["line"] for h in call("search", "public")["hits"]) == [3, 7]
+
+    history = folder / "conversations.json"
+    previous = db.read_bytes()
+    for field, value in [("metadata", None), ("recipient", None), ("metadata", []),
+                         ("recipient", 1), ("id", "🙂" * 257)]:
+        active = node(None, "ordinary text")
+        if value is None:
+            del active["message"][field]
+        else:
+            active["message"][field] = value
+        history.write_text(json.dumps([{"id": "t", "current_node": "n", "mapping": {"n": active}}]))
+        call("build", text, history, fail=True)
+        assert db.read_bytes() == previous
+
+    logs = folder / "events.jsonl"
+    ids = ["a b", "a  b", "password=SENTINEL", "password=other", "🙂" * 256]
+    logs.write_text("\n".join(json.dumps(row(n, "same Authorization: Bearer\nSENTINEL", id=k, thread="t")) for n, k in enumerate(ids)))
+    call("build", logs)
+    assert b"SENTINEL" not in db.read_bytes()
+    found = sorted(call("search", "same")["hits"], key=lambda h: h["record_no"])
+    assert [h["record_no"] for h in found] == [1, 2, 3, 4, 5]
+    assert found[0]["message"] == found[1]["message"] and found[2]["message"] == found[3]["message"]
+    assert found[4]["message"] == ids[4]
+    previous = db.read_bytes()
+    for field in ("thread", "id"):
+        for content in ("", "visible"):
+            logs.write_text(json.dumps(row(1, content, **{field: "x" + " " * 1024})))
+            call("build", text, logs, fail=True)
+            assert db.read_bytes() == previous
+
+
+def test_numeric_context(folder):
+    path = folder / "numeric.txt"
+    path.write_text("+44 20 - 7946 0958\n7946 0958 - 1234\n7946 0958, 1234\n"
+                    "dc:192.0.2.1\nabc:192.0.2.1\n2001:db8::192.0.2.1\n"
+                    "client:2001:db8::1 555-0100\n555-0100 client:2001:db8::1\n"
+                    "2001:db8::1 555-0100\n555-0100 2001:db8::1\n", encoding="utf-8")
+    call("build", path)
+    def lines(q, key="hits"):
+        return sorted(h["line"] for h in call("search", "--literal", q)[key])
+    assert lines("7946 0958") == [3] and lines("7946 0958", "possible") == [1, 2]
+    assert lines("+44 20 - 7946 0958") == [1]
+    assert lines("192.0.2.1") == [4, 5] and lines("2001:db8::192.0.2.1") == [6]
+    assert lines("555-0100") == [7, 8, 9, 10] and not lines("555-0100", "possible")
+
+
 def test_identifier_fields(folder):
     path = folder / "incident.txt"
     path.write_text("email=a@example.org src:192.0.2.1 +44 20 7946 0958\n"
@@ -153,6 +206,8 @@ with tempfile.TemporaryDirectory() as root:
     assert db.read_bytes() == snapshot
     assert call("search", "lunar")["hits"]
 
+    test_repaired_exports(folder)
+    test_numeric_context(folder)
     test_identifier_fields(folder)
     test_phone_spans(folder)
     test_ambiguous_evidence(folder)

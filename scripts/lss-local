@@ -26,13 +26,26 @@ def unpack(raw):
     return json.loads(raw, object_pairs_hook=evidence["unique"], parse_constant=evidence["invalid_constant"])
 
 
+def redact_lines(text):
+    # The shared page redactor follows split labels and auth schemes and
+    # preserves each form feed. Treat physical lines as pages for this pass.
+    pages = re.sub(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]", "\f", text)
+    return evidence["redact_pages"](evidence["printable"](pages)).replace("\f", "\n")
+
+
+def identifier(value):
+    require(isinstance(value, str) and value.strip() and len(value.encode()) <= 1024)
+    return value
+
+
 def messages(path, text):
     if path.suffix == ".jsonl":
         for line in io.StringIO(text, newline='\n'):
             row = unpack(line)
             require(type(row) is dict and row.keys() == {"thread", "id", "role", "text", "visible"})
             require(type(row["visible"]) is bool and all(isinstance(row[k], str) for k in ("thread", "id", "role", "text")))
-            require(row["thread"].strip() and row["id"].strip())
+            identifier(row["thread"])
+            identifier(row["id"])
             if row["visible"] and row["role"] in ("user", "assistant"):
                 yield row["thread"], row["id"], row["text"]
             else:
@@ -52,11 +65,16 @@ def messages(path, text):
                 if msg is None:
                     yield None
                     continue
-                meta = msg.get("metadata")
-                body = msg["content"]
-                if (msg["author"]["role"] in ("user", "assistant")
-                        and msg.get("recipient") == "all" and msg.get("channel") in (None, "final")
-                        and isinstance(meta, dict)
+                role = msg["author"]["role"]
+                require(isinstance(role, str))
+                if role not in ("user", "assistant"):
+                    yield None
+                    continue
+                meta, body, recipient = msg["metadata"], msg["content"], msg["recipient"]
+                require(isinstance(meta, dict) and isinstance(body, dict) and isinstance(recipient, str))
+                require(msg.get("channel") is None or isinstance(msg["channel"], str))
+                require(isinstance(body["content_type"], str))
+                if (recipient == "all" and msg.get("channel") in (None, "final")
                         and not any(container.get(k) for container in (msg, meta, body)
                                     for k in ("tool_calls", "tool_call_id", "function_call", "tool_call"))
                         and not any("hidden" in k and v is not False for k, v in meta.items())
@@ -64,13 +82,13 @@ def messages(path, text):
                     parts = body["parts"]
                     require(isinstance(parts, list))
                     if all(isinstance(part, str) for part in parts):
-                        yield thread["id"], msg["id"], " ".join(parts)
+                        yield identifier(thread["id"]), identifier(msg["id"]), " ".join(parts)
                         continue
                 yield None
             for _ in range(len(nodes) - len(seen)):
                 yield None
     else:
-        for line, value in enumerate(text.splitlines(), 1):
+        for line, value in enumerate(io.StringIO(redact_lines(text), newline="\n"), 1):
             yield "", str(line), value
 
 
@@ -120,19 +138,21 @@ def build(path, files):
     try:
         with connect(tmp, True) as db:
             db.execute(f"PRAGMA application_id={APP}")
-            db.execute("CREATE VIRTUAL TABLE docs USING fts5(body,file UNINDEXED,source_no UNINDEXED,thread UNINDEXED,locator UNINDEXED)")
+            db.execute("CREATE VIRTUAL TABLE docs USING fts5(body,file UNINDEXED,source_no UNINDEXED,thread UNINDEXED,locator UNINDEXED,record_no UNINDEXED)")
             for number, source in enumerate(files, 1):
                 text, size = read_export(source, remaining)
                 remaining -= size
-                for row in messages(source, text):
+                for position, row in enumerate(messages(source, text), 1):
                     if row is None:
                         skipped += 1
                         continue
+                    if source.suffix in (".json", ".jsonl"):
+                        row = (redact_lines(value) for value in row)
                     thread, key, body = map(clean, row)
                     require(key and (thread or source.suffix in (".txt", ".md")))
                     if body:
                         require(len(thread.encode()) <= 1024 and len(key.encode()) <= 1024)
-                        db.execute("INSERT INTO docs VALUES(?,?,?,?,?)", (body, clean(source.name), number, thread, key))
+                        db.execute("INSERT INTO docs VALUES(?,?,?,?,?,?)", (body, clean(source.name), number, thread, key, position))
                         count += 1
             require(count)
             db.commit()
@@ -160,16 +180,42 @@ def boundary(text):
     return re.compile(left + re.escape(text) + right), "plain"
 
 
-def phone_group(token):
-    if not re.fullmatch(r"[+()0-9.-]+", token) or not any(c.isdigit() for c in token):
-        return False
-    if token.count(".") == 3:
-        try:
-            ipaddress.IPv4Address(token)
+def address(token):
+    try:
+        return ipaddress.ip_address(token)
+    except ValueError:
+        return None
+
+
+def adjacent_number(body, edge, step):
+    # A separator such as a lone dash can join groups, but a field boundary
+    # ends a span. Check the whole address before treating colons as labels.
+    while 0 <= edge < len(body) and body[edge] == " ":
+        if step < 0:
+            start = body.rfind(" ", 0, edge) + 1
+            token, edge = re.split(r"[,;=]", body[start:edge])[-1], start - 1
+        else:
+            end = body.find(" ", edge + 1)
+            token, edge = re.split(r"[,;=]", body[edge + 1:end if end >= 0 else None], 1)[0], end
+        if not token or address(token) or (":" in token and address(token.partition(":")[2])):
             return False
-        except ValueError:
-            pass
-    return True
+        if step < 0:
+            token = token.rsplit(":", 1)[-1]
+        if not re.fullmatch(r"[+()0-9.-]+", token):
+            return False
+        if any(c.isdigit() for c in token):
+            return True
+    return False
+
+
+def embedded_address(body, start, end):
+    # Test complete candidate addresses, including labeled IPv6 with a dotted tail.
+    prefix = body[max(0, start - 46):start]
+    match = re.search(r"[a-fA-F0-9:.]+$", prefix)
+    if not match:
+        return False
+    token = match[0] + body[start:end]
+    return any(address(token[i:]) for i in range(len(match[0])) if i == 0 or token[i - 1] == ":")
 
 
 def locate(pattern, body):
@@ -183,22 +229,11 @@ def locate(pattern, body):
             if prefix and re.search(r"[\w@.!#$%&'*+/=?^~`{|}-]$", prefix):
                 if not re.search(r"(?i)(?:^|[\s,;])e?mail=$", prefix):
                     continue
-        if kind == "phone":
-            if start and body[start - 1] == " ":
-                before = body[body.rfind(" ", 0, start - 1) + 1:start - 1]
-                if phone_group(re.split(r"[:=,;]", before)[-1]):
-                    possible = possible or match
-                    continue
-            if body.startswith(" ", end):
-                pos = body.find(" ", end + 1)
-                after = body[end + 1:pos if pos != -1 else len(body)]
-                if phone_group(re.split(r"[,;]", after, maxsplit=1)[0]):
-                    possible = possible or match
-                    continue
-        if kind == "ip" and start and body[start - 1] == ":":
-            # Accept field:value but never match the tail of an IPv6 address.
-            if re.search(r"(?:[:%]|(?<!\w)[a-fA-F0-9]{1,4})$", body[max(0, start - 6):start - 1]):
-                continue
+        if kind == "phone" and (adjacent_number(body, start - 1, -1) or adjacent_number(body, end, 1)):
+            possible = possible or match
+            continue
+        if kind == "ip" and start and body[start - 1] == ":" and embedded_address(body, start, end):
+            continue
         return match, False
     return possible, True
 
@@ -219,9 +254,9 @@ def search(db, args, text):
     candidates = []
     if literal:
         result["possible"] = []
-    sql = """SELECT file,source_no,thread,locator,CASE WHEN ? THEN body ELSE snippet(docs,0,char(1),'','…',28) END
+    sql = """SELECT file,source_no,thread,locator,record_no,CASE WHEN ? THEN body ELSE snippet(docs,0,char(1),'','…',28) END
              FROM docs WHERE docs MATCH ? ORDER BY rank"""
-    for file, number, thread, key, body in db.execute(sql, (args.literal, query)):
+    for file, number, thread, key, position, body in db.execute(sql, (args.literal, query)):
         uncertain = False
         if literal:
             match, uncertain = locate(literal, body)
@@ -231,7 +266,7 @@ def search(db, args, text):
         else:
             start = max(0, body.find(chr(1)) - 100)
         hit = {"file": file, "source_no": number, "excerpt": body[start:start + 560].replace(chr(1), "")}
-        hit.update({"thread": thread, "message": key} if thread else {"line": int(key)})
+        hit.update({"thread": thread, "message": key, "record_no": position} if thread else {"line": int(key)})
         if uncertain:
             if len(candidates) < args.limit:
                 candidates.append(dict(hit, reason="adjacent_numeric_group"))
