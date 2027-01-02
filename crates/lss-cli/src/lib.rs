@@ -1,13 +1,22 @@
+mod bytes;
 mod doctor;
 mod extra_cmds;
+mod files;
+mod key_help;
+mod local;
+mod microfilm;
+mod page;
+mod private_search;
 mod server;
 
-use clap::{Parser, Subcommand};
+mod onair;
+
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use lss_core::answer::{AnswerOptions, SimilarOptions, answer_query, find_similar};
 use lss_core::cache;
 use lss_core::config::Config;
 use lss_core::crawl::{
-    CrawlOptions, ScrapeOptions, crawl_site, map_site, scrape_batch, scrape_url,
+    CrawlOptions, ScrapeOptions, crawl_site, map_site_with_options, scrape_batch, scrape_url,
 };
 use lss_core::debrid;
 use lss_core::download::{self, DownloadOptions};
@@ -34,7 +43,7 @@ use std::path::PathBuf;
 #[command(
     name = "lss",
     version,
-    about = "Local Studio Search: single-binary Rust search, crawl, archive, social (X, Reddit, Bluesky), media, and local multimodal decision engine"
+    about = "Magnus searches public sources, archives, media and local files"
 )]
 struct Cli {
     /// Path to config.toml (defaults to ~/.config/local-studio-search/config.toml)
@@ -47,7 +56,7 @@ struct Cli {
 
     /// Fail-closed private mode across search/scrape/crawl/archive/research:
     /// requires Tor SOCKS5h or a verified proxy, disables disk cache, strips tracking params, and sends DNT/Sec-GPC
-    #[arg(long = "private", global = true)]
+    #[arg(long = "private", alias = "site-private-v1", global = true)]
     private_mode: bool,
 
     /// Route requests over Tor SOCKS5h (127.0.0.1:9050/9150, DNS-leak-safe, enables .onion, implies --private)
@@ -60,10 +69,61 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
+    /// Show one provider's official access guide offline. Never supply a token.
+    KeyHelp { provider: String },
+    /// Advertise private map and crawl support before receiving a site name.
+    #[command(hide = true)]
+    SiteRoute,
+    /// Search raw stdin for exact bytes or read a verified slice. Always offline.
+    Bytes(bytes::Args),
+    /// Read static UTF-8 HTML from stdin offline. No browser, scripts or network access.
+    Page(page::Args),
+    /// Follow public HTML links and GET search forms from a JSON plan on stdin.
+    Follow,
+    /// Collect JSON, JSONL, CSV or TSV from stdin into a private JSONL dataset. See docs/datasets.md.
+    #[command(disable_help_flag = true)]
+    Collect {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Check a suspect link offline. Pipe JSON with url and optional expected_host, title and snippet.
+    CheckSource,
+    /// Read one query from a pipe. Use only the configured loopback SOCKS5h listener.
+    PrivateSearch(private_search::Args),
+    /// Offline tools in isolated Python 3.11+. See docs/local.md for optional packages.
+    #[command(after_help = "Examples:
+  lss local book --db books.db find detail.jpg
+  lss local capture scan.pdf pages --ocr --pages 4
+  lss local events index video launch.mp4 scenes.idx
+  lss local events find scenes.idx 'engine nozzles firing'
+  lss local events extract scenes.idx launch.mp4 11000 16500 clip.mp4
+  lss local motion launch.mp4 11000 16500
+  lss local inspect csv log.csv temperature
+  lss local math diff 'sin(x**2)'
+
+Choose a trusted Python executable with LSS_LOCAL_PYTHON. Use LSS_MEDIA_PYTHON for events and math.
+Use lss local events models to see the offline model files and their checksums.")]
+    Local {
+        #[arg(value_enum)]
+        tool: local::Tool,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<std::ffi::OsString>,
+    },
+    /// Rank file names under a trusted local directory. JSON output, no content reads
+    Files {
+        root: PathBuf,
+        #[arg(required_unless_present = "batch", conflicts_with = "batch")]
+        query: Option<String>,
+        /// Read 1 to 16 queries as a JSON array from stdin and return ordered reports in one walk
+        #[arg(long)]
+        batch: bool,
+        #[arg(long, short, default_value_t = 10)]
+        limit: usize,
+    },
     /// Universal parallel search across web, SearXNG, WikiLeaks, Archive.org, arXiv, Reddit, Bluesky, HN, GitHub, Amazon, X, and media
     Search {
         query: String,
-        /// Comma-separated sources or presets: web, social, archives, books, papers, video, assets, broll, images, sfx, gems, commerce, all, ddg, searxng, brave, wikipedia, hn, reddit, bluesky, bsky, github, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, documentcloud, courtlistener, amazon, x, media
+        /// Comma-separated sources or presets such as builtin:frontier, builtin:docs, builtin:news, web, social, archives, books, papers, video, assets, broll, images, sfx, gems, commerce, all, ddg, searxng, wikipedia, hn, reddit, bluesky, bsky, github, wikileaks, archive, archive_video, archive_audio, wikimedia, wikimedia_video, wikimedia_audio, openverse, openverse_audio, wayback, arxiv, documentcloud, courtlistener, amazon, x, media
         #[arg(long, short, default_value = "web")]
         sources: String,
         #[arg(long, short, default_value_t = 12)]
@@ -84,10 +144,10 @@ enum Commands {
         /// Bypass local disk+memory response cache
         #[arg(long)]
         no_cache: bool,
-        /// Restrict results to comma-separated domains (Exa-style includeDomains; also supports site: in query)
+        /// Restrict results to comma-separated domains (also supports site: in query)
         #[arg(long)]
         include_domains: Option<String>,
-        /// Exclude comma-separated domains (Exa-style excludeDomains; also supports -site: in query)
+        /// Exclude comma-separated domains (also supports -site: in query)
         #[arg(long)]
         exclude_domains: Option<String>,
         /// Filter results by file extension (e.g. pdf, epub; also supports filetype: in query)
@@ -98,7 +158,7 @@ enum Commands {
         highlights: bool,
     },
 
-    /// Grounded citation-backed evidence brief (Exa /answer equivalent, 100% local, zero hallucination)
+    /// Search the web and compare cited passages. Unverified snippets are labeled separately
     Answer {
         query: String,
         #[arg(long, short, default_value = "web")]
@@ -115,7 +175,7 @@ enum Commands {
         proxy: bool,
     },
 
-    /// Discover pages conceptually similar to a seed URL (Exa /findSimilar equivalent, 100% local)
+    /// Find pages related to a seed URL, excluding its domain by default
     Similar {
         url: String,
         #[arg(long, short, default_value = "gems")]
@@ -129,7 +189,7 @@ enum Commands {
         proxy: bool,
     },
 
-    /// Firecrawl /extract equivalent: zero-LLM deterministic structured JSON extraction from any URL
+    /// Fetch a URL and extract JSON fields with their sources
     Extract {
         url: String,
         /// Comma-separated field names (e.g. title,author,date,price,license,summary,"rate limits")
@@ -162,13 +222,17 @@ enum Commands {
         browser: bool,
     },
 
-    /// Firecrawl-class clean Markdown + structured metadata scraper (supports Amazon, Wayback recovery, Browserless/Local Studio Use)
+    /// Read one or more web pages as Markdown with links and structured metadata
     Scrape {
         /// One or more URLs (multiple URLs are scraped concurrently over the shared HTTP/2 pool)
         #[arg(required = true)]
         urls: Vec<String>,
         #[arg(long)]
         browser: bool,
+        /// Allow Wayback recovery if a public fetch fails. Shares the URL with the archive.
+        #[arg(long, conflicts_with = "no_archive")]
+        archive_on_failure: bool,
+        /// Disable Wayback recovery (the default). Retained for existing callers.
         #[arg(long)]
         no_archive: bool,
         #[arg(long)]
@@ -202,15 +266,17 @@ enum Commands {
         url: String,
         #[arg(long, default_value_t = 100)]
         limit: usize,
+        #[arg(long)]
+        proxy: bool,
     },
 
-    /// Public zero-ban X / Twitter lookup (official API v2 BYOK, FxTwitter/Syndication/oEmbed, Nitter RSS, Wayback, host-filtered index)
+    /// X recent search via official API. Individual post lookups can use third parties
     X {
         #[command(subcommand)]
         action: XAction,
     },
 
-    /// Ban-free Reddit search, subreddit listing, and thread reader (OAuth BYOK, old.reddit.com RSS, Arctic Shift, host-filtered web)
+    /// Reddit search, subreddit listing, and thread reader (OAuth BYOK, old.reddit.com RSS, Arctic Shift, host-filtered web)
     Reddit {
         #[command(subcommand)]
         action: RedditAction,
@@ -259,6 +325,23 @@ enum Commands {
         action: DebridAction,
     },
 
+    /// Save a page as Markdown or download a file. Use --direct for a public connection.
+    Save {
+        /// Public HTTP(S) URL, or - for one piped URL
+        url: String,
+        /// Existing destination directory
+        #[arg(short = 'o', long, default_value = ".")]
+        out_dir: PathBuf,
+        /// Optional filename without extension. Defaults to a name based on saved bytes.
+        #[arg(long)]
+        name: Option<String>,
+        /// Keep HTML source in .html.txt instead of extracting text
+        #[arg(long)]
+        original: bool,
+        /// Allow a direct connection. Private mode always takes priority.
+        #[arg(long)]
+        direct: bool,
+    },
     /// Privacy-first downloader: routes through Debrid (if configured) -> Tor SOCKS5h -> verified proxy, failing closed unless --direct
     Download {
         url_or_magnet: String,
@@ -334,11 +417,11 @@ enum Commands {
         no_hash: bool,
     },
 
-    /// SOTA document OCR via LightOnOCR-3-4B / GLM-OCR (OpenAI VLM endpoint) with local tesseract fallback
+    /// Read images or scanned PDFs with the configured OCR service or local Tesseract
     Ocr {
-        /// Local image/PDF path or remote HTTP/HTTPS URL
+        /// Local image/PDF path, HTTP(S) URL, or - for a handwritten PNG/JPEG on stdin
         target: String,
-        /// OCR mode: transcribe (default), grounding (0..1000 bboxes + chart tables), table, formula
+        /// Choose transcribe (default), grounding (boxes and chart tables), table, formula or handwriting (local reader only)
         #[arg(long, default_value = "transcribe")]
         mode: String,
         /// Max PDF pages to rasterize and OCR (default 8)
@@ -415,7 +498,7 @@ enum SourceAction {
         /// URL template with `{query}` (e.g. "https://catalog.example.org/search?q={query}") or base URL
         #[arg(long)]
         url: String,
-        /// Parser mode: auto (default), html, json, opds, or rss
+        /// Parser mode: auto (default), html, json, opds, rss, feed (fixed RSS or Atom) or records (fixed JSON)
         #[arg(long, default_value = "auto")]
         kind: String,
         /// Category label (catalog, web, commerce, paper, forum)
@@ -427,16 +510,16 @@ enum SourceAction {
         /// Optional custom header (`Name: Value`, repeatable)
         #[arg(long)]
         header: Vec<String>,
-        /// Optional CSS selector (HTML) or JSON array path (JSON) for result items
+        /// Optional CSS selector, JSON array path or /JSON/Pointer (records) for result items
         #[arg(long)]
         item_selector: Option<String>,
-        /// Optional CSS selector (HTML) or JSON field name for item title
+        /// Optional CSS selector (HTML) or JSON field name or /JSON/Pointer (records) for item title
         #[arg(long)]
         title_selector: Option<String>,
-        /// Optional CSS selector (HTML) or JSON field name for item URL
+        /// Optional CSS selector (HTML) or JSON field name or /JSON/Pointer (records) for item URL
         #[arg(long)]
         link_selector: Option<String>,
-        /// Optional CSS selector (HTML) or JSON field name for item snippet
+        /// Optional CSS selector (HTML) or JSON field name or /JSON/Pointer (records) for item snippet
         #[arg(long)]
         snippet_selector: Option<String>,
         /// Render page via the 5-tier browser escalation stack before parsing
@@ -465,13 +548,165 @@ enum CacheAction {
     Clear,
 }
 
+fn pipe_error() -> LssError {
+    LssError::Config("expected one token from a private pipe, see lss x search --help".into())
+}
+
+#[cfg(unix)]
+fn pipe_token(input: &impl std::os::fd::AsFd) -> Result<String> {
+    use std::io::Read;
+    use std::os::unix::fs::FileTypeExt;
+    let file = std::fs::File::from(
+        input
+            .as_fd()
+            .try_clone_to_owned()
+            .map_err(|_| pipe_error())?,
+    );
+    if !file
+        .metadata()
+        .map_err(|_| pipe_error())?
+        .file_type()
+        .is_fifo()
+    {
+        return Err(pipe_error());
+    }
+    let mut buf = Vec::with_capacity(4099);
+    file.take(4099)
+        .read_to_end(&mut buf)
+        .map_err(|_| pipe_error())?;
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    if !(1..=4096).contains(&buf.len()) || !buf.iter().all(u8::is_ascii_graphic) {
+        return Err(pipe_error());
+    }
+    String::from_utf8(buf).map_err(|_| pipe_error())
+}
+
+fn select_x_access(
+    cfg: &mut Config,
+    requested: bool,
+    read: impl FnOnce() -> Result<String>,
+) -> Result<()> {
+    if requested {
+        cfg.x.api_bearer_token = Some(read()?);
+    }
+    Ok(())
+}
+
+fn require_x_route(required: bool, proxy: Option<&str>) -> Result<()> {
+    if required && proxy.is_none_or(str::is_empty) {
+        return Err(LssError::Config(
+            "X search requires a configured proxy for this request".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn archive_recovery_requires_an_explicit_choice() {
+    let parse = |flags: &[&str]| {
+        Cli::try_parse_from(
+            ["lss", "scrape", "https://example.org/"]
+                .into_iter()
+                .chain(flags.iter().copied()),
+        )
+    };
+    for (flags, enabled) in [
+        (&[][..], false),
+        (&["--no-archive"][..], false),
+        (&["--archive-on-failure"][..], true),
+    ] {
+        let Commands::Scrape {
+            archive_on_failure, ..
+        } = parse(flags).unwrap().command
+        else {
+            panic!()
+        };
+        assert_eq!(archive_on_failure, enabled);
+    }
+    assert!(parse(&["--archive-on-failure", "--no-archive"]).is_err());
+}
+
+#[cfg(test)]
+mod x_access_tests {
+    use super::*;
+
+    #[test]
+    fn explicit_pipe_overrides_only_on_success() {
+        let mut cfg = Config::default();
+        cfg.x.api_bearer_token = Some("configured".into());
+        select_x_access(&mut cfg, false, || panic!()).unwrap();
+        assert_eq!(cfg.x.api_bearer_token.as_deref(), Some("configured"));
+        assert!(select_x_access(&mut cfg, true, || Err(pipe_error())).is_err());
+        select_x_access(&mut cfg, true, || Ok("replacement".into())).unwrap();
+        assert_eq!(cfg.x.api_bearer_token.as_deref(), Some("replacement"));
+        for args in [
+            ["lss", "x", "search", "topic", "--token-stdin"],
+            ["lss", "x", "search", "topic", "--require-proxy"],
+        ] {
+            assert!(Cli::try_parse_from(args).is_ok());
+        }
+        assert!(Cli::try_parse_from(["lss", "x", "post", "1", "--token-stdin"]).is_err());
+        assert!(require_x_route(true, None).is_err());
+        assert!(require_x_route(true, Some("socks5h://127.0.0.1:9050")).is_ok());
+        assert!(require_x_route(false, None).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_input_requires_a_pipe_and_one_line() {
+        use std::io::{Write, pipe};
+        assert!(pipe_token(&std::fs::File::open("Cargo.toml").unwrap()).is_err());
+        assert!(pipe_token(&std::fs::File::open("/dev/null").unwrap()).is_err());
+        let read = |data: String| {
+            let (rx, mut tx) = pipe().unwrap();
+            let writer = std::thread::spawn(move || tx.write_all(data.as_bytes()));
+            let result = pipe_token(&rx);
+            writer.join().unwrap().unwrap();
+            result
+        };
+        for end in ["", "\n", "\r\n"] {
+            assert_eq!(
+                read(format!("{}{end}", "z".repeat(4096))).unwrap().len(),
+                4096
+            );
+            assert!(read(format!("{}{end}", "z".repeat(4097))).is_err());
+        }
+        for invalid in ["", "\n", "mock value", "mock\r", "mock\nsecond", "mock\0"] {
+            assert!(
+                !read(invalid.into())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("mock")
+            );
+        }
+        let (rx, mut tx) = pipe().unwrap();
+        let writer = std::thread::spawn(move || {
+            tx.write_all(&[b'z'; 4099]).unwrap();
+            tx
+        });
+        assert!(pipe_token(&rx).is_err());
+        drop(writer.join().unwrap());
+    }
+}
+
 #[derive(Subcommand)]
 enum XAction {
-    /// Search X posts (official API v2 BYOK -> public Nitter RSS -> host-filtered web index)
+    /// Search the last seven days with official API access (X_BEARER_TOKEN, usage may be billed)
     Search {
         query: String,
         #[arg(long, short, default_value_t = 12)]
         limit: usize,
+        /// Unix only. Read one authorized token from a pipe, never a terminal or file
+        #[arg(long)]
+        token_stdin: bool,
+        /// Require a configured proxy or private transport. Never retry direct
+        #[arg(long)]
+        require_proxy: bool,
         /// Prefer latest/chronological ordering where supported (official API v2 recency sort)
         #[arg(long)]
         latest: bool,
@@ -535,13 +770,36 @@ enum RedditAction {
 
 #[derive(Subcommand)]
 enum MediaAction {
+    /// Find text in a public YouTube description, up to 50 top-level comments or captions. Returns JSON.
+    YoutubeText {
+        #[arg(allow_hyphen_values = true)]
+        video_id: String,
+        query: String,
+        #[arg(long,default_value="description",value_parser=["description","comments","transcript"])]
+        field: String,
+        #[arg(long, default_value = "en")]
+        lang: String,
+        #[arg(long, short, default_value_t = 5)]
+        limit: usize,
+        #[arg(long)]
+        proxy: bool,
+    },
+    /// Search currently live Twitch channels. Direct public request with explicit authorization.
+    Live {
+        query: String,
+        /// Read a client ID and access token on separate lines from a pipe.
+        #[arg(long, required = true)]
+        twitch_stdin: bool,
+        #[arg(long, short, default_value_t = 5, value_parser = clap::value_parser!(u8).range(1..=20))]
+        limit: u8,
+    },
     /// Find local images, video and audio by name or caption. Return edit points in ms.
     Find {
         /// Match a reference still against photos or video frames, or an excerpt against audio.
         #[arg(long)]
         like: bool,
-        /// First video frame to compare (zero-based, with a still reference).
-        #[arg(long, requires = "like", conflicts_with = "start_ms")]
+        /// First video frame, zero-based. Use --like with a still, or --d1 with one video.
+        #[arg(long, conflicts_with = "start_ms")]
         start_frame: Option<u32>,
         /// Compare an already cropped still to this candidate area (fractions from top left).
         #[arg(long, value_name = "X,Y,WIDTH,HEIGHT", requires = "like", conflicts_with_all = ["start_ms", "d1"])]
@@ -550,7 +808,7 @@ enum MediaAction {
         #[arg(long, requires = "like")]
         start_ms: Option<u32>,
         /// Ask a compatible local d1-Omni server to score decoded samples.
-        #[arg(long, conflicts_with_all = ["like", "start_ms", "start_frame"])]
+        #[arg(long, conflicts_with_all = ["like", "start_ms"])]
         d1: bool,
         query: String,
         #[arg(required = true)]
@@ -560,7 +818,7 @@ enum MediaAction {
     },
     Search {
         query: String,
-        /// Platform: ytsearch (default), scsearch, ytsearchdate, rumble, twitch, odysee, podcasts
+        /// Platform: ytsearch (default), scsearch, rumble, twitch, odysee, podcasts, ytsearchdate (newest estimates first within 25 YouTube matches)
         #[arg(long, default_value = "ytsearch")]
         platform: String,
         #[arg(long, short, default_value_t = 8)]
@@ -604,6 +862,10 @@ enum MediaAction {
 
 #[derive(Subcommand)]
 enum ArchiveAction {
+    /// Find 1920 US census index reels by state and Soundex code, e.g. PA T615.
+    Soundex { state: String, code: String },
+    /// Pick the next frame in a sorted scan range offline, using zero-based positions.
+    Frame(microfilm::Frame),
     Wikileaks {
         query: String,
         #[arg(long, short, default_value_t = 12)]
@@ -681,6 +943,8 @@ enum ArchiveAction {
 
 #[derive(Subcommand)]
 enum ProxyAction {
+    /// Offline route counts and provider capabilities, without endpoint addresses
+    Routes,
     List,
     Refresh {
         #[arg(long, default_value_t = 120)]
@@ -708,20 +972,242 @@ enum DebridAction {
     },
 }
 
-fn main() {
+fn research_summary(c: &lss_core::types::ResearchCoverage) -> String {
+    use lss_core::types::CrawlOutcome::*;
+    let mut text = format!(
+        "\nFollow-up searches failed {}/{}\n",
+        c.pivots_failed, c.pivots_attempted
+    );
+    for attempt in &c.crawls {
+        let detail = match attempt.result {
+            Failed => "fetch failed".to_string(),
+            HttpError { page } => format!("page {page}, non-2xx response"),
+            Empty { page } => format!("page {page}, no text"),
+            Extracted { page } => format!("page {page}, text extracted"),
+        };
+        text.push_str(&format!("Hit {} -> {detail}\n", attempt.rank));
+    }
+    text
+}
+
+fn research_body(dossier: &lss_core::types::ResearchDossier) -> String {
+    let mut body = format!(
+        "# Research Dossier: {}\n\n## Ranked Sources ({})\n",
+        dossier.query,
+        dossier.hits.len()
+    );
+    for (i, h) in dossier.hits.iter().enumerate() {
+        body.push_str(&format!(
+            "{}. [{}]({}) ({})\n   {}\n",
+            i + 1,
+            h.title,
+            h.url,
+            h.source,
+            h.snippet
+        ));
+    }
+    if let Some(coverage) = &dossier.coverage {
+        body.push_str(&research_summary(coverage));
+    }
+    body.push_str(&format!(
+        "\n## Crawled Pages ({})\n",
+        dossier.crawled_pages.len()
+    ));
+    for p in &dossier.crawled_pages {
+        body.push_str(&format!(
+            "\n### {} ({})\n{}\n",
+            p.title,
+            p.final_url,
+            p.markdown.chars().take(2500).collect::<String>()
+        ));
+    }
+    body
+}
+
+#[test]
+fn plain_research_reports_missing_evidence() {
+    let dossier = serde_json::from_value(json!({
+        "safety_notice":"","query":"topic","elapsed_ms":0,"hits":[],"reranked_with_liquid":false,
+        "sources_queried":[],"crawled_pages":[],"diagnostics":[],
+        "coverage":{"pivots_attempted":3,"pivots_failed":1,"crawls":[
+            {"rank":1,"outcome":"failed"},{"rank":2,"page":1,"outcome":"extracted"},
+            {"rank":3,"page":2,"outcome":"empty"},{"rank":4,"page":3,"outcome":"http_error"}
+        ]}
+    }))
+    .unwrap();
+    let summary = research_body(&dossier);
+    assert!(summary.contains("failed 1/3") && summary.contains("Hit 1 -> fetch failed"));
+    assert!(summary.contains("Hit 2 -> page 1, text extracted"));
+    assert!(summary.contains("Hit 3 -> page 2, no text"));
+    assert!(summary.contains("Hit 4 -> page 3, non-2xx response"));
+    assert!(summary.contains("## Crawled Pages") && !summary.contains("Primary Extracts"));
+}
+
+fn is_command(name: &str, mut args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    while let Some(arg) = args.next() {
+        if arg == "--config" {
+            args.next();
+        } else if !arg.as_encoded_bytes().starts_with(b"-") {
+            return arg == name;
+        }
+    }
+    false
+}
+
+#[test]
+fn private_site_protocol_works_with_both_program_names() {
+    for name in ["lss", "ms"] {
+        let probe = Cli::try_parse_from([name, "--json", "site-route"]).unwrap();
+        assert!(probe.json && matches!(probe.command, Commands::SiteRoute));
+        for action in ["map", "crawl"] {
+            let flags = [name, action, "https://manual.example", "--site-private-v1"];
+            let cli = Cli::try_parse_from(flags).unwrap();
+            assert!(cli.private_mode && !cli.use_tor);
+            let cli = Cli::try_parse_from(flags.into_iter().chain(["--tor"])).unwrap();
+            assert!(cli.private_mode && cli.use_tor);
+        }
+    }
+}
+
+#[test]
+fn files_requires_exactly_one_query_source() {
+    for args in ["files . --batch", "files . word", "files . -- --batch"] {
+        assert!(Cli::try_parse_from(["lss"].into_iter().chain(args.split_whitespace())).is_ok());
+    }
+    for args in ["files .", "files . word --batch", "files . --batch word"] {
+        assert!(Cli::try_parse_from(["lss"].into_iter().chain(args.split_whitespace())).is_err());
+    }
+}
+
+#[test]
+fn only_file_command_redacts_parse_errors() {
+    for (args, expected) in [
+        ("--config files search files --bad", false),
+        ("files --limit /private", true),
+        ("--json --config foo files --bad", true),
+        ("search files --bad", false),
+    ] {
+        assert_eq!(
+            is_command("files", args.split_whitespace().map(Into::into)),
+            expected
+        );
+    }
+}
+
+/// Start the shared CLI with the name of the compiled binary.
+pub fn start(name: &'static str) {
     // Windows defaults to a 1 MiB main thread stack; run the CLI + Tokio runtime
     // with an 8 MiB stack so deep async command graphs never overflow on Windows.
     const STACK_BYTES: usize = 8 * 1024 * 1024;
     let code = std::thread::Builder::new()
         .name("lss-main".to_string())
         .stack_size(STACK_BYTES)
-        .spawn(|| {
+        .spawn(move || {
+            let parsed = Cli::command()
+                .name(name)
+                .try_get_matches()
+                .and_then(|mut matches| Cli::from_arg_matches_mut(&mut matches));
+            let cli = match parsed {
+                Ok(cli) => cli,
+                Err(e) if e.use_stderr() && is_command("key-help", std::env::args_os().skip(1)) => {
+                    return json_exit(Err(key_help::invalid()));
+                }
+                Err(e) if e.use_stderr() && is_command("page", std::env::args_os().skip(1)) => {
+                    return json_exit(Err(page::invalid()));
+                }
+                Err(e) if e.use_stderr() && is_command("bytes", std::env::args_os().skip(1)) => {
+                    return json_exit(Err(bytes::invalid()));
+                }
+                Err(e)
+                    if e.use_stderr()
+                        && is_command("check-source", std::env::args_os().skip(1)) =>
+                {
+                    return finish(
+                        Err(LssError::Config("Pipe JSON to lss check-source.".into())),
+                        true,
+                    );
+                }
+                Err(e) if e.use_stderr() && is_command("save", std::env::args_os().skip(1)) => {
+                    return finish(Err(LssError::Config("Check lss save --help.".into())), true);
+                }
+                Err(e) if e.use_stderr() && is_command("files", std::env::args_os().skip(1)) => {
+                    return finish(
+                        Err(LssError::Config(
+                            "invalid arguments, see lss files --help".into(),
+                        )),
+                        true,
+                    );
+                }
+                Err(e)
+                    if e.use_stderr()
+                        && ["local", "collect"]
+                            .iter()
+                            .any(|name| is_command(name, std::env::args_os().skip(1))) =>
+                {
+                    return local::error();
+                }
+                Err(e)
+                    if e.use_stderr()
+                        && is_command("private-search", std::env::args_os().skip(1)) =>
+                {
+                    return finish(Err(private_search::invalid()), true);
+                }
+                Err(e) => e.exit(),
+            };
+            if let Commands::KeyHelp { provider } = &cli.command {
+                return json_exit(key_help::guide(provider));
+            }
+            if let Commands::SiteRoute = cli.command {
+                return json_exit(Ok(json!({"private_sites": 1})));
+            }
+            if let Commands::Page(args) = &cli.command {
+                return json_exit(page::run(args, std::io::stdin().lock()));
+            }
+            if let Commands::Bytes(args) = &cli.command {
+                return json_exit(bytes::run(args, std::io::stdin().lock()));
+            }
+            if let Commands::CheckSource = cli.command {
+                let result = lss_core::search::source_check::inspect(std::io::stdin().lock())
+                    .ok_or_else(|| {
+                        LssError::Config(
+                            "Invalid check-source input. Supply one JSON object up to 32768 bytes."
+                                .into(),
+                        )
+                    });
+                return finish(result.map(|v| println!("{v}")), true);
+            }
+            if let Commands::Collect { args } = &cli.command {
+                return local::run(&local::Tool::Dataset, args);
+            }
+            if let Commands::Local { tool, args } = &cli.command {
+                return local::run(tool, args);
+            }
+            if let Commands::Archive {
+                action: ArchiveAction::Frame(frame),
+            } = &cli.command
+            {
+                return finish(frame.next().map(|v| println!("{v}")), true);
+            }
+            let json_mode = cli.json;
+            if let Commands::Files {
+                root, query, limit, ..
+            } = &cli.command
+            {
+                let result = match query {
+                    Some(q) => files::search(root, q, *limit).map(|r| json!(r)),
+                    None => files::batch(root, std::io::stdin().lock(), *limit).map(|r| json!(r)),
+                };
+                return finish(result.map(|r| println!("{r}")), true);
+            }
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
                 .thread_stack_size(STACK_BYTES)
                 .build()
                 .expect("failed to initialize Tokio runtime");
-            rt.block_on(async_main())
+            if let Commands::PrivateSearch(args) = cli.command {
+                return finish(rt.block_on(private_search::run(args)), true);
+            }
+            finish(rt.block_on(Box::pin(run(cli))), json_mode)
         })
         .expect("failed to spawn lss main thread")
         .join()
@@ -731,19 +1217,24 @@ fn main() {
     }
 }
 
-async fn async_main() -> i32 {
-    let cli = Cli::parse();
-    let json_mode = cli.json;
-    if let Err(err) = Box::pin(run(cli)).await {
+fn json_exit(result: Result<Value>) -> i32 {
+    use std::io::Write;
+    let (status, value) = match result {
+        Ok(v) => (0, v),
+        Err(e) => (1, json!({"ok":false,"code":e.code(),"error":e.to_string()})),
+    };
+    let mut out = std::io::stdout().lock();
+    if writeln!(out, "{value}").and_then(|_| out.flush()).is_err() {
+        1
+    } else {
+        status
+    }
+}
+
+fn finish(result: Result<()>, json_mode: bool) -> i32 {
+    if let Err(err) = result {
         if json_mode {
-            println!(
-                "{}",
-                json!({
-                    "ok": false,
-                    "code": err.code(),
-                    "error": err.to_string()
-                })
-            );
+            return json_exit(Err(err));
         } else {
             eprintln!("error [{}]: {err}", err.code());
         }
@@ -752,17 +1243,73 @@ async fn async_main() -> i32 {
     0
 }
 
+fn command_config(cli: &Cli) -> Result<Config> {
+    Config::load(cli.config.as_deref()).map_err(|error| {
+        if matches!(cli.command, Commands::Save { .. }) {
+            return LssError::Config("Check the save configuration.".into());
+        }
+        if matches!(
+            cli.command,
+            Commands::Proxy {
+                action: ProxyAction::Routes
+            }
+        ) {
+            LssError::Config("route configuration unavailable".into())
+        } else {
+            error
+        }
+    })
+}
+
+#[test]
+fn route_config_errors_omit_paths_and_input() {
+    use std::io::Write;
+    let path = std::env::temp_dir().join(format!("private-marker-{}.toml", std::process::id()));
+    let mut file = std::fs::File::create_new(&path).unwrap();
+    file.write_all(b"private-marker = [").unwrap();
+    drop(file);
+    let mut cli = Cli::try_parse_from(["lss", "proxy", "routes", "--json"]).unwrap();
+    cli.config = Some(path.clone());
+    let result = command_config(&cli);
+    std::fs::remove_file(path).unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(!error.contains("private-marker"));
+    assert!(error.contains("route configuration unavailable"));
+}
+
 async fn run(cli: Cli) -> Result<()> {
-    let mut cfg = Config::load(cli.config.as_deref())?;
+    let mut cfg = command_config(&cli)?;
     if cli.private_mode || cli.use_tor {
         cfg.network.private_mode = true;
     }
     let global_private = cli.private_mode || cfg.network.private_mode;
     let global_tor = cli.use_tor;
     let proxies = ProxyPool::new(cfg.proxy.clone(), cfg.network.clone());
-    let _ = proxies.load_cache().await;
+    if !matches!(
+        cli.command,
+        Commands::Proxy {
+            action: ProxyAction::Routes
+        }
+    ) {
+        let _ = proxies.load_cache().await;
+    }
 
     match cli.command {
+        Commands::Follow => {
+            let result = lss_core::crawl::follow::run(&cfg.network, std::io::stdin()).await?;
+            println!("{result}");
+        }
+        Commands::CheckSource
+        | Commands::KeyHelp { .. }
+        | Commands::SiteRoute
+        | Commands::Page(_)
+        | Commands::Bytes(_)
+        | Commands::Files { .. }
+        | Commands::Collect { .. }
+        | Commands::Local { .. }
+        | Commands::PrivateSearch(_) => {
+            unreachable!()
+        }
         Commands::Search {
             query,
             sources,
@@ -809,12 +1356,13 @@ async fn run(cli: Cli) -> Result<()> {
                 let mut body = String::new();
                 for (i, h) in res.hits.iter().enumerate() {
                     body.push_str(&format!(
-                        "{}. [{}]({}) [{} | score {:.3}]\n   {}\n\n",
+                        "{}. [{}]({}) [{} | score {:.3}]\n   Source check: {}\n   {}\n\n",
                         i + 1,
                         h.title,
                         h.url,
                         h.source,
                         h.score,
+                        h.meta["source_check"],
                         h.snippet
                     ));
                 }
@@ -853,7 +1401,7 @@ async fn run(cli: Cli) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&brief).unwrap());
             } else {
                 println!(
-                    "Grounded brief ready in {}ms ({} citations from {} pages)\n\n{}",
+                    "Evidence brief ready in {}ms ({} excerpts, {} successful page reads)\n\n{}",
                     brief.elapsed_ms,
                     brief.citations.len(),
                     brief.pages_fetched,
@@ -964,33 +1512,7 @@ async fn run(cli: Cli) -> Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&dossier).unwrap());
             } else {
-                let mut body = format!(
-                    "# Research Dossier: {}\n\n## Ranked Sources ({})\n",
-                    dossier.query,
-                    dossier.hits.len()
-                );
-                for (i, h) in dossier.hits.iter().enumerate() {
-                    body.push_str(&format!(
-                        "{}. [{}]({}) ({})\n   {}\n",
-                        i + 1,
-                        h.title,
-                        h.url,
-                        h.source,
-                        h.snippet
-                    ));
-                }
-                body.push_str(&format!(
-                    "\n## Crawled Primary Extracts ({})\n",
-                    dossier.crawled_pages.len()
-                ));
-                for p in &dossier.crawled_pages {
-                    body.push_str(&format!(
-                        "\n### {} ({})\n{}\n",
-                        p.title,
-                        p.final_url,
-                        p.markdown.chars().take(2500).collect::<String>()
-                    ));
-                }
+                let body = research_body(&dossier);
                 println!(
                     "Research complete in {}ms (Liquid d1: {})\n\n{}",
                     dossier.elapsed_ms,
@@ -1003,6 +1525,7 @@ async fn run(cli: Cli) -> Result<()> {
         Commands::Scrape {
             urls,
             browser,
+            archive_on_failure,
             no_archive,
             proxy,
             max_chars,
@@ -1011,7 +1534,7 @@ async fn run(cli: Cli) -> Result<()> {
         } => {
             let opts = ScrapeOptions {
                 use_browser: browser,
-                fallback_archive: !(no_archive || global_private || global_tor),
+                fallback_archive: archive_on_failure && !no_archive,
                 use_proxy: proxy,
                 private_mode: global_private,
                 use_tor: global_tor,
@@ -1122,8 +1645,14 @@ async fn run(cli: Cli) -> Result<()> {
             }
         }
 
-        Commands::Map { url, limit } => {
-            let res = map_site(&url, &cfg, limit).await?;
+        Commands::Map { url, limit, proxy } => {
+            let opts = ScrapeOptions {
+                private_mode: global_private,
+                use_tor: global_tor,
+                use_proxy: proxy,
+                ..Default::default()
+            };
+            let res = map_site_with_options(&url, &cfg, Some(&proxies), limit, &opts).await?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&res).unwrap());
             } else {
@@ -1138,15 +1667,47 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::X { action } => {
+            let required = matches!(
+                action,
+                XAction::Search {
+                    require_proxy: true,
+                    ..
+                }
+            );
+            let piped = matches!(
+                action,
+                XAction::Search {
+                    token_stdin: true,
+                    ..
+                }
+            );
+            // An explicitly protected request never borrows a public proxy
+            // discovered by the shared pool.
+            let configured = ProxyPool::new(cfg.proxy.clone(), cfg.network.clone());
             let transport = resolve_transport(
                 global_private,
                 global_tor,
-                false,
+                required,
                 None,
                 &cfg,
-                Some(&proxies),
+                Some(if required || piped {
+                    &configured
+                } else {
+                    &proxies
+                }),
             )
             .await?;
+            require_x_route(required, transport.proxy_url.as_deref())?;
+            select_x_access(&mut cfg, piped, || {
+                #[cfg(unix)]
+                {
+                    pipe_token(&std::io::stdin())
+                }
+                #[cfg(not(unix))]
+                {
+                    Err(pipe_error())
+                }
+            })?;
             let client = build_client_with_privacy(
                 &cfg.network,
                 transport.proxy_url.as_deref(),
@@ -1158,6 +1719,7 @@ async fn run(cli: Cli) -> Result<()> {
                     limit,
                     latest,
                     max_pages,
+                    ..
                 } => {
                     let opts = x::XSearchOptions {
                         limit,
@@ -1400,6 +1962,48 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Media { action } => match action {
+            MediaAction::YoutubeText {
+                video_id,
+                query,
+                field,
+                lang,
+                limit,
+                proxy,
+            } => {
+                let search = media::youtube_text::Search::new(video_id, query, field, lang, limit)?;
+                let transport = resolve_transport(
+                    global_private,
+                    global_tor,
+                    proxy,
+                    None,
+                    &cfg,
+                    Some(&proxies),
+                )
+                .await?;
+                println!(
+                    "{}",
+                    search
+                        .run(transport.proxy_url.as_deref(), &cfg.media)
+                        .await?
+                );
+            }
+            MediaAction::Live {
+                query,
+                twitch_stdin,
+                limit,
+            } => {
+                let report =
+                    onair::search(&query, limit, twitch_stdin, global_private || global_tor)
+                        .await?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        json!({"safety_notice":UNTRUSTED_DATA_NOTICE, "report":report})
+                    );
+                } else {
+                    println!("{report}");
+                }
+            }
             MediaAction::Find {
                 like,
                 start_frame,
@@ -1410,7 +2014,13 @@ async fn run(cli: Cli) -> Result<()> {
                 paths,
                 limit,
             } => {
-                let (items, warnings) = if d1 {
+                let mut coverage = None;
+                let (items, warnings) = if let (true, Some(start)) = (d1, start_frame) {
+                    let (items, warnings, window) =
+                        media::local::video_window(&query, &paths, limit, &cfg, start).await?;
+                    coverage = Some(window);
+                    (items, warnings)
+                } else if d1 {
                     media::local::rank(&query, &paths, limit, &cfg).await?
                 } else if like {
                     let start = start_frame
@@ -1426,9 +2036,18 @@ async fn run(cli: Cli) -> Result<()> {
                     )
                     .await?
                 } else {
+                    if start_frame.is_some() {
+                        return Err(LssError::InvalidArgument {
+                            field: "--start-frame".into(),
+                            message: "requires --like or --d1".into(),
+                        });
+                    }
                     (media::local::find(&query, &paths, limit)?, vec![])
                 };
-                let body = json!({"safety_notice": UNTRUSTED_DATA_NOTICE, "untrusted_source": true, "items": items, "warnings":warnings});
+                let mut body = json!({"safety_notice": UNTRUSTED_DATA_NOTICE, "untrusted_source": true, "items": items, "warnings":warnings});
+                if let Some(window) = coverage {
+                    body["video_window"] = json!(window);
+                }
                 if cli.json {
                     println!("{body}");
                 } else {
@@ -1627,6 +2246,12 @@ async fn run(cli: Cli) -> Result<()> {
         },
 
         Commands::Archive { action } => {
+            let series = match &action {
+                ArchiveAction::Soundex { state, code } => {
+                    Some(microfilm::Series::new(state, code)?)
+                }
+                _ => None,
+            };
             let transport = resolve_transport(
                 global_private,
                 global_tor,
@@ -1636,12 +2261,25 @@ async fn run(cli: Cli) -> Result<()> {
                 Some(&proxies),
             )
             .await?;
+            if let Some(series) = series {
+                let report = series.search(&cfg.network, &transport).await?;
+                if cli.json {
+                    println!("{report}");
+                } else {
+                    println!(
+                        "{}",
+                        wrap_untrusted_content("census_catalog", &format!("{report:#}"))
+                    );
+                }
+                return Ok(());
+            }
             let client = build_client_with_privacy(
                 &cfg.network,
                 transport.proxy_url.as_deref(),
                 transport.private_mode,
             )?;
             let hits = match action {
+                ArchiveAction::Frame(_) | ArchiveAction::Soundex { .. } => unreachable!(),
                 ArchiveAction::Wikileaks { query, limit } => {
                     archives::search_wikileaks(&client, &query, limit).await?
                 }
@@ -1786,6 +2424,9 @@ async fn run(cli: Cli) -> Result<()> {
         }
 
         Commands::Proxy { action } => match action {
+            ProxyAction::Routes => {
+                println!("{}", ProxyPool::routes(cfg.proxy, cfg.network).await);
+            }
             ProxyAction::List => {
                 let list = proxies.list().await;
                 println!("{}", serde_json::to_string_pretty(&list).unwrap());
@@ -1800,6 +2441,51 @@ async fn run(cli: Cli) -> Result<()> {
             }
         },
 
+        Commands::Save {
+            mut url,
+            out_dir,
+            name,
+            original,
+            direct,
+        } => {
+            use std::io::{IsTerminal, Read};
+            if url == "-" {
+                let stdin = std::io::stdin();
+                let invalid =
+                    || LssError::Config("Pipe one public URL of at most 4096 bytes.".into());
+                if stdin.is_terminal() {
+                    return Err(invalid());
+                }
+                url.clear();
+                stdin
+                    .lock()
+                    .take(4099)
+                    .read_to_string(&mut url)
+                    .map_err(|_| invalid())?;
+                if url.ends_with('\n') {
+                    url.pop();
+                    if url.ends_with('\r') {
+                        url.pop();
+                    }
+                }
+            }
+            let receipt =
+                download::save::save(&url, &out_dir, name.as_deref(), original, direct, &cfg)
+                    .await?;
+            if cli.json {
+                println!("{receipt}");
+            } else {
+                println!(
+                    "Saved {} ({} bytes, {} warnings)\nSHA-256 {}",
+                    out_dir
+                        .join(receipt["filename"].as_str().unwrap())
+                        .display(),
+                    receipt["bytes"],
+                    receipt["warnings"],
+                    receipt["sha256"].as_str().unwrap()
+                );
+            }
+        }
         Commands::Download {
             url_or_magnet,
             out_dir,
@@ -1871,6 +2557,17 @@ async fn run(cli: Cli) -> Result<()> {
                     if res.scan.clean { "CLEAN" } else { "WARNINGS" },
                     res.elapsed_ms
                 );
+                if let Some(manual) = res.metadata.get("manual") {
+                    body.push_str("Check the edition and trim. Contents links are unverified.\n");
+                    if let Some(leads) = manual["leads"].as_array() {
+                        for lead in leads {
+                            body.push_str(&format!("- {} {}\n", lead["label"], lead["url"]));
+                        }
+                    }
+                    if manual["at_limit"] == true {
+                        body.push_str("Partial results. Try a narrower topic or section.\n");
+                    }
+                }
                 if res.query_ranked {
                     for c in &res.chunks {
                         body.push_str(&format!(
@@ -2286,7 +2983,7 @@ async fn run(cli: Cli) -> Result<()> {
         },
 
         Commands::Serve { bind } => {
-            server::run_server(bind, cfg).await?;
+            server::run_server(bind, cfg, global_tor).await?;
         }
 
         Commands::Setup { force, mcp } => {
@@ -2386,7 +3083,7 @@ async fn run(cli: Cli) -> Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report).unwrap());
             } else {
-                println!("Local Studio Search v{}", report.version);
+                println!("Magnus v{}", report.version);
                 for c in &report.checks {
                     let badge = if c.ok { "OK  " } else { "INFO" };
                     println!("[{badge}] {:20} {}", c.name, c.detail);

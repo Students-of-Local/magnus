@@ -2,8 +2,7 @@
 //! (with MS-OVBA RLE VBA macro decompression), and PDF FlateDecode streams.
 //!
 //! Enforces strict safety budgets (max recursion depth, max total unpacked bytes, max single
-//! entry bytes, max entry count, and zip-bomb expansion ratio tripwire) so malicious archives
-//! can never exhaust memory or CPU.
+//! entry bytes, max entry count, and zip-bomb expansion ratio tripwire).
 
 use flate2::read::{DeflateDecoder, GzDecoder, ZlibDecoder};
 use std::collections::HashSet;
@@ -66,17 +65,28 @@ impl UnpackBudget {
             .min(self.limits.max_single_entry_bytes)
     }
 
-    fn record_entry(&mut self, len: usize) -> bool {
-        if self.entries_seen >= self.limits.max_entries {
-            return false;
-        }
-        if self.total_unpacked.saturating_add(len) > self.limits.max_total_unpacked_bytes {
-            return false;
+    // ZIP reserves siblings in advance. Every other decoder must claim a
+    // slot before reading any bytes, even when nested inside a ZIP.
+    fn reserve(&mut self, path: &str, findings: &mut Vec<ThreatFinding>) -> Option<usize> {
+        let allowed = self.remaining_bytes();
+        if self.entries_seen >= self.limits.max_entries || allowed == 0 {
+            incomplete(path, findings);
+            return None;
         }
         self.entries_seen += 1;
-        self.total_unpacked += len;
-        true
+        Some(allowed)
     }
+}
+
+fn incomplete(path: &str, findings: &mut Vec<ThreatFinding>) {
+    findings.push(ThreatFinding {
+        rule: "Archive.Unpack.Incomplete".into(),
+        category: ThreatCategory::SuspiciousBinary,
+        severity: ThreatSeverity::High,
+        detail: "Could not inspect all nested content within the scan limits".into(),
+        offset: None,
+        container_path: Some(path.into()),
+    });
 }
 
 /// Recursively unpack supported containers from `data`, recording any zip-bomb, macro,
@@ -103,7 +113,7 @@ fn unpack_inner(
     findings: &mut Vec<ThreatFinding>,
     seen: &mut HashSet<String>,
 ) {
-    if depth >= budget.limits.max_depth || budget.remaining_bytes() == 0 {
+    if depth >= budget.limits.max_depth {
         return;
     }
 
@@ -176,31 +186,70 @@ fn unpack_zip(
     findings: &mut Vec<ThreatFinding>,
     seen: &mut HashSet<String>,
 ) {
-    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(data)) else {
-        return;
+    use crate::archive::{Refusal, directory};
+    let remaining = budget
+        .limits
+        .max_entries
+        .saturating_sub(budget.entries_seen);
+    let (central, headers) = match directory(data, remaining) {
+        Ok(layout) => layout,
+        Err(Refusal::Count(count)) => {
+            return flag_zip_bomb(
+                parent_path,
+                format!("ZIP directory needs {count} entries with {remaining} left"),
+                findings,
+                seen,
+            );
+        }
+        Err(Refusal::Invalid) => {
+            findings.push(ThreatFinding {
+                rule: "Archive.Zip.DirectoryRefused".into(),
+                category: ThreatCategory::SuspiciousBinary,
+                severity: ThreatSeverity::Critical,
+                detail: "ZIP scan refused an invalid or over-limit directory".into(),
+                offset: None,
+                container_path: Some(parent_path.into()),
+            });
+            return;
+        }
     };
-
-    let entry_count = archive.len();
-    if entry_count > budget.limits.max_entries {
-        flag_zip_bomb(
-            parent_path,
-            format!(
-                "ZIP archive contains {entry_count} entries, exceeding safe unpack limit {}",
-                budget.limits.max_entries
-            ),
-            findings,
-            seen,
-        );
+    // Reserve siblings, folders and even unreadable entries before any recursion.
+    let entry_count = headers.len();
+    budget.entries_seen += entry_count;
+    let incomplete = |findings: &mut Vec<ThreatFinding>| {
+        findings.push(ThreatFinding {
+            rule: "Archive.Zip.Incomplete".into(),
+            category: ThreatCategory::SuspiciousBinary,
+            severity: ThreatSeverity::High,
+            detail: "Could not inspect every ZIP member".into(),
+            offset: None,
+            container_path: Some(parent_path.into()),
+        });
+    };
+    let Ok(mut archive) = zip::ZipArchive::new(Cursor::new(data)) else {
+        return incomplete(findings);
+    };
+    if archive.len() != entry_count || archive.offset() != 0 {
+        return incomplete(findings);
     }
 
     let mut total_compressed = 0u64;
     let mut total_actual_unpacked = 0u64;
 
-    for idx in 0..entry_count.min(budget.limits.max_entries) {
+    let mut partial = false;
+    let mut folders = None;
+    for idx in 0..entry_count {
         let Ok(file) = archive.by_index(idx) else {
+            partial = true;
             continue;
         };
         if file.is_dir() {
+            // A trailing slash is not evidence of emptiness. Check folders
+            // once, only in archives that contain them, and consume each proof.
+            let verified = folders.get_or_insert_with(|| {
+                crate::archive::empty_folders(data, central, &headers).unwrap_or_default()
+            });
+            partial |= !verified.remove(&(file.central_header_start(), file.header_start()));
             continue;
         }
         let name = file
@@ -232,9 +281,13 @@ fn unpack_zip(
 
         let allowed = budget.remaining_bytes();
         if allowed == 0 {
-            break;
+            return incomplete(findings);
         }
-        let (bytes, truncated) = read_bounded(file, allowed);
+        let mut bytes = Vec::new();
+        let read = file.take(allowed as u64 + 1).read_to_end(&mut bytes);
+        let truncated = bytes.len() > allowed;
+        bytes.truncate(allowed);
+        partial |= read.is_err() || truncated || bytes.len() as u64 != declared_uncomp;
         total_actual_unpacked = total_actual_unpacked.saturating_add(bytes.len() as u64);
 
         let actual_ratio = total_actual_unpacked as f64 / total_compressed.max(1) as f64;
@@ -266,15 +319,17 @@ fn unpack_zip(
             });
         }
 
-        if !budget.record_entry(bytes.len()) {
-            break;
-        }
+        // The entry is reserved and bytes were capped at remaining_bytes().
+        budget.total_unpacked += bytes.len();
         unpack_inner(&bytes, &child_path, depth + 1, budget, out, findings, seen);
         out.push(ExtractedPayload {
             virtual_path: child_path,
             bytes,
             depth: depth + 1,
         });
+    }
+    if partial {
+        incomplete(findings);
     }
 }
 
@@ -287,10 +342,9 @@ fn unpack_gzip(
     findings: &mut Vec<ThreatFinding>,
     seen: &mut HashSet<String>,
 ) {
-    let allowed = budget.remaining_bytes();
-    if allowed == 0 {
+    let Some(allowed) = budget.reserve(parent_path, findings) else {
         return;
-    }
+    };
     let gz = GzDecoder::new(Cursor::new(data));
     let (bytes, truncated) = read_bounded(gz, allowed);
     if bytes.is_empty() {
@@ -313,9 +367,10 @@ fn unpack_gzip(
         );
         return;
     }
-    if !budget.record_entry(bytes.len()) {
-        return;
+    if truncated {
+        incomplete(parent_path, findings);
     }
+    budget.total_unpacked += bytes.len();
     let child_path = format!("{parent_path}!gunzip");
     unpack_inner(&bytes, &child_path, depth + 1, budget, out, findings, seen);
     out.push(ExtractedPayload {
@@ -349,14 +404,14 @@ fn unpack_tar(
             .path()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|_| "entry".to_string());
-        let allowed = budget.remaining_bytes();
-        if allowed == 0 {
+        let Some(allowed) = budget.reserve(parent_path, findings) else {
             break;
+        };
+        let (bytes, truncated) = read_bounded(entry, allowed);
+        if truncated {
+            incomplete(parent_path, findings);
         }
-        let (bytes, _) = read_bounded(entry, allowed);
-        if !budget.record_entry(bytes.len()) {
-            break;
-        }
+        budget.total_unpacked += bytes.len();
         let child_path = format!("{parent_path}!{name}");
         unpack_inner(&bytes, &child_path, depth + 1, budget, out, findings, seen);
         out.push(ExtractedPayload {
@@ -384,18 +439,27 @@ fn unpack_ole2(
         .walk()
         .filter(|e| e.is_stream())
         .map(|e| e.path().to_string_lossy().into_owned())
-        .take(budget.limits.max_entries)
+        .take(
+            budget
+                .limits
+                .max_entries
+                .saturating_sub(budget.entries_seen)
+                .saturating_add(1),
+        )
         .collect();
 
     for sp in stream_paths {
-        let allowed = budget.remaining_bytes();
-        if allowed == 0 {
+        let Some(allowed) = budget.reserve(parent_path, findings) else {
             break;
-        }
+        };
         let Ok(stream) = comp.open_stream(&sp) else {
             continue;
         };
-        let (raw_bytes, _) = read_bounded(stream, allowed);
+        let (raw_bytes, truncated) = read_bounded(stream, allowed);
+        if truncated {
+            incomplete(parent_path, findings);
+        }
+        budget.total_unpacked += raw_bytes.len();
         if raw_bytes.is_empty() {
             continue;
         }
@@ -417,19 +481,21 @@ fn unpack_ole2(
 
         // If this is a VBA module stream, attempt MS-OVBA RLE decompression so ClamAV/YARA see cleartext VBA!
         if is_vba_stream
+            && let Some(cap) = budget.reserve(&child_path, findings)
             && let Some(vba_text) = extract_ovba_decompressed(&raw_bytes)
-            && budget.record_entry(vba_text.len())
         {
-            out.push(ExtractedPayload {
-                virtual_path: format!("{child_path}#ovba"),
-                bytes: vba_text,
-                depth: depth + 1,
-            });
+            if vba_text.len() <= cap {
+                budget.total_unpacked += vba_text.len();
+                out.push(ExtractedPayload {
+                    virtual_path: format!("{child_path}#ovba"),
+                    bytes: vba_text,
+                    depth: depth + 1,
+                });
+            } else {
+                incomplete(&child_path, findings);
+            }
         }
 
-        if !budget.record_entry(raw_bytes.len()) {
-            break;
-        }
         unpack_inner(
             &raw_bytes,
             &child_path,
@@ -601,10 +667,9 @@ fn unpack_pdf_streams(
         let dict_window = &data[kw_pos.saturating_sub(512)..kw_pos];
         let is_flate = find_bytes(dict_window, b"FlateDecode").is_some();
 
-        let allowed = budget.remaining_bytes();
-        if allowed == 0 {
+        let Some(allowed) = budget.reserve(parent_path, findings) else {
             break;
-        }
+        };
 
         let decoded = if is_flate {
             let (z_bytes, _) = read_bounded(ZlibDecoder::new(Cursor::new(raw_stream)), allowed);
@@ -642,9 +707,7 @@ fn unpack_pdf_streams(
             });
         }
 
-        if !budget.record_entry(decoded.len()) {
-            break;
-        }
+        budget.total_unpacked += decoded.len();
         unpack_inner(
             &decoded,
             &child_path,

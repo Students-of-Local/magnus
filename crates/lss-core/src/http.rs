@@ -18,12 +18,12 @@ use crate::security::{
 
 /// Uniform privacy-neutral browser User-Agent used in `--private` / `--tor` mode
 /// so callers do not leak host OS or custom tool fingerprints.
-const PRIVATE_MODE_UA: &str =
+pub(crate) const PRIVATE_MODE_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; rv:128.0) Gecko/20100101 Firefox/128.0";
 
 /// Socket-time DNS resolver enforcing SSRF and `.onion` DNS-leak boundaries on every connect
 /// and every redirect hop, eliminating DNS-rebinding TOCTOU windows while preserving HTTP/2 pooling.
-struct SafePublicResolver;
+pub(crate) struct SafePublicResolver;
 
 impl Resolve for SafePublicResolver {
     fn resolve(&self, name: Name) -> Resolving {
@@ -152,6 +152,61 @@ pub async fn resolve_transport(
     })
 }
 
+// Scope only automatic page reads. Capture the policy when building a client
+// so that redirects observe it even if the transport changes tasks.
+tokio::task_local! { pub(crate) static AUTOMATIC_READ: (); }
+
+fn platform_page(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|s| {
+        let host = s.trim_end_matches('.');
+        ["x.com", "twitter.com", "goodreads.com"]
+            .iter()
+            .any(|domain| {
+                host == *domain
+                    || host
+                        .strip_suffix(domain)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            })
+    })
+}
+
+fn may_read(raw: &str) -> bool {
+    reqwest::Url::parse(raw).is_ok_and(|url| !platform_page(&url))
+}
+
+pub(crate) fn read_targets<'a>(urls: impl Iterator<Item = &'a String>) -> Vec<(usize, String)> {
+    urls.enumerate()
+        .filter(|(_, url)| may_read(url))
+        .map(|(i, u)| (i + 1, u.clone()))
+        .collect()
+}
+
+// Preserve result positions for highlight joins and answer snippet fallback.
+pub(crate) async fn read_results(
+    urls: &[String],
+    concurrency: usize,
+    cfg: &Config,
+    pool: Option<&ProxyPool>,
+    opts: &crate::crawl::ScrapeOptions,
+) -> Vec<std::result::Result<crate::types::ScrapeResult, String>> {
+    let (ranks, targets): (Vec<_>, Vec<_>) = read_targets(urls.iter()).into_iter().unzip();
+    let fetched = AUTOMATIC_READ
+        .scope(
+            (),
+            crate::crawl::scrape_batch(&targets, concurrency, cfg, pool, opts),
+        )
+        .await;
+    let mut results = vec![Err("No automatic page read".into()); urls.len()];
+    for (rank, result) in ranks.into_iter().zip(fetched) {
+        results[rank - 1] = result;
+    }
+    results
+}
+
+fn blocked_redirect(previous: &[reqwest::Url], next: &reqwest::Url, automatic: bool) -> bool {
+    previous.iter().any(|u| u.host_str() == Some("api.x.com")) || (automatic && platform_page(next))
+}
+
 fn client_pool() -> &'static Mutex<HashMap<String, Client>> {
     static POOL: OnceLock<Mutex<HashMap<String, Client>>> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(HashMap::new()))
@@ -168,9 +223,62 @@ pub fn build_client_with_privacy(
     proxy_url: Option<&str>,
     private_mode: bool,
 ) -> Result<Client> {
+    pooled(net, proxy_url, private_mode, false)
+}
+
+// Service endpoints receive page addresses, query text or document fragments.
+// They are chosen by the operator. An inherited proxy is a different recipient.
+pub(crate) fn service_client(net: &NetworkConfig) -> Result<Client> {
+    let mut service = net.clone();
+    service.allow_private_urls = true;
+    service.max_redirects = 0;
+    pooled(&service, None, net.private_mode, true)
+}
+
+pub(crate) async fn service_body(mut response: reqwest::Response, cap: usize) -> Option<Vec<u8>> {
+    if !response.status().is_success()
+        || response.status() == reqwest::StatusCode::PARTIAL_CONTENT
+        || response
+            .headers()
+            .contains_key(reqwest::header::CONTENT_RANGE)
+        || response.content_length().is_some_and(|n| n > cap as u64)
+    {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    while let Some(part) = response.chunk().await.ok()? {
+        if part.len() > cap - bytes.len() {
+            return None;
+        }
+        bytes.extend_from_slice(&part);
+    }
+    Some(bytes)
+}
+
+pub(crate) async fn service_json<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    provider: &str,
+    cap: usize,
+) -> Result<T> {
+    service_body(response, cap)
+        .await
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .ok_or_else(|| LssError::Upstream {
+            provider: provider.into(),
+            message: "Service response was incomplete, invalid or too large".into(),
+        })
+}
+
+fn pooled(
+    net: &NetworkConfig,
+    proxy_url: Option<&str>,
+    private_mode: bool,
+    service: bool,
+) -> Result<Client> {
     let via_tor = proxy_url.is_some_and(|p| p.starts_with("socks5h://"));
+    let automatic = AUTOMATIC_READ.try_with(|_| ()).is_ok();
     let pool_key = format!(
-        "{}|{}|{}|{}|{}|{}|{}",
+        "{service}|{automatic}|{}|{}|{}|{}|{}|{}|{}",
         net.timeout_secs,
         net.max_redirects,
         net.allow_private_urls,
@@ -204,6 +312,9 @@ pub fn build_client_with_privacy(
     let max_redirects = net.max_redirects;
     let allow_private = net.allow_private_urls;
     let redirect_policy = redirect::Policy::custom(move |attempt| {
+        if blocked_redirect(attempt.previous(), attempt.url(), automatic) {
+            return attempt.error("redirect not permitted for this request");
+        }
         if attempt.previous().len() >= max_redirects {
             return attempt.error("too many redirects");
         }
@@ -231,6 +342,10 @@ pub fn build_client_with_privacy(
         .gzip(true)
         .brotli(true)
         .deflate(true);
+
+    if service {
+        builder = builder.no_proxy().redirect(redirect::Policy::none());
+    }
 
     // Attach connect-time SSRF/DNS-rebinding guard for all non-private clients.
     if !allow_private {
@@ -263,16 +378,84 @@ pub fn build_client_with_privacy(
 const MAX_PACED_HOSTS: usize = 512;
 const MAX_RETRY_AFTER_CAP: Duration = Duration::from_secs(60);
 
-/// Lightweight in-memory per-host rate limiter and `Retry-After` backoff guard
-/// so LSS never bursts or triggers IP bans on public endpoints.
+/// In-memory per-host pacing and `Retry-After` backoff for public endpoints.
 #[derive(Default)]
 pub struct HostRateLimiter {
-    next_allowed: Mutex<HashMap<String, Instant>>,
+    schedule: Mutex<HostSchedule>,
+}
+
+#[derive(Default)]
+struct HostSchedule {
+    next_allowed: HashMap<String, Instant>,
+    // Reserve a second bounded table for replies arriving after the permit table fills.
+    overflow: HashMap<String, Instant>,
+    // Only if both tables fill, protect unknown hosts until untracked replies expire.
+    untracked_until: Option<Instant>,
+}
+
+impl HostSchedule {
+    fn next(&mut self, host: &str, now: Instant) -> Option<Instant> {
+        if let Some(&next) = self.next_allowed.get(host) {
+            return Some(next);
+        }
+        if self.next_allowed.len() >= MAX_PACED_HOSTS {
+            self.next_allowed.retain(|_, next| *next > now);
+        }
+        if self.next_allowed.len() >= MAX_PACED_HOSTS {
+            return None;
+        }
+        Some(
+            self.overflow
+                .get(host)
+                .copied()
+                .unwrap_or(now)
+                .max(self.untracked_until.unwrap_or(now)),
+        )
+    }
+
+    fn try_acquire(
+        &mut self,
+        host: &str,
+        started: Instant,
+        now: Instant,
+        min_interval: Duration,
+        max_wait: Duration,
+    ) -> Result<Option<Instant>> {
+        let next = self.next(host, now).ok_or_else(|| LssError::RateLimited {
+            provider: host.to_owned(),
+            reason: "host pacing table is full".into(),
+        })?;
+        if next.max(now).duration_since(started) > max_wait {
+            return Err(LssError::RateLimited {
+                provider: host.to_owned(),
+                reason: format!(
+                    "host in Retry-After cooldown ({}ms remaining, cap {}ms)",
+                    next.saturating_duration_since(now).as_millis(),
+                    max_wait.as_millis()
+                ),
+            });
+        }
+        if next > now {
+            return Ok(Some(next));
+        }
+        self.overflow.remove(host);
+        self.next_allowed
+            .insert(host.to_owned(), now + min_interval);
+        Ok(None)
+    }
 }
 
 impl HostRateLimiter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn paced_host(host: &str) -> Option<String> {
+        let key = host.trim().to_ascii_lowercase();
+        match key.as_str() {
+            "" | "localhost" | "127.0.0.1" | "::1" => None,
+            _ => Some(key),
+        }
     }
 
     /// Wait politely until the next slot for `host` opens, advancing the host schedule
@@ -284,65 +467,47 @@ impl HostRateLimiter {
         min_interval: Duration,
         max_wait: Duration,
     ) -> Result<()> {
-        let key = host.trim().to_ascii_lowercase();
-        if key.is_empty() || key == "localhost" || key == "127.0.0.1" || key == "::1" {
+        let Some(key) = Self::paced_host(host) else {
             return Ok(());
-        }
-
-        let wait = {
-            let mut guard = self
-                .next_allowed
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let now = Instant::now();
-            if guard.len() >= MAX_PACED_HOSTS {
-                guard.retain(|_, &mut next| next > now);
-                if guard.len() >= MAX_PACED_HOSTS {
-                    guard.clear();
-                }
-            }
-            let next = guard.get(&key).copied().unwrap_or(now);
-            if next > now {
-                let needed = next.saturating_duration_since(now);
-                if needed > max_wait {
-                    return Err(LssError::RateLimited {
-                        provider: key,
-                        reason: format!(
-                            "host in Retry-After cooldown ({}ms remaining, cap {}ms)",
-                            needed.as_millis(),
-                            max_wait.as_millis()
-                        ),
-                    });
-                }
-                guard.insert(key, next + min_interval);
-                needed
-            } else {
-                guard.insert(key, now + min_interval);
-                Duration::ZERO
-            }
         };
 
-        if !wait.is_zero() {
-            tokio::time::sleep(wait).await;
+        let mut started = None;
+        loop {
+            let wake = {
+                let mut schedule = self.schedule.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                let start = *started.get_or_insert(now);
+                schedule.try_acquire(&key, start, now, min_interval, max_wait)?
+            };
+            let Some(wake) = wake else {
+                return Ok(());
+            };
+            tokio::time::sleep_until(wake.into()).await;
         }
-        Ok(())
     }
 
     /// Record a server-requested cooldown (`Retry-After`) for `host`.
     pub fn record_retry_after(&self, host: &str, delay: Duration) {
-        let key = host.trim().to_ascii_lowercase();
-        if key.is_empty() {
+        let Some(key) = Self::paced_host(host) else {
             return;
-        }
-        let capped = delay.min(MAX_RETRY_AFTER_CAP);
-        let until = Instant::now() + capped;
-        let mut guard = self
-            .next_allowed
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entry = guard.entry(key).or_insert(until);
-        if until > *entry {
-            *entry = until;
+        };
+        let mut schedule = self.schedule.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let until = now + delay.min(MAX_RETRY_AFTER_CAP);
+        if let Some(next) = schedule.next(&key, now) {
+            schedule.overflow.remove(&key);
+            schedule.next_allowed.insert(key, next.max(until));
+        } else if let Some(next) = schedule.overflow.get_mut(&key) {
+            *next = (*next).max(until);
+        } else {
+            if schedule.overflow.len() >= MAX_PACED_HOSTS {
+                schedule.overflow.retain(|_, deadline| *deadline > now);
+            }
+            if schedule.overflow.len() < MAX_PACED_HOSTS {
+                schedule.overflow.insert(key, until);
+                return;
+            }
+            schedule.untracked_until = Some(schedule.untracked_until.unwrap_or(now).max(until));
         }
     }
 }
@@ -515,6 +680,148 @@ pub async fn fetch_bounded_with_transport(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn service_replies_require_complete_bounded_json() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let client = service_client(&NetworkConfig::default()).unwrap();
+        for (status, framing, body, ok) in [
+            (
+                200,
+                "Transfer-Encoding: chunked",
+                "1\r\n{\r\n1\r\n}\r\n0\r\n\r\n",
+                true,
+            ),
+            (
+                200,
+                "Transfer-Encoding: chunked",
+                "2\r\n{}\r\n1\r\n \r\n0\r\n\r\n",
+                false,
+            ),
+            (200, "Content-Length: 3", "{} ", false),
+            (200, "Content-Length: 2", "{", false),
+            (200, "Content-Length: 2", "}{", false),
+            (206, "Content-Length: 2", "{}", false),
+            (
+                200,
+                "Content-Length: 2\r\nContent-Range: bytes 0-1/3",
+                "{}",
+                false,
+            ),
+        ] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/request-sentinel", listener.local_addr().unwrap());
+            let job = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                assert!(socket.read(&mut [0; 4096]).await.unwrap() > 0);
+                let reply = format!(
+                    "HTTP/1.1 {status} test\r\n{framing}\r\nConnection: close\r\n\r\n{body}"
+                );
+                socket.write_all(reply.as_bytes()).await.unwrap();
+            });
+            let res = client.get(url).send().await.unwrap();
+            let data = service_json::<serde_json::Value>(res, "fixture", 2).await;
+            assert_eq!(data.is_ok(), ok, "{status} {framing} {body:?}");
+            assert!(!format!("{data:?}").contains("sentinel"));
+            job.await.unwrap();
+        }
+    }
+
+    #[test]
+    fn automatic_reads_and_redirects_respect_platform_boundaries() {
+        let api = reqwest::Url::parse("https://api.x.com/2/tweets/search/recent").unwrap();
+        let other = reqwest::Url::parse("https://example.org/page").unwrap();
+        assert!(blocked_redirect(&[api], &other, false));
+        for raw in [
+            "https://x.com/post",
+            "https://MOBILE.Twitter.Com./a",
+            "https://www.goodreads.com/book/show/1",
+        ] {
+            let dest = reqwest::Url::parse(raw).unwrap();
+            assert!(!may_read(raw));
+            assert!(blocked_redirect(std::slice::from_ref(&other), &dest, true));
+            assert!(!blocked_redirect(
+                std::slice::from_ref(&other),
+                &dest,
+                false
+            ));
+        }
+        assert!(may_read("https://notx.com/"));
+        assert!(may_read("https://goodreads.com.example.org/"));
+    }
+
+    #[tokio::test]
+    async fn automatic_and_explicit_clients_never_share_redirect_policy() {
+        // All requests end at the loopback proxy, including the redirect target.
+        use axum::{Router, response::Redirect, routing::get};
+        for automatic_first in [false, true] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = format!("http://{}", listener.local_addr().unwrap());
+            let app = Router::new()
+                .route(
+                    "/start",
+                    get(|| async { Redirect::temporary("http://www.goodreads.com/end") }),
+                )
+                .route("/end", get(|| async { "followed" }));
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            for automatic in [automatic_first, !automatic_first] {
+                let request = async {
+                    build_client(&NetworkConfig::default(), Some(&proxy))
+                        .unwrap()
+                        .get("http://example.org/start")
+                        .send()
+                        .await
+                };
+                if automatic {
+                    assert!(
+                        AUTOMATIC_READ
+                            .scope((), request)
+                            .await
+                            .unwrap_err()
+                            .is_redirect()
+                    );
+                } else {
+                    assert_eq!(request.await.unwrap().text().await.unwrap(), "followed");
+                }
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn interleaved_page_reads_keep_original_ranks_and_positions() {
+        use axum::{Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new().route(
+            "/page",
+            get(|| async { "A locally served test paragraph for a search result." }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let urls = [
+            "https://x.com/a".into(),
+            format!("{local}/page"),
+            "https://goodreads.com/x".into(),
+            "http://127.0.0.1:0/failed".into(),
+        ];
+        assert_eq!(
+            read_targets(urls.iter()),
+            vec![(2, urls[1].clone()), (4, urls[3].clone())]
+        );
+        let mut cfg = Config::default();
+        cfg.network.allow_private_urls = true;
+        let opts = crate::crawl::ScrapeOptions {
+            fallback_archive: false,
+            ..Default::default()
+        };
+        let results = read_results(&urls, 2, &cfg, None, &opts).await;
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[1].as_ref().unwrap().final_url, urls[1]);
+        assert_eq!(results[0].as_ref().unwrap_err(), "No automatic page read");
+        assert_eq!(results[2].as_ref().unwrap_err(), "No automatic page read");
+        assert_ne!(results[3].as_ref().unwrap_err(), "No automatic page read");
+        server.abort();
+    }
+
     #[test]
     fn parses_retry_after_seconds_and_http_date() {
         assert_eq!(parse_retry_after("5"), Some(Duration::from_secs(5)));
@@ -528,6 +835,124 @@ mod tests {
 
         let past = (chrono::Utc::now() - chrono::Duration::seconds(30)).to_rfc2822();
         assert_eq!(parse_retry_after(&past), Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn host_rate_limiter_spaces_waiters_with_their_original_budgets() {
+        let mut schedule = HostSchedule::default();
+        let host = "shared.example";
+        let start = Instant::now();
+        let ms = Duration::from_millis;
+        let at = |t| start + ms(t);
+        let attempt = |schedule: &mut HostSchedule, t, budget| {
+            schedule.try_acquire(host, start, at(t), ms(30), ms(budget))
+        };
+        schedule.next_allowed.insert(host.into(), at(80));
+        for budget in [100, 150, 150] {
+            assert_eq!(attempt(&mut schedule, 0, budget).unwrap(), Some(at(80)));
+        }
+        schedule.next_allowed.insert(host.into(), at(120));
+        assert!(matches!(
+            attempt(&mut schedule, 80, 100),
+            Err(LssError::RateLimited { .. })
+        ));
+        for _ in 0..2 {
+            assert_eq!(attempt(&mut schedule, 80, 150).unwrap(), Some(at(120)));
+        }
+        assert_eq!(attempt(&mut schedule, 120, 150).unwrap(), None);
+        assert_eq!(attempt(&mut schedule, 120, 150).unwrap(), Some(at(150)));
+        assert_eq!(attempt(&mut schedule, 150, 150).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn host_rate_limiter_rechecks_on_wake() {
+        let limiter = HostRateLimiter::new();
+        let host = "queued.example";
+        limiter.record_retry_after(host, Duration::from_millis(80));
+        let mut queued =
+            std::pin::pin!(limiter.acquire(host, Duration::ZERO, Duration::from_secs(2)));
+        assert!(futures::poll!(&mut queued).is_pending());
+        limiter.record_retry_after(" QUEUED.example ", MAX_RETRY_AFTER_CAP);
+        limiter
+            .acquire("other.example", Duration::ZERO, Duration::ZERO)
+            .await
+            .unwrap();
+        assert!(matches!(queued.await, Err(LssError::RateLimited { .. })));
+    }
+
+    #[tokio::test]
+    async fn host_rate_limiter_cancel_does_not_reserve_a_slot() {
+        let limiter = HostRateLimiter::new();
+        let host = "cancel.example";
+        let interval = Duration::from_secs(5);
+        limiter
+            .acquire(host, interval, Duration::ZERO)
+            .await
+            .unwrap();
+        let before = limiter.schedule.lock().unwrap().next_allowed[host];
+        {
+            let mut pending = std::pin::pin!(limiter.acquire(host, interval, interval));
+            assert!(futures::poll!(&mut pending).is_pending());
+        }
+        assert_eq!(limiter.schedule.lock().unwrap().next_allowed[host], before);
+    }
+
+    #[tokio::test]
+    async fn host_rate_limiter_keeps_active_cooldowns_at_capacity() {
+        let limiter = HostRateLimiter::new();
+        for index in 0..MAX_PACED_HOSTS {
+            limiter.record_retry_after(&format!("{index}.example"), MAX_RETRY_AFTER_CAP);
+        }
+        for host in ["0.example", "extra.example"] {
+            assert!(matches!(
+                limiter.acquire(host, Duration::ZERO, Duration::ZERO).await,
+                Err(LssError::RateLimited { .. })
+            ));
+        }
+        let zero = Duration::ZERO;
+        limiter.record_retry_after("localhost", MAX_RETRY_AFTER_CAP);
+        limiter.acquire("localhost", zero, zero).await.unwrap();
+        assert!(limiter.schedule.lock().unwrap().untracked_until.is_none());
+        let extra = "extra.example";
+        limiter.record_retry_after(extra, MAX_RETRY_AFTER_CAP);
+        let mut schedule = limiter.schedule.lock().unwrap();
+        assert_eq!(schedule.next_allowed.len(), MAX_PACED_HOSTS);
+        let now = Instant::now();
+        schedule.next_allowed.insert("1.example".into(), now);
+        assert!(schedule.next(extra, now).unwrap() > now);
+        assert_eq!(schedule.next_allowed.len(), MAX_PACED_HOSTS - 1);
+        assert_eq!(schedule.overflow.len(), 1);
+        assert_eq!(
+            schedule
+                .try_acquire("unrelated.example", now, now, zero, Duration::from_secs(5))
+                .unwrap(),
+            None
+        );
+        assert!(schedule.next(extra, now).unwrap() > now);
+        let later = now + MAX_RETRY_AFTER_CAP;
+        assert_eq!(
+            schedule
+                .try_acquire(extra, later, later, zero, zero)
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn host_rate_limiter_exhausted_overflow_fails_closed_then_recovers() {
+        let limiter = HostRateLimiter::new();
+        for index in 0..2 * MAX_PACED_HOSTS {
+            limiter.record_retry_after(&format!("{index}.example"), MAX_RETRY_AFTER_CAP);
+        }
+        limiter.record_retry_after("unknown.example", MAX_RETRY_AFTER_CAP);
+        limiter.record_retry_after("unknown.example", Duration::from_secs(1));
+        let mut schedule = limiter.schedule.lock().unwrap();
+        assert_eq!(schedule.overflow.len(), MAX_PACED_HOSTS);
+        let now = Instant::now();
+        schedule.next_allowed.insert("1.example".into(), now);
+        assert!(schedule.next("unknown.example", now).unwrap() > now + Duration::from_secs(5));
+        let later = now + MAX_RETRY_AFTER_CAP;
+        assert_eq!(schedule.next("another.example", later), Some(later));
     }
 
     #[tokio::test]

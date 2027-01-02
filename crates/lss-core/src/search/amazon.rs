@@ -7,21 +7,14 @@ use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
 use crate::config::Config;
-use crate::crawl::{browser, urlencoding_component};
+use crate::crawl::urlencoding_component;
 use crate::error::Result;
 use crate::search::web::search_ddg;
 use crate::security::sanitize_external_text;
 use crate::types::SearchHit;
 
-/// Ultralightweight multi-tier Amazon product search:
-/// - Tier 1: Direct Rust HTTP/2 to Amazon search (`https://{host}/s?k=...`) with browser-consistent
-///   headers, parsing ASIN, price, list/strikethrough price, rating, reviews, Prime badge, image,
-///   and sponsored flag (sorting organic listings above sponsored ads).
-/// - Tier 2: When Tier 1 returns HTTP 503 or an empty JS shell (NOT a CAPTCHA), escalates cleanly
-///   to the 5-tier browser engine (Browserless v2 / Local Studio Use / isolated headless Chromium)
-///   while respecting active proxy/Tor transport. Never attempts to bypass CAPTCHAs.
-/// - Tier 3: Strict Amazon-only indexed fallback (`site:{host}/dp {query}`), filtering strictly
-///   to genuine `amazon.*` `/dp/` or `/gp/product/` product URLs and extracting ASIN + inline price.
+/// Search product listings using HTTP and indexed product links. A failed
+/// request or empty page never authorizes a separate rendering service.
 pub async fn search_amazon(
     client: &Client,
     query: &str,
@@ -37,7 +30,7 @@ pub async fn search_amazon_with_config(
     limit: usize,
     domain: &str,
     cfg: Option<&Config>,
-    proxy_url: Option<&str>,
+    _proxy_url: Option<&str>,
     private_mode: bool,
 ) -> Result<Vec<SearchHit>> {
     let host = if domain.is_empty() {
@@ -58,7 +51,7 @@ pub async fn search_amazon_with_config(
         "accept-language",
         HeaderValue::from_static("en-US,en;q=0.9"),
     );
-    if !private_mode {
+    if !private_mode && !cfg.is_some_and(|c| c.network.private_mode) {
         if let Ok(r) = HeaderValue::from_str(&format!("https://{host}/")) {
             headers.insert(REFERER, r);
         }
@@ -74,60 +67,41 @@ pub async fn search_amazon_with_config(
     headers.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
     headers.insert("upgrade-insecure-requests", HeaderValue::from_static("1"));
 
-    let mut saw_captcha = false;
     if let Ok(resp) = client.get(&url).headers(headers).send().await
         && resp.status().is_success()
         && let Ok(html) = resp.text().await
     {
-        if is_amazon_captcha(&html) {
-            saw_captcha = true;
-        } else {
-            let parsed = parse_amazon_search_html(&html, host, limit);
-            if !parsed.is_empty() {
-                return Ok(parsed);
-            }
+        let hits = parse_amazon_search_html(&html, host, limit);
+        if !hits.is_empty() {
+            return Ok(hits);
         }
     }
 
-    // Tier 2: Browserless / Local Studio Use / isolated headless Chromium escalation
-    // when Amazon returned HTTP 503 or a JS shell (never runs if a CAPTCHA was served).
-    if !saw_captcha
-        && let Some(c) = cfg
-        && let Ok(Some((html, tier))) = browser::fetch_via_browser_escalation_with_transport(
-            &url,
-            &c.browser,
-            &c.network,
-            proxy_url,
-            private_mode,
-        )
-        .await
-        && !is_amazon_captcha(&html)
-    {
-        let mut parsed = parse_amazon_search_html(&html, host, limit);
-        if !parsed.is_empty() {
-            for hit in &mut parsed {
-                hit.meta
-                    .insert("fetch_tier".to_string(), Value::from(tier.clone()));
-            }
-            return Ok(parsed);
-        }
-    }
-
-    // Tier 3: Strict Amazon-only indexed discovery via DDG/Bing (`site:{host}/dp`).
-    // Filters strictly to actual Amazon product URLs (`/dp/` or `/gp/product/`) so
-    // non-Amazon brand pages never pollute Amazon search results.
     let fallback_q = format!("site:{host}/dp {query}");
     let raw_hits = search_ddg(client, &fallback_q, (limit * 3).clamp(6, 24)).await?;
-    let host_root = host.trim_start_matches("www.").to_ascii_lowercase();
+    Ok(indexed_products(raw_hits, host, limit))
+}
+
+fn indexed_products(raw_hits: Vec<SearchHit>, host: &str, limit: usize) -> Vec<SearchHit> {
+    let normalized = host.to_ascii_lowercase();
+    let root = normalized.trim_start_matches("www.");
     let mut amazon_only = Vec::new();
     let mut seen_asins = std::collections::HashSet::new();
 
     for mut hit in raw_hits {
-        let lower_url = hit.url.to_ascii_lowercase();
-        if !lower_url.contains(&host_root) {
+        let Ok(url) = url::Url::parse(&hit.url) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https")
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || !url.host_str().is_some_and(|h| {
+                h == root || h.strip_suffix(root).is_some_and(|p| p.ends_with('.'))
+            })
+        {
             continue;
         }
-        let Some(asin) = crate::crawl::markdown::extract_asin_from_url(&hit.url) else {
+        let Some(asin) = crate::crawl::markdown::extract_asin_from_url(url.path()) else {
             continue;
         };
         if !seen_asins.insert(asin.clone()) {
@@ -146,7 +120,7 @@ pub async fn search_amazon_with_config(
         }
     }
 
-    Ok(amazon_only)
+    amazon_only
 }
 
 fn is_amazon_captcha(html: &str) -> bool {
@@ -163,6 +137,9 @@ fn extract_inline_price(text: &str) -> Option<String> {
 }
 
 pub fn parse_amazon_search_html(html: &str, host: &str, limit: usize) -> Vec<SearchHit> {
+    if is_amazon_captcha(html) {
+        return Vec::new();
+    }
     let doc = Html::parse_document(html);
     let card_sel =
         Selector::parse("div[data-component-type='s-search-result'][data-asin]").unwrap();
@@ -366,6 +343,26 @@ mod tests {
         </body></html>
         "#;
         let hits = parse_amazon_search_html(html, "www.amazon.com", 5);
+        for blocked in ["<div id=app></div>", &format!("validatecaptcha{html}")] {
+            assert!(parse_amazon_search_html(blocked, "www.amazon.com", 5).is_empty());
+        }
+        let leads = [
+            "https://amazon.com.example/dp/B09XS7JWHH",
+            "https://example.org/?amazon.com/dp/B09XS7JWHH",
+            "https://amazon.com/?next=/dp/B09XS7JWHH",
+            "https://amazon.com/gp/product/B09XS7JWHH",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, url)| SearchHit {
+            url: url.into(),
+            title: i.to_string(),
+            ..hits[0].clone()
+        })
+        .collect();
+        let recovered = indexed_products(leads, "www.amazon.com", 5);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].title, "3");
         assert_eq!(hits.len(), 2);
         // Organic result must sort ahead of sponsored ad.
         assert_eq!(hits[0].url, "https://www.amazon.com/dp/B09XS7JWHH");

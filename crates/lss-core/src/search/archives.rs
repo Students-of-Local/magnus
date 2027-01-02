@@ -87,17 +87,95 @@ pub fn parse_wikileaks_html(html: &str, limit: usize) -> Vec<SearchHit> {
     hits
 }
 
+// Only expose known renditions. Catalogs also list thumbnails, processing logs
+// and restricted derivatives. Never infer a plain PDF from an encrypted label.
+pub(super) fn add_formats(doc: &Value, meta: &mut BTreeMap<String, Value>) {
+    catalog_formats(doc, meta, false)
+}
+
+fn catalog_formats(doc: &Value, meta: &mut BTreeMap<String, Value>, torrents: bool) {
+    let Some(raw) = doc.get("format") else {
+        return;
+    };
+    let labels = raw
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(std::slice::from_ref(raw));
+    let mut formats = Vec::new();
+    for label in labels.iter().filter_map(Value::as_str) {
+        if label.len() > 48 {
+            continue;
+        }
+        let ext = match label.trim().to_ascii_lowercase().as_str() {
+            "pdf" | "text pdf" | "image pdf" | "additional text pdf" => "pdf",
+            "epub" => "epub",
+            "archive bittorrent" if torrents => "torrent",
+            "mobi" => "mobi",
+            "text" | "djvutxt" => "txt",
+            "mp3" | "vbr mp3" | "64kbps mp3" | "128kbps mp3" => "mp3",
+            "mpeg-4 audio" => "m4a",
+            "ogg vorbis" => "ogg",
+            "flac" => "flac",
+            "wave" | "wav" => "wav",
+            "mpeg4" | "512kb mpeg4" | "mp4" => "mp4",
+            "webm" => "webm",
+            "quicktime" => "mov",
+            "subrip" => "srt",
+            "web video text tracks" => "vtt",
+            _ => continue,
+        };
+        if !formats.contains(&ext) {
+            formats.push(ext);
+        }
+    }
+    if !formats.is_empty() {
+        meta.insert("file_formats".into(), serde_json::json!(formats));
+    }
+}
+
+pub(super) fn catalog_url(query: &str, limit: usize, media: bool) -> String {
+    let (license, max) = if media {
+        ("&fl[]=licenseurl", 25)
+    } else {
+        ("", 30)
+    };
+    format!(
+        "https://archive.org/advancedsearch.php?q={}&fl[]=identifier&fl[]=title&fl[]=description&fl[]=mediatype&fl[]=date&fl[]=creator{license}&fl[]=format&rows={}&page=1&output=json",
+        urlencoding_component(query),
+        limit.clamp(1, max)
+    )
+}
+
+#[test]
+fn file_formats_requested_by_both_catalog_searches() {
+    for (media, rows) in [(false, "30"), (true, "25")] {
+        let url = url::Url::parse(&catalog_url("map&rows=90", 100, media)).unwrap();
+        assert!(
+            url.query_pairs()
+                .any(|(k, v)| k == "q" && v == "map&rows=90")
+        );
+        assert!(url.query_pairs().any(|(k, v)| k == "rows" && v == rows));
+        let fields = url
+            .query_pairs()
+            .filter(|(k, _)| k == "fl[]")
+            .map(|(_, v)| v)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let license = if media { " licenseurl" } else { "" };
+        assert_eq!(
+            fields,
+            format!("identifier title description mediatype date creator{license} format")
+        );
+    }
+}
+
 /// Internet Archive full-text & media catalog search (books, PDFs, audio, video, datasets, leaks).
 pub async fn search_internet_archive(
     client: &Client,
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
-    let url = format!(
-        "https://archive.org/advancedsearch.php?q={}&fl[]=identifier&fl[]=title&fl[]=description&fl[]=mediatype&fl[]=date&fl[]=creator&rows={}&page=1&output=json",
-        urlencoding_component(query),
-        limit.clamp(1, 30)
-    );
+    let url = catalog_url(query, limit, false);
     let resp = client
         .get(&url)
         .header("Accept", "application/json")
@@ -117,6 +195,146 @@ pub async fn search_internet_archive(
         source_name: "archive.org".to_string(),
         message: e.to_string(),
     })?;
+    Ok(parse_catalog(&val, limit, false))
+}
+
+/// Restrict discovery at the catalog, then confirm each item independently.
+/// An item title, description or extension alone is never torrent evidence.
+pub(super) fn torrent_url(query: &str, limit: usize) -> Result<String> {
+    let clean = super::assets::sanitize_archive_query(query);
+    let terms = clean
+        .split_whitespace()
+        .map(|term| format!(r#""{term}""#))
+        .collect::<Vec<_>>();
+    if terms.is_empty() || terms.len() > 24 || query.len() > 512 {
+        return Err(LssError::InvalidArgument {
+            field: "query".into(),
+            message: "Use 1 to 24 archive search terms within 512 bytes.".into(),
+        });
+    }
+    Ok(catalog_url(
+        &format!(
+            r#"({}) AND format:"Archive BitTorrent""#,
+            terms.join(" AND ")
+        ),
+        limit,
+        false,
+    ))
+}
+
+pub(super) fn torrent_results(
+    response: crate::http::FetchedBody,
+    request_url: &str,
+    limit: usize,
+) -> Result<Vec<SearchHit>> {
+    let invalid = || LssError::Upstream {
+        provider: "archive.org".into(),
+        message: "Torrent catalog unavailable or malformed".into(),
+    };
+    if response.status != 200 || response.final_url != request_url {
+        return Err(invalid());
+    }
+    let value: Value = serde_json::from_slice(&response.bytes).map_err(|_| invalid())?;
+    if value.get("error").is_some() || !value["response"]["docs"].is_array() {
+        return Err(invalid());
+    }
+    Ok(parse_catalog(&value, 30, true)
+        .into_iter()
+        .filter(|hit| {
+            let Some(id) = hit.url.strip_prefix("https://archive.org/details/") else {
+                return false;
+            };
+            (1..=100).contains(&id.len())
+                && id.as_bytes()[0].is_ascii_alphanumeric()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+                && hit
+                    .meta
+                    .get("file_formats")
+                    .and_then(Value::as_array)
+                    .is_some_and(|formats| formats.iter().any(|s| s == "torrent"))
+        })
+        .take(limit.min(30))
+        .map(|mut hit| {
+            // Candidate only. Availability and filenames can change after indexing.
+            let id = hit.url.trim_start_matches("https://archive.org/details/");
+            hit.meta.insert(
+                "torrent_url_candidate".into(),
+                Value::from(format!(
+                    "https://archive.org/download/{id}/{id}_archive.torrent"
+                )),
+            );
+            hit.meta.insert(
+                "metadata_url".into(),
+                Value::from(format!("https://archive.org/metadata/{id}")),
+            );
+            hit
+        })
+        .collect())
+}
+
+#[test]
+fn torrent_search_confirms_catalog_labels_and_preserves_item_links() {
+    use super::operators::ParsedQuery;
+    for op in ["filetype:torrent", "ext:TORRENT"] {
+        let q = ParsedQuery::parse(&format!("NASA Apollo {op}"), &[], &[], None);
+        assert_eq!(q.filetype.as_deref(), Some("torrent"));
+        let url = torrent_url(&q.clean_query, 80).unwrap();
+        let request = url::Url::parse(&url).unwrap();
+        let pairs = request.query_pairs().collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            pairs["q"],
+            r#"("NASA" AND "Apollo") AND format:"Archive BitTorrent""#
+        );
+        assert_eq!(pairs["rows"], "30");
+        let docs = serde_json::json!({"response":{"docs":[
+            {"identifier":"a.torrent","title":"[torrent]","format":"Archive BitTorrent Index"},
+            {"identifier":"b","title":"torrent"},
+            {"identifier":"../unsafe","format":"Archive BitTorrent"},
+            {"identifier":"apollo","format":["Metadata","Archive BitTorrent","Archive BitTorrent"]},
+            {"identifier":"other","format":"Archive BitTorrent"}
+        ]}});
+        let fetch = |v: &Value| crate::http::FetchedBody {
+            status: 200,
+            final_url: url.clone(),
+            content_type: "application/json".into(),
+            bytes: v.to_string().into_bytes(),
+        };
+        let mut redirected = fetch(&docs);
+        redirected.final_url = catalog_url("unrelated", 1, false);
+        assert!(torrent_results(redirected, &url, 1).is_err());
+        let hits = torrent_results(fetch(&docs), &url, 1).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://archive.org/details/apollo");
+        assert_eq!(hits[0].meta["file_formats"], serde_json::json!(["torrent"]));
+        assert_eq!(
+            hits[0].meta["torrent_url_candidate"],
+            "https://archive.org/download/apollo/apollo_archive.torrent"
+        );
+        assert_eq!(
+            hits[0].meta["metadata_url"],
+            "https://archive.org/metadata/apollo"
+        );
+        let regular = parse_catalog(&docs, 30, false);
+        assert_eq!(regular[3].url, hits[0].url);
+        assert!(!regular[3].meta.contains_key("torrent_url_candidate"));
+        assert!(!regular[3].meta.contains_key("file_formats"));
+        assert!(q.matches_hit(&hits[0]));
+        assert!(torrent_results(fetch(&Value::Null), &url, 5).is_err());
+    }
+    let url = torrent_url(r#"Mars") OR *:* &rows=999"#, 2).unwrap();
+    let request = url::Url::parse(&url).unwrap();
+    let pairs = request.query_pairs().collect::<BTreeMap<_, _>>();
+    assert_eq!(pairs["rows"], "2");
+    assert_eq!(
+        pairs["q"],
+        r#"("Mars" AND "or" AND "rows=999") AND format:"Archive BitTorrent""#
+    );
+    assert!(torrent_url("?!", 4).is_err());
+}
+
+fn parse_catalog(val: &Value, limit: usize, torrents: bool) -> Vec<SearchHit> {
     let mut hits = Vec::new();
     if let Some(docs) = val
         .get("response")
@@ -134,6 +352,7 @@ pub async fn search_internet_archive(
                 .and_then(|v| v.as_str())
                 .unwrap_or("texts");
             let mut meta = BTreeMap::new();
+            catalog_formats(doc, &mut meta, torrents);
             meta.insert("mediatype".to_string(), Value::from(mediatype));
             meta.insert(
                 "download_index".to_string(),
@@ -153,7 +372,31 @@ pub async fn search_internet_archive(
             });
         }
     }
-    Ok(hits)
+    hits
+}
+
+#[test]
+fn file_formats_match_books_by_catalog_evidence() {
+    for count in [127, 128] {
+        let mut formats = vec!["Metadata"; count];
+        formats.extend(["EPUB", "Archive BitTorrent"]);
+        let mut meta = BTreeMap::new();
+        add_formats(&serde_json::json!({"format":formats}), &mut meta);
+        assert_eq!(meta["file_formats"], serde_json::json!(["epub"]));
+    }
+    let page = serde_json::json!({"response":{"docs":[
+        {"identifier":"atlas", "format":["Text PDF", "EPUB", "Image PDF", "OCR Page Index", "Archive BitTorrent"]},
+        {"identifier":"manual.pdf", "format":["ACS Encrypted PDF","Item Tile"]},
+    ]}});
+    let hits = parse_catalog(&page, 2, false);
+    let q = super::operators::ParsedQuery::parse("atlas filetype:pdf", &[], &[], None);
+    assert_eq!(
+        hits[0].meta["file_formats"],
+        serde_json::json!(["pdf", "epub"])
+    );
+    assert_eq!(hits[0].url, "https://archive.org/details/atlas");
+    assert!(q.matches_hit(&hits[0]));
+    assert!(!q.matches_hit(&hits[1]));
 }
 
 /// Wayback Machine CDX lookup for historical or deleted snapshots of a URL or domain.
@@ -217,82 +460,15 @@ pub async fn search_wayback_cdx(
     Ok(hits)
 }
 
-/// arXiv Atom XML API for primary research papers & PDFs.
+pub(super) mod papers;
+
+/// arXiv Atom XML API for primary research papers and publisher-linked PDFs.
 pub async fn search_arxiv(client: &Client, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
-    let url = format!(
-        "https://export.arxiv.org/api/query?search_query=all:{}&start=0&max_results={}",
-        urlencoding_component(query),
-        limit.clamp(1, 25)
-    );
-    let resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| LssError::Upstream {
-            provider: "arxiv".to_string(),
-            message: e.to_string(),
-        })?;
-    if !resp.status().is_success() {
-        return Err(LssError::Upstream {
-            provider: "arxiv".to_string(),
-            message: format!("HTTP {}", resp.status()),
-        });
-    }
-    let xml = resp.text().await.map_err(|e| LssError::Upstream {
-        provider: "arxiv".to_string(),
-        message: e.to_string(),
-    })?;
-    Ok(parse_arxiv_atom(&xml, limit))
+    papers::search(client, query, limit).await
 }
 
 pub fn parse_arxiv_atom(xml: &str, limit: usize) -> Vec<SearchHit> {
-    let mut hits = Vec::new();
-    let mut rest = xml;
-    while let Some(start) = rest.find("<entry>") {
-        if hits.len() >= limit {
-            break;
-        }
-        let after = &rest[start + 7..];
-        let Some(end) = after.find("</entry>") else {
-            break;
-        };
-        let entry = &after[..end];
-        rest = &after[end + 8..];
-
-        let id = extract_xml_tag(entry, "id").unwrap_or_default();
-        let title = extract_xml_tag(entry, "title")
-            .unwrap_or_default()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let summary = extract_xml_tag(entry, "summary")
-            .unwrap_or_default()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let published = extract_xml_tag(entry, "published");
-        let author = extract_xml_tag(entry, "name");
-        if id.is_empty() || title.is_empty() {
-            continue;
-        }
-        let mut meta = BTreeMap::new();
-        if let Some(pdf_url) = id.replace("/abs/", "/pdf/").into() {
-            meta.insert("pdf_url".to_string(), Value::from(pdf_url));
-        }
-        hits.push(SearchHit {
-            title: sanitize_external_text(&title, 240),
-            url: id,
-            snippet: sanitize_external_text(&summary, 500),
-            source: "arxiv".to_string(),
-            category: "paper".to_string(),
-            published_at: published,
-            author,
-            score: 0.0,
-            decisions: BTreeMap::new(),
-            meta,
-        });
-    }
-    hits
+    papers::parse(xml, limit, None).unwrap_or_default()
 }
 
 /// DocumentCloud public API — investigative journalism, FOIA releases, primary government PDFs.
@@ -433,14 +609,6 @@ pub async fn search_courtlistener(
     Ok(hits)
 }
 
-fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
-    let open = format!("<{tag}>");
-    let close = format!("</{tag}>");
-    let start = xml.find(&open)? + open.len();
-    let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].trim().to_string())
-}
-
 fn value_to_string(v: Option<&Value>) -> Option<String> {
     match v? {
         Value::String(s) => Some(s.clone()),
@@ -450,5 +618,290 @@ fn value_to_string(v: Option<&Value>) -> Option<String> {
             .next()
             .map(String::from),
         _ => None,
+    }
+}
+
+pub(crate) fn dated(sources: &[String]) -> bool {
+    sources
+        .iter()
+        .any(|s| s.trim().eq_ignore_ascii_case("builtin:wayback"))
+}
+
+pub(super) struct Capture {
+    original: String,
+    date: chrono::NaiveDate,
+}
+
+impl Capture {
+    pub(super) fn plan(sources: &[String], query: &str) -> Result<Option<Self>> {
+        if !dated(sources) {
+            return Ok(None);
+        }
+        let bad = || LssError::InvalidArgument {
+            field: "wayback".into(),
+            message: "Use builtin:wayback alone with YYYY-MM-DD and a public HTTP(S) page URL."
+                .into(),
+        };
+        if query.contains(char::is_control) {
+            return Err(bad());
+        }
+        let (day, raw) = query.trim().split_once(' ').ok_or_else(bad)?;
+        let date: chrono::NaiveDate = day.parse().map_err(|_| bad())?;
+        if sources.len() != 1
+            || date.to_string() != day
+            || day.len() != 10
+            || raw.len() > 2048
+            || !raw.is_ascii()
+            || raw.contains(['*', '\\', '{', '}'])
+            || raw.contains(char::is_whitespace)
+            || raw.contains(char::is_control)
+        {
+            return Err(bad());
+        }
+        let page = crate::security::validate_url_syntax(raw, false).map_err(|_| bad())?;
+        let domain = page.domain().ok_or_else(bad)?;
+        let (_, rest) = raw.split_once("://").ok_or_else(bad)?;
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        let default_port = if page.scheme() == "https" { 443 } else { 80 };
+        if !(authority.eq_ignore_ascii_case(domain)
+            || authority.eq_ignore_ascii_case(&format!("{domain}:{default_port}")))
+            || page.path().strip_prefix('/') != Some(path)
+        {
+            return Err(bad());
+        }
+        // Permit escaped spaces and UTF-8, never escaped separators, wildcards or controls.
+        let mut bytes = path.bytes();
+        let mut decoded = Vec::with_capacity(path.len());
+        while let Some(b) = bytes.next() {
+            if b == b'%' {
+                let mut hex = || char::from(bytes.next()?).to_digit(16);
+                let escaped = (hex().ok_or_else(bad)? * 16 + hex().ok_or_else(bad)?) as u8;
+                if escaped.is_ascii()
+                    && escaped != b' '
+                    && !escaped.is_ascii_alphanumeric()
+                    && !b"-._~!$&'()+,;=:@".contains(&escaped)
+                {
+                    return Err(bad());
+                }
+                decoded.push(escaped);
+            } else {
+                decoded.push(b);
+            }
+        }
+        let decoded = std::str::from_utf8(&decoded).map_err(|_| bad())?;
+        if decoded.contains(char::is_control)
+            || crate::security::sanitize_external_text(decoded, 2048) != decoded
+        {
+            return Err(bad());
+        }
+        let suffix = domain.rsplit('.').next().unwrap_or("");
+        if !domain.contains('.')
+            || suffix.len() < 2
+            || matches!(
+                suffix,
+                "example"
+                    | "test"
+                    | "invalid"
+                    | "alt"
+                    | "corp"
+                    | "mail"
+                    | "private"
+                    | "onion"
+                    | "home"
+                    | "arpa"
+                    | "lan"
+                    | "localhost"
+                    | "local"
+                    | "internal"
+            )
+            || domain.split('.').any(|s| {
+                s.is_empty()
+                    || s.len() > 63
+                    || s.starts_with('-')
+                    || s.ends_with('-')
+                    || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+            || page.query().is_some()
+            || page.fragment().is_some()
+            || page.port().is_some()
+        {
+            return Err(bad());
+        }
+        Ok(Some(Self {
+            original: page.to_string(),
+            date,
+        }))
+    }
+
+    fn stamp(&self) -> String {
+        self.date.format("%Y%m%d").to_string()
+    }
+    fn endpoint(&self) -> String {
+        let mut url = url::Url::parse("https://archive.org/wayback/available").unwrap();
+        url.query_pairs_mut()
+            .append_pair("url", &self.original)
+            .append_pair("timestamp", &self.stamp());
+        url.into()
+    }
+
+    pub(super) async fn lookup(
+        &self,
+        fetch: impl AsyncFnOnce(String) -> Result<crate::http::FetchedBody>,
+    ) -> Result<Vec<SearchHit>> {
+        let failed = || LssError::Upstream {
+            provider: "wayback".into(),
+            message: "Unavailable or inconsistent archive response.".into(),
+        };
+        let url = self.endpoint();
+        let body = fetch(url.clone()).await.map_err(|_| failed())?;
+        if body.status != 200 || body.final_url != url {
+            return Err(failed());
+        }
+        let root: Value = serde_json::from_slice(&body.bytes).map_err(|_| failed())?;
+        self.parse(&root).ok_or_else(failed)
+    }
+
+    fn parse(&self, root: &Value) -> Option<Vec<SearchHit>> {
+        if root["url"] != self.original
+            || root["timestamp"] != self.stamp()
+            || root.get("error").is_some()
+        {
+            return None;
+        }
+        let snapshots = root["archived_snapshots"].as_object()?;
+        if snapshots.is_empty() {
+            return Some(vec![]);
+        }
+        let row = snapshots.get("closest")?;
+        let ts = row["timestamp"].as_str()?;
+        if ts.len() != 14
+            || !ts.bytes().all(|b| b.is_ascii_digit())
+            || ts.ends_with("60")
+            || row["available"] != true
+            || row["status"] != "200"
+        {
+            return None;
+        }
+        let capture = chrono::NaiveDateTime::parse_from_str(ts, "%Y%m%d%H%M%S").ok()?;
+        let path = format!("web.archive.org/web/{ts}/{}", self.original);
+        let replay = row["url"].as_str()?;
+        if !["http://", "https://"]
+            .iter()
+            .any(|s| replay.strip_prefix(s) == Some(path.as_str()))
+        {
+            return None;
+        }
+        let when = capture.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        Some(vec![SearchHit {
+            title: format!("Wayback capture at {when}"),
+            url: format!("https://{path}"),
+            snippet: format!(
+                "Requested {}. Archived {} at {when}.",
+                self.date, self.original
+            ),
+            source: "builtin:wayback".into(),
+            category: "archive_web".into(),
+            published_at: None,
+            author: None,
+            score: 0.,
+            decisions: Default::default(),
+            meta: BTreeMap::from([
+                ("original_url".into(), self.original.clone().into()),
+                ("requested_date".into(), self.date.to_string().into()),
+                ("captured_at".into(), when.into()),
+            ]),
+        }])
+    }
+}
+
+#[cfg(test)]
+mod dated_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn encoded_path_data_keeps_its_spelling() {
+        let sources = vec!["builtin:wayback".to_string()];
+        let plan = |s: &str| Capture::plan(&sources, s);
+        let query = plan("2019-07-20 HTTPS://en.wikipedia.org:443/wiki/C%2B%2B")
+            .unwrap()
+            .unwrap();
+        assert_eq!(query.original, "https://en.wikipedia.org/wiki/C%2B%2B");
+        assert!(query.endpoint().contains("C%252B%252B"));
+        for bad in ["%2A", "%2F", "%0A", "%3F", "%23", "%252A"] {
+            assert!(plan(&format!("2019-07-20 https://en.wikipedia.org/wiki/{bad}")).is_err());
+        }
+    }
+    #[tokio::test]
+    async fn dated_lookup_checks_target_and_actual_capture() {
+        let sources = vec!["builtin:wayback".to_string()];
+        let plan = |s: &str| Capture::plan(&sources, s);
+        for bad in [
+            "2019-02-29 https://www.nasa.gov/",
+            "2019-07-20 http://127.0.0.1",
+            "2019-07-20 https://www.nasa.gov/?q=test",
+            "2019-07-20 https://user@www.nasa.gov/",
+            "2019-07-20 https://www.nasa.gov/*",
+            "2019-07-20 https://www.nasa.gov/#part",
+            "2019-07-20 https://a.local/",
+            "2019-07-20 https://service.alt/private",
+            "2019-07-20 https://@www.nasa.gov/",
+            "2019-07-20 https://www.nasa.gov/%2A",
+            "2019-07-20 https://www.nasa.gov/%00",
+            "2019-07-20 https://www.nasa.gov/%E2%80%AE",
+            "2019-07-20 https://www.nasa.gov/%XX",
+            "2019-07-20 https://www.nasa.gov/\n",
+            "2019-07-20 https://www.nasa.gov:8080/",
+            "2019-07-20 https://www.nasa.gov/path%2Ffile",
+        ] {
+            assert!(plan(bad).is_err());
+        }
+        for valid in [
+            "2019-07-20 https://www.nasa.gov:443/",
+            "2019-07-20 https://www.youtube.com/@NASA",
+            "2019-07-20 https://www.nasa.gov/moon%20landing",
+            "2019-07-20 https://www.nasa.gov/%E6%9C%88",
+        ] {
+            assert!(plan(valid).is_ok(), "{valid}");
+        }
+        let q = plan("2019-07-20 https://www.nasa.gov/").unwrap().unwrap();
+        let mut v =
+            json!({"url":"https://www.nasa.gov/", "timestamp":"20190720","archived_snapshots":{}});
+        assert!(q.parse(&v).unwrap().is_empty());
+        v["archived_snapshots"]["closest"] = json!({"timestamp":"20190721000642","available":true,"status":"200","url":"http://web.archive.org/web/20190721000642/https://www.nasa.gov/"});
+        let h = &q.parse(&v).unwrap()[0];
+        assert_eq!(h.meta["captured_at"], "2019-07-21T00:06:42Z");
+        assert_eq!(h.meta["requested_date"], "2019-07-20");
+        assert!(h.url.starts_with("https://web.archive.org/"));
+        for (key, bad) in [
+            ("timestamp", json!("20191321000642")),
+            ("status", json!("404")),
+            ("available", json!(false)),
+            (
+                "url",
+                json!("https://web.archive.org/web/20190721000642/https://other.com/"),
+            ),
+        ] {
+            let mut changed = v.clone();
+            changed["archived_snapshots"]["closest"][key] = bad;
+            assert!(q.parse(&changed).is_none());
+        }
+        for (old, new) in [
+            ("20190721000642", "20190721123460"),
+            ("web.archive.org", "other.org"),
+            ("20190720", "20190719"),
+        ] {
+            let changed = v.to_string().replace(old, new);
+            assert!(q.parse(&serde_json::from_str(&changed).unwrap()).is_none());
+        }
+        let mut wrong = v.clone();
+        wrong["url"] = json!("https://other.org/");
+        assert!(q.parse(&wrong).is_none());
+        let invalid = v.to_string().replace("20190721000642", "20190230000642");
+        assert!(q.parse(&serde_json::from_str(&invalid).unwrap()).is_none());
+        let result=q.lookup(async |url| {
+            assert_eq!(url,"https://archive.org/wayback/available?url=https%3A%2F%2Fwww.nasa.gov%2F&timestamp=20190720");
+            Ok(crate::http::FetchedBody{status:302,final_url:url,bytes:v.to_string().into_bytes(),content_type:"application/json".into()})
+        }).await;
+        assert!(result.is_err());
     }
 }

@@ -1,6 +1,8 @@
+mod lectures;
 mod omni;
-pub use omni::rank;
+mod podcast;
 mod region;
+pub use omni::{VideoWindow, rank, video_window};
 pub use region::Region;
 mod sound;
 mod visual;
@@ -51,6 +53,56 @@ impl Hit {
             pts_us: None,
             region: None,
         }
+    }
+}
+
+struct LocalInput {
+    file: File,
+    before: std::fs::Metadata,
+}
+
+impl LocalInput {
+    fn open(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        let file = {
+            use rustix::fs::{Mode, OFlags, open};
+            let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+            File::from(open(path, flags, Mode::empty()).ok()?)
+        };
+        #[cfg(windows)]
+        let file = {
+            use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+            // Open the reparse point itself and deny write and delete sharing.
+            let f = File::options()
+                .read(true)
+                .share_mode(1)
+                .custom_flags(0x00200000)
+                .open(path)
+                .ok()?;
+            if f.metadata().ok()?.file_attributes() & 0x400 != 0 {
+                return None;
+            }
+            f
+        };
+        #[cfg(not(any(unix, windows)))]
+        let file = File::open(path).ok()?;
+        let before = file.metadata().ok()?;
+        before.is_file().then_some(Self { file, before })
+    }
+
+    fn unchanged(&self, path: &Path) -> Option<()> {
+        let now = path.symlink_metadata().ok()?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if (now.dev(), now.ino()) != (self.before.dev(), self.before.ino()) {
+                return None;
+            }
+        }
+        (now.is_file()
+            && now.len() == self.before.len()
+            && now.modified().ok()? == self.before.modified().ok()?)
+        .then_some(())
     }
 }
 
@@ -196,11 +248,15 @@ fn checked_kind(path: &Path) -> Result<&'static str> {
 }
 
 pub fn find(query: &str, paths: &[PathBuf], limit: usize) -> Result<Vec<Hit>> {
+    if paths.iter().any(|p| lectures::caption(p)) {
+        validate_request(query, paths.len().min(64), limit)?;
+        return lectures::find(query, paths, limit);
+    }
     text_matches(query, paths, limit).map(|(hits, _)| hits)
 }
 
-fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit>, usize)> {
-    if !(1..=64).contains(&paths.len())
+fn validate_request(query: &str, count: usize, limit: usize) -> Result<()> {
+    if !(1..=64).contains(&count)
         || !(1..=25).contains(&limit)
         || query.len() > 512
         || words(query).next().is_none()
@@ -209,6 +265,11 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
             "expected search terms (up to 512 bytes), 1 to 64 paths and limit 1 to 25",
         ));
     }
+    Ok(())
+}
+
+fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit>, usize)> {
+    validate_request(query, paths.len(), limit)?;
     let mut files = vec![];
     let mut seen = std::collections::HashSet::new();
     let mut owners = std::collections::HashMap::new();
@@ -227,16 +288,26 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
             }
         }
     }
+    let podcast_query: Vec<_> = words(query).map(str::to_lowercase).collect();
+    let podcast_terms: Vec<_> = podcast_query.iter().map(String::as_str).collect();
     let lower = query.to_lowercase();
     let terms: Vec<_> = words(&lower).collect();
     let mut timed = vec![];
     let mut assets = vec![];
     for (path, kind) in files {
+        let transcript = path.with_added_extension("transcript.json");
         let hit = |source: &Path, text: &str, start_ms, end_ms| {
             let evidence = sanitize_external_text(text, 1024).trim().to_owned();
-            let folded = evidence.to_lowercase();
-            let tokens: std::collections::HashSet<_> = words(&folded).collect();
-            terms.iter().all(|t| tokens.contains(t)).then(|| Hit {
+            let valid = if source == transcript {
+                let tokens: std::collections::HashSet<_> =
+                    words(&evidence).map(str::to_lowercase).collect();
+                podcast_query.iter().all(|t| tokens.contains(t))
+            } else {
+                let folded = evidence.to_lowercase();
+                let tokens: std::collections::HashSet<_> = words(&folded).collect();
+                terms.iter().all(|t| tokens.contains(t))
+            };
+            valid.then(|| Hit {
                 path: path.clone(),
                 kind,
                 source: source.to_owned(),
@@ -252,19 +323,25 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
         };
         let unique = |p: &Path| identity(p).is_some_and(|id| owners.get(&id) == Some(&1));
         let mut found = false;
-        if let Some((source, raw)) = sidecar(path, kind == "image", unique) {
+        if kind != "image"
+            && let Some(matches) = podcast::search(&transcript, &podcast_terms, limit - timed.len())
+        {
+            for (a, b, text) in matches {
+                if let Some(mut item) = hit(&transcript, &text, Some(a), Some(b)) {
+                    item.evidence = format!("Supplied segment times (ms) | {}", item.evidence);
+                    timed.push(item);
+                    found = true;
+                }
+            }
+        } else if let Some((source, raw)) = sidecar(path, kind == "image", unique) {
             if kind == "image" {
                 if let Some(item) = hit(&source, &raw, None, None) {
                     assets.push(item);
                     found = true;
                 }
             } else {
-                for (a, b, text) in raw
-                    .replace("\r\n", "\n")
-                    .replace('\r', "\n")
-                    .split("\n\n")
-                    .filter_map(cue)
-                {
+                for matched in super::matching_captions(&raw, query, 1024, false, usize::MAX) {
+                    let (a, b, text) = (matched.start_ms, matched.end_ms, matched.text);
                     if let Some(item) = hit(&source, &text, Some(a), Some(b))
                         && !timed.iter().any(|h: &Hit| {
                             h.path == *path && h.start_ms == Some(a) && h.end_ms == Some(b)
@@ -297,6 +374,29 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selects_spoken_audio_across_srt_cues() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = dir.path().join("take.wav");
+        fs::write(&track, b"").unwrap();
+        fs::write(
+            track.with_extension("srt"),
+            "1\n00:00:01,120 --> 00:00:02,300\nocean\n\n2\n00:00:02,340 --> 00:00:03,700\nspray",
+        )
+        .unwrap();
+        let hits = find("ocean spray", &[track], 1).unwrap();
+        assert_eq!((hits[0].start_ms, hits[0].end_ms), (Some(1120), Some(3700)));
+        assert_eq!(hits[0].evidence, "ocean spray");
+        let path = dir.path().join("take.wav");
+        fs::write(
+            path.with_extension("srt"),
+            "00:00.000 --> 00:01.000\nspray ocean\n\n00:01.000 --> 00:02.000\nspray",
+        )
+        .unwrap();
+        let hits = find("ocean spray", &[path], 1).unwrap();
+        assert_eq!((hits[0].start_ms, hits[0].end_ms), (Some(0), Some(2000)));
+    }
 
     #[test]
     fn rejects_bad_times_and_ambiguous_or_oversized_sidecars() {

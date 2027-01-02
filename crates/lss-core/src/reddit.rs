@@ -40,11 +40,35 @@ pub async fn search_reddit_with_client(
     limit: usize,
     cfg: &Config,
 ) -> Result<RedditSearchResponse> {
+    let mut direct = false;
+    search_with_coverage(client, query, subreddit, sort, limit, cfg, &mut direct).await
+}
+
+// Track whether a direct source answered, independently of fallback hits or note wording.
+pub(crate) async fn search_with_coverage(
+    client: &reqwest::Client,
+    query: &str,
+    subreddit: Option<&str>,
+    sort: &str,
+    limit: usize,
+    cfg: &Config,
+    answered: &mut bool,
+) -> Result<RedditSearchResponse> {
     let started = Instant::now();
     let mut notes = Vec::new();
+    *answered = false;
     let limit = limit.clamp(1, 50);
     let clean_sub = subreddit.map(clean_subreddit).filter(|s| !s.is_empty());
     let norm_sort = normalize_search_sort(sort);
+    let response = |mode: &str, posts, notes| RedditSearchResponse {
+        safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
+        query: query.to_string(),
+        subreddit: clean_sub.clone(),
+        mode: mode.to_string(),
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        posts,
+        notes,
+    };
 
     // Tier 1: Official Reddit OAuth BYOK
     if let Some(token) = cfg
@@ -65,17 +89,13 @@ pub async fn search_reddit_with_client(
         .await
         {
             Ok(posts) if !posts.is_empty() => {
-                return Ok(RedditSearchResponse {
-                    safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
-                    query: query.to_string(),
-                    subreddit: clean_sub,
-                    mode: "reddit_oauth".to_string(),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    posts,
-                    notes,
-                });
+                *answered = true;
+                return Ok(response("reddit_oauth", posts, notes));
             }
-            Ok(_) => notes.push("Reddit OAuth returned 0 posts".to_string()),
+            Ok(_) => {
+                *answered = true;
+                notes.push("Reddit OAuth returned 0 posts".to_string());
+            }
             Err(e) => notes.push(format!("Reddit OAuth unavailable: {e}")),
         }
     }
@@ -90,22 +110,17 @@ pub async fn search_reddit_with_client(
             norm_sort,
             limit,
             &cfg.reddit.user_agent,
+            answered,
         ),
     )
     .await
     {
         Ok(Ok(posts)) if !posts.is_empty() => {
-            return Ok(RedditSearchResponse {
-                safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
-                query: query.to_string(),
-                subreddit: clean_sub,
-                mode: "reddit_rss".to_string(),
-                elapsed_ms: started.elapsed().as_millis() as u64,
-                posts,
-                notes,
-            });
+            return Ok(response("reddit_rss", posts, notes));
         }
-        Ok(Ok(_)) => notes.push("Reddit RSS returned 0 posts".to_string()),
+        Ok(Ok(_)) => {
+            notes.push("Reddit RSS returned 0 posts".to_string());
+        }
         Ok(Err(e)) => notes.push(format!("Reddit RSS unavailable: {e}")),
         Err(_) => notes.push("Reddit RSS timed out (3500ms)".to_string()),
     }
@@ -125,15 +140,7 @@ pub async fn search_reddit_with_client(
         .await
         {
             Ok(Ok(posts)) if !posts.is_empty() => {
-                return Ok(RedditSearchResponse {
-                    safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
-                    query: query.to_string(),
-                    subreddit: clean_sub,
-                    mode: "arctic_shift".to_string(),
-                    elapsed_ms: started.elapsed().as_millis() as u64,
-                    posts,
-                    notes,
-                });
+                return Ok(response("arctic_shift", posts, notes));
             }
             Ok(Ok(_)) => notes.push("Arctic Shift returned 0 posts".to_string()),
             Ok(Err(e)) => notes.push(format!("Arctic Shift unavailable: {e}")),
@@ -149,15 +156,7 @@ pub async fn search_reddit_with_client(
     let hits = search_ddg(client, &web_query, limit.min(25)).await?;
     let posts = filter_web_index_reddit_hits(hits, limit);
 
-    Ok(RedditSearchResponse {
-        safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
-        query: query.to_string(),
-        subreddit: clean_sub,
-        mode: "web_index".to_string(),
-        elapsed_ms: started.elapsed().as_millis() as u64,
-        posts,
-        notes,
-    })
+    Ok(response("web_index", posts, notes))
 }
 
 /// Browse posts in a subreddit without hitting ban-prone JSON scraping endpoints.
@@ -311,7 +310,7 @@ pub async fn fetch_thread_with_client(
     let (sub_hint, post_id) =
         parse_reddit_thread_target(url_or_id).ok_or_else(|| LssError::InvalidArgument {
             field: "thread".to_string(),
-            message: format!("could not extract Reddit post ID from '{url_or_id}'"),
+            message: "Expected a Reddit post ID or thread link.".into(),
         })?;
 
     // Tier 1: Official Reddit OAuth
@@ -510,7 +509,25 @@ async fn search_reddit_oauth(
         source_name: "reddit_oauth".to_string(),
         message: e.to_string(),
     })?;
-    Ok(parse_reddit_listing_json(&val, limit, "reddit_oauth"))
+    search_listing(&val, limit)
+}
+
+fn search_listing(val: &Value, limit: usize) -> Result<Vec<RedditPost>> {
+    let posts = parse_reddit_listing_json(val, limit, "reddit_oauth");
+    if val["kind"] != "Listing"
+        || val.get("error").is_some()
+        || val["data"].get("error").is_some()
+        || !val["data"]["children"].as_array().is_some_and(|rows| {
+            rows.len().min(limit) == posts.len()
+                && rows.iter().take(limit).all(|row| row["kind"] == "t3")
+        })
+    {
+        return Err(LssError::Parse {
+            source_name: "reddit_oauth".into(),
+            message: "Invalid search listing".into(),
+        });
+    }
+    Ok(posts)
 }
 
 async fn fetch_subreddit_oauth(
@@ -741,6 +758,7 @@ async fn search_reddit_rss(
     sort: &str,
     limit: usize,
     user_agent: &str,
+    answered: &mut bool,
 ) -> Result<Vec<RedditPost>> {
     pace_host("old.reddit.com", REDDIT_PACING, REDDIT_MAX_WAIT).await?;
     let url = match subreddit {
@@ -754,7 +772,53 @@ async fn search_reddit_rss(
         ),
     };
     let xml = fetch_reddit_rss_xml(client, &url, user_agent).await?;
-    Ok(parse_reddit_atom_posts(&xml, subreddit, limit))
+    parse_search_feed(&xml, subreddit, limit, answered)
+}
+
+pub(crate) fn parse_search_feed(
+    xml: &str,
+    subreddit: Option<&str>,
+    limit: usize,
+    answered: &mut bool,
+) -> Result<Vec<RedditPost>> {
+    let invalid = || LssError::Parse {
+        source_name: "reddit_rss".into(),
+        message: "Invalid search feed".into(),
+    };
+    let doc = roxmltree::Document::parse(xml).map_err(|_| invalid())?;
+    let feed = doc.root_element();
+    let atom = "http://www.w3.org/2005/Atom";
+    let has = |key| {
+        feed.children()
+            .any(|n| n.has_tag_name((atom, key)) && n.text().is_some_and(|v| !v.trim().is_empty()))
+    };
+    if !feed.has_tag_name((atom, "feed"))
+        || !has("id")
+        || !has("title")
+        || !has("updated")
+        || feed
+            .descendants()
+            .any(|n| n.is_element() && n.tag_name().name().eq_ignore_ascii_case("error"))
+    {
+        return Err(invalid());
+    }
+    let posts = parse_reddit_atom_posts(xml, subreddit, limit);
+    let entries = feed
+        .children()
+        .filter(|node| node.has_tag_name((atom, "entry")))
+        .count();
+    if posts.len() != entries.min(limit)
+        || feed
+            .descendants()
+            .filter(|node| node.has_tag_name("entry"))
+            .count()
+            != entries
+    {
+        return Err(invalid());
+    }
+    // Record a valid answer before starting any optional fallback.
+    *answered = true;
+    Ok(posts)
 }
 
 async fn fetch_subreddit_rss(
@@ -1113,7 +1177,7 @@ pub fn is_reddit_host(url_str: &str) -> bool {
 
 pub fn filter_web_index_reddit_hits(hits: Vec<SearchHit>, limit: usize) -> Vec<RedditPost> {
     hits.into_iter()
-        .filter(|h| is_reddit_host(&h.url))
+        .filter(|h| is_reddit_host(&h.url) && parse_reddit_thread_target(&h.url).is_some())
         .take(limit)
         .map(|h| {
             let (sub, id) = parse_reddit_thread_target(&h.url).unwrap_or((None, String::new()));
@@ -1151,43 +1215,58 @@ fn validate_reddit_post_id(raw: &str) -> Option<String> {
 
 pub fn parse_reddit_thread_target(input: &str) -> Option<(Option<String>, String)> {
     let trimmed = input.trim();
-    if trimmed.is_empty() {
+    if let Some(id) = validate_reddit_post_id(trimmed) {
+        return Some((None, id));
+    }
+    let (host, parts) = crate::x::social_path(trimmed)?;
+    if host == "redd.it" {
+        let [id] = parts.as_slice() else {
+            return None;
+        };
+        return Some((None, validate_reddit_post_id(id)?));
+    }
+    if !matches!(
+        host.as_str(),
+        "reddit.com"
+            | "www.reddit.com"
+            | "old.reddit.com"
+            | "new.reddit.com"
+            | "np.reddit.com"
+            | "m.reddit.com"
+            | "sh.reddit.com"
+            | "i.reddit.com"
+    ) {
         return None;
     }
-    if let Ok(u) = url::Url::parse(trimmed) {
-        if !matches!(u.scheme(), "http" | "https") {
-            return None;
+    let (sub, id, tail) = match parts.as_slice() {
+        ["comments", id, tail @ ..] => (None, *id, tail),
+        ["user", name, "comments", id, tail @ ..]
+            if name.len() <= 32
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')) =>
+        {
+            (None, *id, tail)
         }
-        let host = u.host_str().unwrap_or("").to_ascii_lowercase();
-        if !(host == "reddit.com" || host.ends_with(".reddit.com") || host == "redd.it") {
-            return None;
+        ["r", sub, "comments", id, tail @ ..]
+            if sub.len() <= 32 && clean_subreddit(sub) == *sub =>
+        {
+            (Some(sub.to_string()), *id, tail)
         }
-        let segs: Vec<&str> = u.path_segments()?.filter(|s| !s.is_empty()).collect();
-        if host == "redd.it" {
-            let id = validate_reddit_post_id(segs.first().copied()?)?;
-            return Some((None, id));
-        }
-        // /r/{sub}/comments/{id}/... or /comments/{id}/...
-        for (i, seg) in segs.iter().enumerate() {
-            if *seg == "comments"
-                && let Some(raw_id) = segs.get(i + 1)
-            {
-                let id = validate_reddit_post_id(raw_id)?;
-                let sub = if i >= 2 && segs[i - 2] == "r" {
-                    let cleaned = clean_subreddit(segs[i - 1]);
-                    if cleaned.is_empty() || cleaned != segs[i - 1] {
-                        return None;
-                    }
-                    Some(cleaned)
-                } else {
-                    None
-                };
-                return Some((sub, id));
-            }
-        }
+        _ => return None,
+    };
+    if tail.len() > 2
+        || tail.get(1).is_some_and(|comment| {
+            let id = comment
+                .strip_suffix(".json")
+                .or_else(|| comment.strip_suffix(".rss"))
+                .unwrap_or(comment);
+            id.len() > 12 || id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
+    {
         return None;
     }
-    validate_reddit_post_id(trimmed).map(|id| (None, id))
+    Some((sub, validate_reddit_post_id(id)?))
 }
 
 fn clean_subreddit(raw: &str) -> String {
@@ -1334,6 +1413,34 @@ fn clean_reddit_rss_html(encoded_html: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_real_listing_counts_as_an_empty_direct_answer() {
+        let mut value = json!({"kind":"Listing","data":{"children":[]}});
+        assert!(search_listing(&value, 5).unwrap().is_empty());
+        value["error"] = json!(403);
+        assert!(search_listing(&value, 5).is_err());
+        value["kind"] = json!("Error");
+        assert!(search_listing(&value, 5).is_err());
+        assert!(search_listing(&json!({"data":{"children":[]}}), 5).is_err());
+    }
+
+    #[test]
+    fn direct_empty_requires_a_real_feed() {
+        for invalid in [
+            "<html>blocked</html>",
+            "<feed>",
+            "<feed><entry/></feed>",
+            r#"<feed xmlns="urn:error"><error>blocked</error></feed>"#,
+            r#"<feed xmlns="http://www.w3.org/2005/Atom"><error>blocked</error></feed>"#,
+            r#"<feed xmlns="http://www.w3.org/2005/Atom"/>"#,
+            "",
+        ] {
+            let mut answered = false;
+            assert!(super::parse_search_feed(invalid, None, 5, &mut answered).is_err());
+            assert!(!answered);
+        }
+    }
+
     use super::*;
     use serde_json::json;
 
@@ -1482,6 +1589,34 @@ mod tests {
         assert_eq!(
             parse_reddit_thread_target("https://old.reddit.com/r/rust/comments/1abcde.json"),
             Some((Some("rust".to_string()), "1abcde".to_string()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod permalink_tests {
+    use super::*;
+    #[test]
+    fn social_permalink_rejects_ambiguous_threads() {
+        for target in [
+            "https://name@www.reddit.com/comments/abcde",
+            "https://reddit.com:8080/comments/abcde",
+            "https://reddit.com/a/comments/abcde",
+            "https://reddit.com/r/demo/../demo/comments/abcde",
+            "https://redd.it/abcde/other",
+            "https://reddit.com/a?url=/comments/abcde",
+            "https://reddit.com.example.org/comments/abcde",
+            "https://reddit.com/r/demo/comments/abcde/title/comments/xyz12",
+            "https://reddit.com/r/demo/comments/abcde/title/bad-id!",
+            "https://reddit.com/user/invalid!/comments/abcde/title/",
+        ] {
+            assert!(parse_reddit_thread_target(target).is_none());
+        }
+        assert_eq!(
+            parse_reddit_thread_target(
+                "https://old.reddit.com/r/demo/comments/abcde/title/pqrst?x=/comments/other#abc"
+            ),
+            Some((Some("demo".into()), "abcde".into()))
         );
     }
 }

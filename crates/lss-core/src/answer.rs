@@ -1,10 +1,22 @@
+#[cfg(test)]
+thread_local! { pub(crate) static INDEX_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+mod evidence;
+mod passages;
+use passages::rank_passages_bm25;
+pub(crate) use passages::{HIGHLIGHT_CHARS, Passages};
+mod title;
+mod window;
+use evidence::CandidatePassage;
+pub use evidence::{Comparison, Difference, EvidenceCheck, Origin};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
+use title::RequestedTitle;
 use url::Url;
 
 use crate::config::Config;
-use crate::crawl::{ScrapeOptions, scrape_batch, scrape_url};
+use crate::crawl::{ScrapeOptions, scrape_url};
 use crate::error::Result;
 use crate::proxy::ProxyPool;
 use crate::scanner::scan_bytes_with_options;
@@ -12,10 +24,12 @@ use crate::search::{SearchOptions, meta_search};
 use crate::security::{UNTRUSTED_DATA_NOTICE, sanitize_external_text};
 use crate::types::SearchHit;
 
-/// A single citation-backed evidence passage extracted verbatim from a fetched source.
+/// A sanitized excerpt from a fetched page, recovered archive or search snippet.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CitedPassage {
     pub citation_id: usize,
+    #[serde(default)]
+    pub origin: Origin,
     pub title: String,
     pub url: String,
     pub source: String,
@@ -25,13 +39,15 @@ pub struct CitedPassage {
     pub injection_warnings: Vec<String>,
 }
 
-/// Grounded, citation-backed answer pack modeled after Exa `/answer` — 100% local, zero paid LLM API.
+/// Ranked passages and their sources.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AnswerBrief {
     pub safety_notice: String,
     pub query: String,
     pub summary_markdown: String,
     pub citations: Vec<CitedPassage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_check: Option<EvidenceCheck>,
     pub sources_searched: usize,
     pub pages_fetched: usize,
     pub private_mode: bool,
@@ -81,26 +97,27 @@ fn select_answer_urls(query: &str, hits: &[SearchHit], max_sources: usize) -> Ve
         }
     };
 
-    let mut ranked: Vec<(usize, f64, usize, &SearchHit)> = hits
+    let title = RequestedTitle::new(query);
+    let mut ranked: Vec<_> = hits
         .iter()
         .enumerate()
         .map(|(orig_idx, hit)| {
-            let text = format!("{} {} {}", hit.title, hit.snippet, hit.url);
-            let h_terms: HashSet<String> = tokenize_terms(&text).into_iter().collect();
+            let text = format!("{} {} {}", hit.title, hit.snippet, hit.url).to_lowercase();
             let covered = q_terms
                 .iter()
-                .filter(|qt| {
-                    h_terms.contains(*qt) || text.to_ascii_lowercase().contains(qt.as_str())
-                })
+                .filter(|term| text.contains(term.as_str()))
                 .count();
-            (covered, hit.score, orig_idx, hit)
+            let exact = title
+                .as_ref()
+                .is_some_and(|t| t.matches(&hit.title, &hit.url));
+            (covered, exact, hit.score, orig_idx, hit)
         })
         .collect();
 
     ranked.sort_by(|a, b| {
         b.0.cmp(&a.0)
-            .then_with(|| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal))
-            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
+            .then_with(|| a.3.cmp(&b.3))
     });
 
     let max_covered = ranked.first().map(|r| r.0).unwrap_or(0);
@@ -110,27 +127,30 @@ fn select_answer_urls(query: &str, hits: &[SearchHit], max_sources: usize) -> Ve
         0
     };
 
-    let mut urls = Vec::new();
-    let mut seen = HashSet::new();
-    for (covered, _, _, hit) in ranked {
-        if urls.len() >= max_sources {
+    // Use advertised titles only for admission. Restore the original ranking
+    // before reading so stale metadata cannot break a tie between passages.
+    let mut candidates = ranked.clone();
+    candidates.sort_by_key(|(coverage, exact, ..)| std::cmp::Reverse((*coverage, *exact)));
+    let mut selected = HashSet::new();
+    for (covered, _, _, _, hit) in candidates {
+        if selected.len() >= max_sources || covered < min_covered {
             break;
         }
-        if covered < min_covered && !urls.is_empty() {
-            break;
-        }
-        if seen.insert(hit.url.clone()) {
-            urls.push(hit.url.clone());
-        }
+        selected.insert(&hit.url);
     }
-    urls
+    ranked
+        .into_iter()
+        .map(|(_, _, _, _, hit)| &hit.url)
+        .filter(|url| selected.remove(*url))
+        .cloned()
+        .collect()
 }
 
-/// Exa `/answer` equivalent running 100% locally in Rust:
+/// Build a brief from web search results.
 /// 1. Parallel multi-engine search with operator & domain filtering.
 /// 2. Parallel scrape/auto-ingest of top unique sources.
 /// 3. Corpus-wide Okapi BM25 passage extraction + SIMD prompt-injection screening.
-/// 4. Grounded inline `[1]..[N]` evidence synthesis with zero hallucination.
+/// 4. Number the cited passages and link each to its source.
 pub async fn answer_query(
     query: &str,
     cfg: &Config,
@@ -161,22 +181,14 @@ pub async fn answer_query(
         use_proxy: opts.use_proxy,
         private_mode: opts.private_mode,
         use_tor: opts.use_tor,
-        fallback_archive: true,
-        max_markdown_chars: 20_000,
+        max_markdown_chars: window::PAGE_CHARS + 1,
         ..Default::default()
     };
-    let fetched = scrape_batch(&urls, 5, cfg, proxy_pool, &scrape_opts).await;
-
-    struct CandidatePassage {
-        title: String,
-        url: String,
-        source: String,
-        text: String,
-        warnings: Vec<String>,
-    }
+    let fetched = crate::http::read_results(&urls, 5, cfg, proxy_pool, &scrape_opts).await;
 
     let mut pool = Vec::new();
     let mut pages_fetched = 0usize;
+    let mut capped_pages = 0;
 
     for (idx, res) in fetched.into_iter().enumerate() {
         let Some(orig_url) = urls.get(idx) else {
@@ -187,11 +199,17 @@ pub async fn answer_query(
             .map(|h| h.source.clone())
             .unwrap_or_else(|| "web".to_string());
 
-        if let Ok(page) = res {
+        if let Ok(page) = res
+            && (200..300).contains(&page.status)
+        {
             pages_fetched += 1;
-            let paragraphs = split_evidence_passages(&page.markdown);
+            let (markdown, capped) =
+                window::bounded(&page.markdown, window::PAGE_CHARS, window::gap);
+            capped_pages += usize::from(capped);
+            let paragraphs = window::select(query, markdown);
             for p in paragraphs {
                 pool.push(CandidatePassage {
+                    origin: Origin::from_read(&page),
                     title: page.title.clone(),
                     url: page.final_url.clone(),
                     source: hit_source.clone(),
@@ -203,6 +221,7 @@ pub async fn answer_query(
             && !hit.snippet.trim().is_empty()
         {
             pool.push(CandidatePassage {
+                origin: Origin::SearchSnippet,
                 title: hit.title.clone(),
                 url: hit.url.clone(),
                 source: hit.source.clone(),
@@ -212,46 +231,39 @@ pub async fn answer_query(
         }
     }
 
-    // Score every candidate passage against the query with Okapi BM25.
-    let scored_indices = rank_passages_bm25(
+    let visible: Vec<_> = pool
+        .iter()
+        .map(|c| visible_prose(&sanitize_external_text(&c.text, 20_000)))
+        .collect();
+    let mut scored_indices = evidence::rank(
         query,
-        &pool.iter().map(|c| c.text.as_str()).collect::<Vec<_>>(),
+        &visible.iter().map(AsRef::as_ref).collect::<Vec<_>>(),
     );
-
+    if let Some(title) = RequestedTitle::new(query) {
+        title.prefer(&pool, &mut scored_indices);
+    }
     let mut citations = Vec::new();
-    let mut per_url_count: HashMap<String, usize> = HashMap::new();
-    let mut seen_passages = HashSet::new();
-
-    for (idx, score) in scored_indices {
-        if citations.len() >= opts.max_passages.clamp(1, 16) {
-            break;
-        }
+    let limit = opts.max_passages.clamp(1, 16);
+    for (idx, score, passage) in evidence::select(&pool, &scored_indices, limit, query) {
         let cand = &pool[idx];
-        let count = per_url_count.entry(cand.url.clone()).or_insert(0);
-        if *count >= 2 {
-            continue;
-        }
-        // Compare what the reader can see. A shared introduction, a changed
-        // decimal point or a different script can carry a different finding.
-        let passage = sanitize_external_text(&cand.text, 700);
-        let key = passage.split_whitespace().collect::<Vec<_>>().join(" ");
-        if key.is_empty() || !seen_passages.insert(key) {
-            continue;
-        }
-
         // Fast SIMD prompt-injection check on every selected passage.
         let mut warnings = cand.warnings.clone();
-        let scan = scan_bytes_with_options(cand.text.as_bytes(), "passage.txt", None, false);
-        for f in scan.findings {
-            let label = format!("{}: {}", f.rule, f.detail);
-            if !warnings.contains(&label) {
-                warnings.push(label);
+        let rendered = visible_prose(&passage);
+        let mut inputs = HashSet::new();
+        for text in [&cand.text, &passage, &rendered] {
+            if !inputs.insert(text) {
+                continue;
+            }
+            for f in scan_bytes_with_options(text.as_bytes(), "passage.txt", None, false).findings {
+                let label = format!("{}: {}", f.rule, f.detail);
+                if !warnings.contains(&label) {
+                    warnings.push(label);
+                }
             }
         }
-
-        *count += 1;
         citations.push(CitedPassage {
             citation_id: citations.len() + 1,
+            origin: cand.origin,
             title: sanitize_external_text(&cand.title, 200),
             url: cand.url.clone(),
             source: cand.source.clone(),
@@ -260,31 +272,19 @@ pub async fn answer_query(
             injection_warnings: warnings,
         });
     }
-
-    let mut md = format!("# Grounded Evidence Brief: {query}\n\n");
-    if citations.is_empty() {
-        md.push_str("No verifiable evidence passages were extracted for this query.\n");
-    } else {
-        md.push_str("## Key Cited Findings\n\n");
-        for c in &citations {
-            md.push_str(&format!(
-                "- **[{}]** ({}): {}\n",
-                c.citation_id, c.title, c.passage
-            ));
-        }
-        md.push_str("\n## Sources\n\n");
-        let mut printed_urls = HashSet::new();
-        for c in &citations {
-            if printed_urls.insert(c.url.as_str()) {
-                md.push_str(&format!("[{}] {}: {}\n", c.citation_id, c.title, c.url));
-            }
-        }
-    }
+    let mut check = evidence::check(
+        &citations,
+        search.diagnostics.iter().filter(|d| !d.ok).count(),
+        urls.len() - pages_fetched,
+    );
+    check.capped_pages = capped_pages;
+    let md = evidence::render(query, &citations, &check);
 
     Ok(AnswerBrief {
         safety_notice: UNTRUSTED_DATA_NOTICE.to_string(),
         query: query.to_string(),
         summary_markdown: md,
+        evidence_check: Some(check),
         citations,
         sources_searched: search.diagnostics.len(),
         pages_fetched,
@@ -329,7 +329,7 @@ impl Default for SimilarOptions {
     }
 }
 
-/// Exa `/findSimilar` equivalent running 100% locally:
+/// Find pages related to a seed URL.
 /// Scrapes the seed URL, builds a distinctive high-signal concept query from title + body terms,
 /// excludes the seed's own domain (by default), and ranks similar pages across multi-engine search.
 pub async fn find_similar(
@@ -422,19 +422,9 @@ pub async fn find_similar(
     })
 }
 
-/// Extract top BM25 query-focused highlight passages from arbitrary Markdown/text (Exa `highlights` equivalent).
+/// Rank passages from Markdown or plain text using BM25.
 pub fn extract_bm25_highlights(query: &str, markdown: &str, max_highlights: usize) -> Vec<String> {
-    let passages = split_evidence_passages(markdown);
-    if passages.is_empty() {
-        return Vec::new();
-    }
-    let refs: Vec<&str> = passages.iter().map(String::as_str).collect();
-    let ranked = rank_passages_bm25(query, &refs);
-    ranked
-        .into_iter()
-        .take(max_highlights.clamp(1, 5))
-        .map(|(idx, _)| sanitize_external_text(&passages[idx], 420))
-        .collect()
+    Passages::new(markdown).highlights(query, max_highlights)
 }
 
 // Short readings can be the whole report. Require a subject before the
@@ -481,6 +471,106 @@ fn has_reading_unit(number_and_unit: &str) -> bool {
         && unit.starts_with(|c: char| c.is_alphabetic() || matches!(c, '°' | '%'))
 }
 
+// Use link labels for matching. Preserve the original links in cited passages and scans.
+fn visible_prose(text: &str) -> String {
+    static STYLE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(r"\*\*[^*]+\*\*|__[^_]+__|\*[^*]+\*|_[^_]+_").unwrap()
+    });
+    let plain = inline_links(text, 0);
+    let mut words = String::new();
+    let mut end = 0;
+    for m in STYLE.find_iter(&plain) {
+        let raw = m.as_str();
+        let n = if raw.starts_with("**") || raw.starts_with("__") {
+            2
+        } else {
+            1
+        };
+        let inner = &raw[n..raw.len() - n];
+        if inner.trim() != inner
+            || plain[..m.start()].ends_with(char::is_alphanumeric)
+            || plain[m.end()..].starts_with(char::is_alphanumeric)
+        {
+            continue;
+        }
+        words.push_str(&plain[end..m.start()]);
+        words.push_str(inner);
+        end = m.end();
+    }
+    words.push_str(&plain[end..]);
+    words.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+// A destination costs extra characters. Preserve it only if the entire visible text still fits.
+fn inline_links(text: &str, spare: usize) -> Cow<'_, str> {
+    render_links(text, spare, false)
+}
+
+fn render_links(mut text: &str, mut spare: usize, markers: bool) -> Cow<'_, str> {
+    if !text.contains("](") {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len());
+    while let Some((label, dest)) = text.split_once("](") {
+        let Some((prefix, name)) = label.rsplit_once('[') else {
+            out.push_str(label);
+            out.push_str("](");
+            text = dest;
+            continue;
+        };
+        out.push_str(prefix);
+        let link = &text[prefix.len()..];
+        // Balance parentheses in links and drop an unfinished destination at the excerpt limit.
+        let mut depth = 1usize;
+        text = "";
+        let mut quoted = None;
+        let first = dest.len() - dest.trim_start().len();
+        let mut chars = dest.char_indices();
+        while let Some((i, c)) = chars.next() {
+            match c {
+                '\\' if markers => {
+                    chars.next();
+                }
+                _ if quoted == Some(c) => quoted = None,
+                _ if quoted.is_some() => {}
+                '<' if markers && i == first => quoted = Some('>'),
+                '"' | '\'' if markers && depth == 1 && dest[..i].ends_with(char::is_whitespace) => {
+                    quoted = Some(c)
+                }
+                '(' => depth += 1,
+                ')' if depth == 1 => {
+                    depth = 0;
+                    text = &dest[i + 1..];
+                    break;
+                }
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+        let raw = &link[..link.len() - text.len()];
+        let cost = raw.chars().count() - name.chars().count();
+        if markers {
+            if depth != 0 {
+                // Whitespace in an unfinished title is not a visible boundary.
+                // The label and adjoining prefix can still join the next word.
+                out.truncate(out.rfind(char::is_whitespace).unwrap_or(0));
+                break;
+            }
+            // Retain link density for the boilerplate check after sentence splitting.
+            out.push('[');
+            out.push_str(name);
+            out.push_str("](/)");
+        } else if cost <= spare && depth == 0 {
+            out.push_str(raw);
+            spare -= cost;
+        } else {
+            out.push_str(name);
+        }
+    }
+    out.push_str(text);
+    Cow::Owned(out)
+}
+
 fn is_toc_or_boilerplate_passage(text: &str) -> bool {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -495,20 +585,7 @@ fn is_toc_or_boilerplate_passage(text: &str) -> bool {
     // Reject pure markdown link/navigation bars (e.g. GitHub "[Branches](...)[Tags](...)" or arXiv author link lists)
     let link_markers = trimmed.matches("](http").count() + trimmed.matches("](/").count();
     if link_markers >= 1 {
-        let mut prose = String::with_capacity(trimmed.len());
-        let mut rest = trimmed;
-        while let Some(open) = rest.find("](") {
-            prose.push_str(&rest[..open]);
-            let after = &rest[open + 2..];
-            if let Some(close) = after.find(')') {
-                rest = &after[close + 1..];
-            } else {
-                rest = "";
-                break;
-            }
-        }
-        prose.push_str(rest);
-        let visible: String = prose
+        let visible: String = visible_prose(trimmed)
             .chars()
             .filter(|c| !matches!(c, '[' | ']' | '*' | '_'))
             .collect();
@@ -537,7 +614,11 @@ fn is_toc_or_boilerplate_passage(text: &str) -> bool {
 }
 
 fn split_evidence_passages(markdown: &str) -> Vec<String> {
-    const LIMIT: usize = 60;
+    split_passages(markdown, false)
+}
+
+fn split_passages(markdown: &str, highlights: bool) -> Vec<String> {
+    const READING_LIMIT: usize = 60;
     let mut readings = Vec::new();
     let mut out = Vec::new();
     for block in markdown.split("\n\n") {
@@ -547,6 +628,12 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
             .filter(|l| !l.is_empty() && !l.starts_with("!["))
             .collect::<Vec<_>>()
             .join(" ");
+        // Strip destinations before assessing boilerplate or splitting sentences.
+        let cleaned = if highlights && cleaned.contains("](") {
+            render_links(&cleaned, 0, true).into_owned()
+        } else {
+            cleaned
+        };
         if is_toc_or_boilerplate_passage(&cleaned) {
             continue;
         }
@@ -556,7 +643,11 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
                 !line.is_empty()
                     && (line.bytes().all(|b| b == b'=') || line.bytes().all(|b| b == b'-'))
             });
-            if out.is_empty() && readings.len() < LIMIT && !heading && is_short_reading(&cleaned) {
+            if out.is_empty()
+                && readings.len() < READING_LIMIT
+                && !heading
+                && is_short_reading(&cleaned)
+            {
                 readings.push(cleaned);
             }
             continue;
@@ -566,8 +657,16 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
         } else {
             // Slice long paragraphs cleanly on sentence boundaries.
             let mut cur = String::new();
+            let mut remaining = cleaned.len();
             for sentence in cleaned.split_inclusive(['.', '!', '?']) {
-                if cur.len() + sentence.len() > 500 && cur.len() >= 80 {
+                // Leave a short last sentence attached to its preceding context.
+                remaining -= sentence.len();
+                // Only split on a real gap. A period may be part of a decimal or identifier.
+                if sentence.starts_with(char::is_whitespace)
+                    && remaining + sentence.trim_start().len() >= 45
+                    && cur.len() + sentence.len() > 500
+                    && cur.len() >= 80
+                {
                     let trimmed = cur.trim();
                     if !is_toc_or_boilerplate_passage(trimmed) {
                         out.push(trimmed.to_string());
@@ -575,96 +674,18 @@ fn split_evidence_passages(markdown: &str) -> Vec<String> {
                     cur.clear();
                 }
                 cur.push_str(sentence);
-                cur.push(' ');
             }
             let trimmed = cur.trim();
             if trimmed.len() >= 45 && !is_toc_or_boilerplate_passage(trimmed) {
                 out.push(trimmed.to_string());
             }
         }
-        if out.len() >= LIMIT {
-            break;
-        }
     }
     if out.is_empty() { readings } else { out }
 }
 
-fn rank_passages_bm25(query: &str, docs: &[&str]) -> Vec<(usize, f64)> {
-    if docs.is_empty() {
-        return Vec::new();
-    }
-    // Keep normal ranking unchanged. A query like "AI" or "東京" otherwise loses
-    // every term, so match whole words on both sides before declining to cite.
-    let mut query_terms = tokenize_terms(query);
-    let tokenize = if query_terms.is_empty() {
-        query_terms = short_query_terms(query);
-        if query_terms.is_empty() {
-            return Vec::new();
-        }
-        short_query_terms
-    } else {
-        tokenize_terms
-    };
-    let mut tokenized: Vec<Vec<String>> = docs.iter().map(|d| tokenize(d)).collect();
-    // These scripts need not have spaces between words. Compare the original
-    // passage so a combining mark does not split the match.
-    for q in &query_terms {
-        if q.chars()
-            .any(|c| matches!(c, '\u{0e00}'..='\u{0eff}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'))
-        {
-            for (terms, doc) in tokenized.iter_mut().zip(docs) {
-                if !terms.contains(q) && doc.contains(q) {
-                    terms.push(q.clone());
-                }
-            }
-        }
-    }
-    let n = docs.len() as f64;
-    let avg_dl = (tokenized.iter().map(Vec::len).sum::<usize>() as f64 / n).max(1.0);
-
-    let mut df: HashMap<&str, usize> = HashMap::new();
-    for terms in &tokenized {
-        let uniq: HashSet<&str> = terms.iter().map(String::as_str).collect();
-        for t in uniq {
-            *df.entry(t).or_insert(0) += 1;
-        }
-    }
-
-    let k1 = 1.5;
-    let b = 0.75;
-    let mut scored: Vec<(usize, f64)> = tokenized
-        .iter()
-        .enumerate()
-        .map(|(idx, terms)| {
-            let dl = terms.len() as f64;
-            let mut tf_map: HashMap<&str, usize> = HashMap::new();
-            for t in terms {
-                *tf_map.entry(t.as_str()).or_insert(0) += 1;
-            }
-            let mut score = 0.0;
-            let mut matched_distinct = HashSet::new();
-            for qt in &query_terms {
-                let tf = *tf_map.get(qt.as_str()).unwrap_or(&0) as f64;
-                if tf > 0.0 {
-                    matched_distinct.insert(qt.as_str());
-                    let doc_freq = *df.get(qt.as_str()).unwrap_or(&0) as f64;
-                    let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0)
-                        .ln()
-                        .max(0.1);
-                    score += idf * ((tf * (k1 + 1.0)) / (tf + k1 * (1.0 - b + b * dl / avg_dl)));
-                }
-            }
-            let total_unique = query_terms.iter().collect::<HashSet<_>>().len().max(1) as f64;
-            let coverage = matched_distinct.len() as f64 / total_unique;
-            // Reward passages covering multiple distinct query concepts over single-word matches.
-            let boosted = score * (1.0 + 1.25 * coverage);
-            (idx, boosted)
-        })
-        .filter(|(_, score)| *score > 0.0)
-        .collect();
-
-    scored.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-    scored
+fn unspaced(q: &str) -> bool {
+    q.chars().any(|c| matches!(c, '\u{0e00}'..='\u{0eff}' | '\u{3040}'..='\u{30ff}' | '\u{3400}'..='\u{9fff}'))
 }
 
 fn build_similarity_query(title: &str, markdown: &str) -> String {
@@ -714,11 +735,15 @@ fn short_query_terms(text: &str) -> Vec<String> {
 }
 
 fn tokenize_terms(text: &str) -> Vec<String> {
-    text.to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|t| t.len() >= 3 && !is_stopword(t))
+    ascii_terms(&text.to_ascii_lowercase())
         .map(String::from)
         .collect()
+}
+
+fn ascii_terms(lowercase: &str) -> impl Iterator<Item = &str> {
+    lowercase
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| t.len() >= 3 && !is_stopword(t))
 }
 
 fn is_stopword(t: &str) -> bool {
@@ -771,6 +796,120 @@ fn is_stopword(t: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_targets_are_separate_from_the_claim() {
+        assert_eq!(
+            visible_prose("Re[ser](/a)voir rose 3[2](/b) [c](/c)m"),
+            "Reservoir rose 32 cm"
+        );
+        assert_eq!(
+            visible_prose("A [river](https://a/(b)) [level](/c) rose 3.2 cm."),
+            "A river level rose 3.2 cm."
+        );
+        assert_eq!(
+            visible_prose("Depth [3.2](https://a/b(1)/truncated"),
+            "Depth 3.2"
+        );
+    }
+
+    #[test]
+    fn highlights_search_the_returned_text_including_late_and_long_passages() {
+        let early = "Refer to the installation manual for information about the locking ring.";
+        let late = "The actuator clearance measurement is 42 microns with the locking pin seated.";
+        let manual = format!("{}{late}\n\n{late}", format!("{early}\n\n").repeat(200));
+        assert_eq!(extract_bm25_highlights("actuator", &manual, 5), [late]);
+        let ocr = format!("{} {late}", "assembly ".repeat(240));
+        let hits = extract_bm25_highlights("actuator", &ocr, 1);
+        assert!(hits[0].contains("42 microns") && hits[0].chars().count() <= 420);
+    }
+
+    #[test]
+    fn highlights_ignore_hidden_destinations_and_cut_words() {
+        let linked = "Mount the [actuator](https://example.org/hiddenword) using the lower bracket before testing.";
+        assert!(extract_bm25_highlights("hiddenword", linked, 1).is_empty());
+        assert_eq!(
+            extract_bm25_highlights("actuator", linked, 1),
+            ["Mount the actuator using the lower bracket before testing."]
+        );
+        let cap = 131_072;
+        let clipped = format!("{}silverfish", "x ".repeat((cap - 6) / 2));
+        assert!(extract_bm25_highlights("silver", &clipped, 1).is_empty());
+        assert!(extract_bm25_highlights("silverfish", &clipped, 1).is_empty());
+        let hidden = format!(
+            "{}Read the [full specifications](https://example.org/hiddenword/{}) before installing.",
+            "x ".repeat((cap - 80) / 2),
+            "x".repeat(500)
+        );
+        assert!(extract_bm25_highlights("hiddenword", &hidden, 1).is_empty());
+    }
+
+    #[test]
+    fn highlights_do_not_manufacture_a_word_at_a_link_boundary() {
+        for (end, next) in [
+            ("silver", "[fish](/a)"),
+            ("[silver](/a)", "fish"),
+            (r#"[silver](/a "long "#, r#"title")fish"#),
+            ("sil[ver](/a \"some title", "\")fish"),
+        ] {
+            let n = HIGHLIGHT_CHARS - end.len();
+            let text = format!("{}{}{end}{next}", " ".repeat(n % 2), "x ".repeat(n / 2));
+            assert_eq!(text.find(next), Some(HIGHLIGHT_CHARS));
+            assert!(extract_bm25_highlights("silver", &text, 1).is_empty());
+        }
+    }
+
+    #[test]
+    fn highlights_skip_navigation_and_opaque_link_contents() {
+        for dest in [
+            r#"/docs "Part ) hiddenword""#,
+            "/a 'Part ) hiddenword'",
+            r"/a\)/hiddenword",
+            "<https://example.org/a)/hiddenword>",
+            "https://example.org/........",
+        ] {
+            let text =
+                format!("Mount the [actuator]({dest}) using the lower bracket before testing.");
+            assert!(
+                extract_bm25_highlights("hiddenword", &text, 1).is_empty(),
+                "{dest}"
+            );
+            assert_eq!(
+                extract_bm25_highlights("actuator", &text, 1),
+                ["Mount the actuator using the lower bracket before testing."]
+            );
+        }
+        let nav = format!(
+            "{}End. [Navigation overview](/a) [Actuator specifications](/b) [Installation instructions](/c)",
+            "intro ".repeat(81)
+        );
+        assert!(extract_bm25_highlights("actuator", &nav, 1).is_empty());
+    }
+
+    #[test]
+    fn long_identifiers_keep_late_words_and_equal_scores_keep_source_order() {
+        for (word, n) in [("assembly-", 60), ("part-", 90), ("assembly.", 60)] {
+            let text = format!("{}actuator", word.repeat(n));
+            let suffix = &text[text.len() - 9..];
+            assert!(
+                extract_bm25_highlights("actuator", &text, 1)
+                    .first()
+                    .is_some_and(|t| t.ends_with(suffix))
+            );
+        }
+        let decimals = "12.345 ".repeat(150);
+        let hits = extract_bm25_highlights("345", &decimals, 5);
+        assert!(!hits.is_empty());
+        for hit in hits {
+            assert!(!hit.starts_with("….345") && !hit.ends_with("12…"));
+        }
+        let a = "The actuator clearance was measured at the north station.";
+        let b = "The actuator clearance was measured at the south station.";
+        assert_eq!(
+            extract_bm25_highlights("actuator", &format!("{a}\n\n{b}"), 2),
+            [a, b]
+        );
+    }
 
     #[test]
     fn bm25_highlights_surface_exact_relevant_passage() {

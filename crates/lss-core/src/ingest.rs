@@ -1,4 +1,7 @@
-use flate2::read::{DeflateDecoder, ZlibDecoder};
+mod manual;
+mod mixed_pdf;
+
+use flate2::read::ZlibDecoder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -18,8 +21,7 @@ use crate::proxy::ProxyPool;
 use crate::scanner::{self, ScanReport, ThreatSeverity};
 use crate::security::{UNTRUSTED_DATA_NOTICE, sanitize_external_text};
 
-const MAX_ZIP_UNCOMPRESSED_TOTAL: usize = 48 * 1024 * 1024;
-const MAX_ZIP_ENTRY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_TEXT_CHARS: usize = 2_000_000;
 
 #[derive(Debug, Clone)]
 pub struct IngestOptions {
@@ -220,6 +222,7 @@ pub async fn ingest_bytes_with_ocr(
     let mut author: Option<String> = None;
     let mut metadata: BTreeMap<String, serde_json::Value> = BTreeMap::new();
 
+    let topic = manual::Topic::parse(opts.query.as_deref())?;
     let raw_markdown = match format.as_str() {
         "pdf" => {
             let (md, meta) = extract_pdf(data, ocr_cfg).await?;
@@ -297,7 +300,36 @@ pub async fn ingest_bytes_with_ocr(
         }
         "html" => {
             let html = String::from_utf8_lossy(data);
-            let extracted = extract_html(&html, source_name, 2_000_000);
+            let mut doc = scraper::Html::parse_document(&html);
+            let base = topic
+                .as_ref()
+                .and_then(|_| manual::document_base(&doc, source_name));
+            let render_base = base.as_ref().map_or(source_name, |url| url.as_str());
+            let extracted = crate::crawl::markdown::extract_document(
+                &html,
+                &mut doc,
+                render_base,
+                2_000_000,
+                topic.is_some(),
+            );
+            if let Some(topic) = &topic {
+                if let Some(reason) = extracted.challenge_detected {
+                    return Err(LssError::ChallengeBlocked {
+                        url: source_name.into(),
+                        reason,
+                    });
+                }
+                if extracted.js_heavy_detected {
+                    return Err(LssError::Parse {
+                        source_name: source_name.into(),
+                        message: "Manual still loading. Try a public text version.".into(),
+                    });
+                }
+                metadata.insert(
+                    "manual".into(),
+                    topic.leads(&doc, source_name, base.as_ref()),
+                );
+            }
             if !extracted.title.is_empty() {
                 title = extracted.title;
             }
@@ -315,7 +347,7 @@ pub async fn ingest_bytes_with_ocr(
         }
     };
 
-    let clean_full = sanitize_external_text(&raw_markdown, 2_000_000);
+    let clean_full = sanitize_external_text(&raw_markdown, MAX_TEXT_CHARS);
     let total_chars = clean_full.len();
     let approx_total_tokens = total_chars.div_ceil(4);
 
@@ -328,7 +360,23 @@ pub async fn ingest_bytes_with_ocr(
     let total_chunks = chunks.len();
 
     let query_ranked = if let Some(q) = opts.query.as_deref().filter(|s| !s.trim().is_empty()) {
-        bm25_rank_chunks(q, &mut chunks);
+        if let Some(topic) = topic {
+            topic.rank(&mut chunks, &clean_full, chunk_chars);
+            let report = metadata.entry("manual".into()).or_insert_with(|| {
+                serde_json::json!({
+                    "check_edition":true, "leads":[], "at_limit":false
+                })
+            });
+            if chunks.len() > opts.top_chunks.clamp(1, 64) || total_chars >= 2_000_000 {
+                report["at_limit"] = true.into();
+            }
+        } else {
+            rank_chunks(
+                q,
+                &mut chunks,
+                metadata.get("pdf_engine").and_then(|v| v.as_str()) == Some("pdftotext+tesseract"),
+            );
+        }
         true
     } else {
         false
@@ -475,7 +523,7 @@ pub fn detect_ingest_format(data: &[u8], source_name: &str, content_type: Option
 }
 
 /// Extract text & metadata from PDF bytes:
-/// Fast path: streams bytes straight into Poppler `pdftotext -nopgbrk - -` (~15-30ms, full Unicode/CID).
+/// Fast path: streams bytes straight into Poppler `pdftotext - -` (~15-30ms, full Unicode/CID).
 /// Pure-Rust fallback: decompresses FlateDecode streams via `flate2` and decodes PDF text operators.
 /// Scanned PDF fallback: delegates to `crate::ocr` (LightOnOCR-3 / GLM-OCR VLM -> local tesseract).
 async fn extract_pdf(
@@ -491,19 +539,28 @@ async fn extract_pdf(
         meta.insert("author".to_string(), serde_json::Value::from(a));
     }
 
-    if let Ok(poppler_text) = run_pdftotext_stdin(data).await
-        && poppler_text.trim().len() >= 40
+    let poppler = run_pdftotext_stdin(data).await.ok();
+    if let Some(poppler_text) = poppler.as_ref()
+        && mixed_pdf::has_native_text(poppler_text)
     {
         meta.insert(
             "pdf_engine".to_string(),
             serde_json::Value::from("pdftotext"),
         );
-        return Ok((structure_messy_text(&poppler_text), meta));
+        let text = mixed_pdf::recover(poppler.unwrap(), mixed_pdf::BUDGET, &mut meta, |page| {
+            mixed_pdf::read_page(data, page)
+        })
+        .await;
+        return Ok((text, meta));
     }
 
     // Pure-Rust FlateDecode stream fallback first.
     let pure = extract_pdf_pure_rust(data);
-    if pure.trim().len() >= 40 {
+    let mapped = poppler.as_deref();
+    if mapped.is_none() {
+        meta.insert("pdf_page_map_unavailable".into(), true.into());
+    }
+    if !pure.trim().is_empty() && (mapped.is_none() || pure.trim().len() >= 40) {
         meta.insert(
             "pdf_engine".to_string(),
             serde_json::Value::from("rust_flate_stream"),
@@ -511,9 +568,10 @@ async fn extract_pdf(
         return Ok((structure_messy_text(&pure), meta));
     }
 
-    // Scanned image-only PDF fallback: VLM OCR (LightOnOCR-3 / GLM-OCR) -> tesseract.
+    // Failure to classify pages is not evidence that the document is image-only.
+    let ocr_cfg = mixed_pdf::fallback_config(mapped, &pure, ocr_cfg);
     if let Ok(ocr_res) =
-        crate::ocr::ocr_pdf_bytes(data, ocr_cfg, &crate::ocr::OcrOptions::default()).await
+        crate::ocr::ocr_pdf_bytes(data, &ocr_cfg, &crate::ocr::OcrOptions::default()).await
         && !ocr_res.markdown.trim().is_empty()
     {
         meta.insert(
@@ -553,7 +611,9 @@ fn detect_image_mime(data: &[u8], source_name: &str) -> &'static str {
 
 async fn run_pdftotext_stdin(pdf_bytes: &[u8]) -> Result<String> {
     let mut child = Command::new("pdftotext")
-        .args(["-nopgbrk", "-enc", "UTF-8", "-", "-"])
+        // Poppler separates physical pages with form feeds, even when a scan has no text.
+        .args(["-enc", "UTF-8", "-", "-"])
+        .kill_on_drop(true)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -719,7 +779,7 @@ struct ExtractedEpub {
 /// Pure-Rust EPUB reader: parses ZIP entries, container.xml, OPF metadata & spine order,
 /// and converts chapters to clean Markdown (stripping hidden DOM prompt-injection traps).
 fn extract_epub(data: &[u8]) -> Result<ExtractedEpub> {
-    let files = read_zip_entries_bounded(data)?;
+    let files = crate::archive::documents(data)?;
     let mut meta = BTreeMap::new();
     meta.insert(
         "zip_entries".to_string(),
@@ -824,7 +884,7 @@ fn extract_office_zip(
     data: &[u8],
     format: &str,
 ) -> Result<(String, BTreeMap<String, serde_json::Value>)> {
-    let files = read_zip_entries_bounded(data)?;
+    let files = crate::archive::documents(data)?;
     let mut meta = BTreeMap::new();
     let mut md = String::new();
 
@@ -896,87 +956,6 @@ fn extract_office_zip(
     }
 
     Ok((md, meta))
-}
-
-/// Bounded pure-Rust ZIP reader supporting Stored (method 0) and Deflate (method 8).
-/// Uses End-of-Central-Directory when present so Data Descriptor entries (EPUB/DOCX) decode cleanly!
-fn read_zip_entries_bounded(data: &[u8]) -> Result<HashMap<String, Vec<u8>>> {
-    let mut entries = HashMap::new();
-    let mut total_uncompressed = 0usize;
-
-    // Locate Central Directory via EOCD (PK\x05\x06) for accurate sizes even when local headers use bit 3.
-    if let Some(eocd_pos) = rfind_subslice(data, b"PK\x05\x06")
-        && eocd_pos + 22 <= data.len()
-    {
-        let cd_size =
-            u32::from_le_bytes(data[eocd_pos + 12..eocd_pos + 16].try_into().unwrap()) as usize;
-        let cd_offset =
-            u32::from_le_bytes(data[eocd_pos + 16..eocd_pos + 20].try_into().unwrap()) as usize;
-        let mut pos = cd_offset;
-        let cd_end = cd_offset.saturating_add(cd_size).min(data.len());
-
-        while pos + 46 <= cd_end && entries.len() < 1024 {
-            if &data[pos..pos + 4] != b"PK\x01\x02" {
-                break;
-            }
-            let method = u16::from_le_bytes(data[pos + 10..pos + 12].try_into().unwrap());
-            let comp_size =
-                u32::from_le_bytes(data[pos + 20..pos + 24].try_into().unwrap()) as usize;
-            let uncomp_size =
-                u32::from_le_bytes(data[pos + 24..pos + 28].try_into().unwrap()) as usize;
-            let name_len =
-                u16::from_le_bytes(data[pos + 28..pos + 30].try_into().unwrap()) as usize;
-            let extra_len =
-                u16::from_le_bytes(data[pos + 30..pos + 32].try_into().unwrap()) as usize;
-            let comment_len =
-                u16::from_le_bytes(data[pos + 32..pos + 34].try_into().unwrap()) as usize;
-            let local_off =
-                u32::from_le_bytes(data[pos + 42..pos + 46].try_into().unwrap()) as usize;
-
-            let name_end = pos + 46 + name_len;
-            if name_end > cd_end {
-                break;
-            }
-            let name = String::from_utf8_lossy(&data[pos + 46..name_end]).into_owned();
-            pos = name_end + extra_len + comment_len;
-
-            if name.ends_with('/') || uncomp_size > MAX_ZIP_ENTRY_BYTES {
-                continue;
-            }
-            if total_uncompressed.saturating_add(uncomp_size) > MAX_ZIP_UNCOMPRESSED_TOTAL {
-                break;
-            }
-            if local_off + 30 <= data.len() && &data[local_off..local_off + 4] == b"PK\x03\x04" {
-                let l_name_len =
-                    u16::from_le_bytes(data[local_off + 26..local_off + 28].try_into().unwrap())
-                        as usize;
-                let l_extra_len =
-                    u16::from_le_bytes(data[local_off + 28..local_off + 30].try_into().unwrap())
-                        as usize;
-                let data_start = local_off + 30 + l_name_len + l_extra_len;
-                let data_end = data_start.saturating_add(comp_size).min(data.len());
-                if data_start > data_end {
-                    continue;
-                }
-                let raw = &data[data_start..data_end];
-                let decoded = match method {
-                    0 => Some(raw.to_vec()),
-                    8 => {
-                        let mut dec = DeflateDecoder::new(raw).take(MAX_ZIP_ENTRY_BYTES as u64);
-                        let mut buf = Vec::with_capacity(uncomp_size.min(MAX_ZIP_ENTRY_BYTES));
-                        dec.read_to_end(&mut buf).ok().map(|_| buf)
-                    }
-                    _ => None,
-                };
-                if let Some(bytes) = decoded {
-                    total_uncompressed = total_uncompressed.saturating_add(bytes.len());
-                    entries.insert(name, bytes);
-                }
-            }
-        }
-    }
-
-    Ok(entries)
 }
 
 fn zip_contains_name(data: &[u8], needle: &str) -> bool {
@@ -1351,6 +1330,10 @@ fn push_chunk(
 
 /// Real Okapi BM25 (`k1 = 1.5, b = 0.75`) chunk ranker in pure Rust (<2ms over 1,000 chunks).
 pub fn bm25_rank_chunks(query: &str, chunks: &mut [AgentChunk]) {
+    rank_chunks(query, chunks, false);
+}
+
+fn rank_chunks(query: &str, chunks: &mut [AgentChunk], mixed_pdf: bool) {
     const K1: f64 = 1.5;
     const B: f64 = 0.75;
     let q_terms = tokenize_bm25(query);
@@ -1362,12 +1345,25 @@ pub fn bm25_rank_chunks(query: &str, chunks: &mut [AgentChunk]) {
     let mut doc_lens: Vec<f64> = Vec::with_capacity(chunks.len());
     let mut df: HashMap<String, usize> = HashMap::new();
 
+    static WRAP: OnceLock<Regex> = OnceLock::new();
+    let wrap = mixed_pdf
+        .then(|| WRAP.get_or_init(|| Regex::new(r"\b([a-zA-Z]{2,40})-\n([a-z]{2,40})\b").unwrap()));
     for c in chunks.iter() {
         let mut tf: HashMap<String, usize> = HashMap::new();
         let toks = tokenize_bm25(&c.text);
         let len = toks.len().max(1) as f64;
         for t in toks {
             *tf.entry(t).or_insert(0) += 1;
+        }
+        // A printed line ending can split a word. Index the joined reading
+        // as an alternative without changing excerpts, token counts or offsets.
+        if let Some(wrap) = wrap
+            && c.text.contains("-\n")
+        {
+            for m in wrap.captures_iter(&c.text) {
+                let joined = m[1].to_ascii_lowercase() + &m[2];
+                *tf.entry(joined).or_default() += 1;
+            }
         }
         for k in tf.keys() {
             *df.entry(k.clone()).or_insert(0) += 1;
@@ -1423,13 +1419,6 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn rfind_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || needle.len() > haystack.len() {
-        return None;
-    }
-    haystack.windows(needle.len()).rposition(|w| w == needle)
-}
-
 fn extract_attr(xml: &str, attr: &str) -> Option<String> {
     for quote in ['"', '\''] {
         let pat = format!("{attr}={quote}");
@@ -1481,6 +1470,29 @@ fn infer_title_from_source(source: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_damaged_tail_after_valid_office_text() {
+        use std::io::{Cursor, Write};
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let opt = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        zip.start_file("word/document.xml", opt).unwrap();
+        zip.write_all(b"<w:p><w:t>Early evidence</w:t></w:p>")
+            .unwrap();
+        zip.start_file("media/check", opt).unwrap();
+        zip.write_all(b"second member").unwrap();
+        let mut raw = zip.finish().unwrap().into_inner();
+        assert!(
+            extract_office_zip(&raw, "docx")
+                .unwrap()
+                .0
+                .contains("Early evidence")
+        );
+        let offset = find_subslice(&raw, b"second member").unwrap();
+        raw[offset] ^= 1;
+        assert!(extract_office_zip(&raw, "docx").is_err());
+    }
 
     #[tokio::test]
     async fn ingests_csv_into_markdown_table_with_schema_and_entities() {

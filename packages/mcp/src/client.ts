@@ -1,5 +1,7 @@
+import { exportConfig, localExport, type ExportRequest } from "./export.js";
+import { localFind, type LocalRequest } from "./local.js";
 import { spawn } from "node:child_process";
-import { existsSync, statSync } from "node:fs";
+import { existsSync, statSync, lstatSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -68,6 +70,33 @@ export function resolveLssBinary(explicit?: string): string {
   return "lss";
 }
 
+// A records selector belongs to the same local registry as sourceManage.
+function usesRecords(sources?: string[]) {
+  // Match Rust str::trim, including NEL (U+0085), before any HTTP dispatch.
+  return sources?.some(group => /(?:^|,)\p{White_Space}*records:/iu.test(group));
+}
+
+interface SiteRoute {
+  privateMode?: boolean;
+  tor?: boolean;
+  useProxy?: boolean;
+}
+
+function siteRoute(mode: "map" | "crawl", route: SiteRoute) {
+  // An old server can ignore unknown fields on a public route. It cannot
+  // handle the private endpoint. Never retry that 404 on the public route.
+  const { privateMode = false, tor = false, useProxy = false } = route;
+  const flags = [];
+  if (privateMode || tor) flags.push("--site-private-v1");
+  if (tor) flags.push("--tor");
+  if (useProxy) flags.push("--proxy");
+  return {
+    endpoint: (privateMode || tor ? "/v1/private/" : "/v1/") + mode,
+    fields: { private_mode: privateMode, use_tor: tor, use_proxy: useProxy },
+    flags,
+  };
+}
+
 /**
  * Ultralightweight typed SDK calling the compiled Rust `lss` binary over `--json`
  * (or talking to `lss serve` over loopback HTTP when `serverUrl` is set).
@@ -79,15 +108,58 @@ export class LssClient {
   private readonly timeoutMs: number;
   private readonly env?: NodeJS.ProcessEnv;
 
+  private readonly exportBinary: string;
+
+  get exportEnabled() { return !!exportConfig(this.exportBinary, { ...process.env, ...this.env }); }
+
+  localExport(input: ExportRequest) {
+    return localExport(this.exportBinary, { ...process.env, ...this.env }, this.timeoutMs, input);
+  }
+
+  /** Read only explicitly configured local inputs, even when a daemon is configured. */
+  localFind(input: LocalRequest) {
+    return localFind(this.binary, { ...process.env, ...this.env }, this.timeoutMs, input);
+  }
+
   constructor(options: LssClientOptions = {}) {
     this.binary = resolveLssBinary(options.binaryPath);
+    this.exportBinary = options.binaryPath ?? process.env.LSS_BIN ?? "";
     this.serverUrl = options.serverUrl?.replace(/\/+$/, "");
     this.configPath = options.configPath;
     this.timeoutMs = options.timeoutMs ?? 90_000;
     this.env = options.env;
   }
 
-  private async execJson<T>(args: string[]): Promise<T> {
+  private saveDirectory() {
+    const dir = { ...process.env, ...this.env }.LSS_SAVE_DIR;
+    if (!dir || !path.isAbsolute(dir)) return;
+    try { if (lstatSync(dir).isDirectory()) return dir; } catch { /* deny missing roots */ }
+  }
+
+  get saveEnabled() { return !!this.saveDirectory(); }
+
+  /** Save a public resource locally, even with a remote search daemon configured. */
+  async save(input: { url: string; name?: string; original?: boolean }) {
+    const dir = this.saveDirectory();
+    if (!dir) throw new LssClientError("save_disabled", "Set LSS_SAVE_DIR to an existing absolute directory.");
+    if (typeof input.url !== "string" || !/^https?:\/\//i.test(input.url) ||
+        Buffer.byteLength(input.url) > 4096 || /[\x00-\x20\x7f]/.test(input.url) ||
+        (input.name !== undefined && (typeof input.name !== "string" || !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(input.name))))
+      throw new LssClientError("invalid_argument", "Check the public URL and short file name.");
+    const args = ["save", "-", "--out-dir", dir];
+    if (input.name) args.push("--name", input.name);
+    if (input.original === true) args.push("--original");
+    if ({ ...process.env, ...this.env }.LSS_SAVE_DIRECT === "1") args.push("--direct");
+    try {
+      return await this.execJson<{ filename: string; format: string; source: string; bytes: number;
+        sha256: string; private: boolean; warnings: number; safety_notice: string }>(args, input.url);
+    } catch (e) {
+      if (e instanceof LssClientError && e.code === "invalid_argument") throw e;
+      throw new LssClientError("save_failed", "Save failed. Check your directory, network route and CLI version.");
+    }
+  }
+
+  private async execJson<T>(args: string[], input?: string): Promise<T> {
     const fullArgs = ["--json"];
     if (this.configPath) {
       fullArgs.push("--config", this.configPath);
@@ -96,10 +168,12 @@ export class LssClient {
 
     return new Promise<T>((resolve, reject) => {
       const child = spawn(this.binary, fullArgs, {
-        stdio: ["ignore", "pipe", "pipe"],
+        stdio: [input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
         env: { ...process.env, ...this.env },
       });
 
+      child.stdin?.on("error", () => child.kill("SIGKILL"));
+      child.stdin?.end(input);
       const stdoutChunks: Buffer[] = [];
       const stderrChunks: Buffer[] = [];
       let settled = false;
@@ -117,8 +191,8 @@ export class LssClient {
         }
       }, this.timeoutMs);
 
-      child.stdout.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
-      child.stderr.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
+      child.stdout!.on("data", (chunk: Buffer) => stdoutChunks.push(chunk));
+      child.stderr!.on("data", (chunk: Buffer) => stderrChunks.push(chunk));
 
       child.on("error", (err) => {
         if (!settled) {
@@ -185,6 +259,7 @@ export class LssClient {
       }
       const resp = await fetch(`${this.serverUrl}${endpoint}`, {
         method: "POST",
+        redirect: "error",
         headers,
         body: JSON.stringify(body),
         signal: controller.signal,
@@ -219,7 +294,7 @@ export class LssClient {
     filetype?: string;
     withHighlights?: boolean;
   }): Promise<SearchResponse> {
-    if (this.serverUrl) {
+    if (this.serverUrl && !usesRecords(params.sources)) {
       return this.postHttp<SearchResponse>("/v1/search", {
         query: params.query,
         sources: params.sources ?? ["web"],
@@ -267,7 +342,7 @@ export class LssClient {
     privateMode?: boolean;
     tor?: boolean;
   }): Promise<Record<string, unknown>> {
-    if (this.serverUrl) {
+    if (this.serverUrl && !usesRecords(params.sources)) {
       return this.postHttp<Record<string, unknown>>("/v1/answer", {
         query: params.query,
         sources: params.sources ?? ["gems"],
@@ -302,7 +377,7 @@ export class LssClient {
     privateMode?: boolean;
     tor?: boolean;
   }): Promise<Record<string, unknown>> {
-    if (this.serverUrl) {
+    if (this.serverUrl && !usesRecords(params.sources)) {
       return this.postHttp<Record<string, unknown>>("/v1/similar", {
         url: params.url,
         sources: params.sources ?? ["gems"],
@@ -361,7 +436,7 @@ export class LssClient {
     useProxy?: boolean;
     useBrowser?: boolean;
   }): Promise<ResearchDossier> {
-    if (this.serverUrl) {
+    if (this.serverUrl && !usesRecords(params.sources)) {
       return this.postHttp<ResearchDossier>("/v1/research", {
         query: params.query,
         sources: params.sources ?? ["gems"],
@@ -400,11 +475,14 @@ export class LssClient {
     maxChars?: number;
     rawHtml?: boolean;
   }): Promise<ScrapeResult> {
+    const recover = params.fallbackArchive === true && !params.privateMode && !params.tor;
     if (this.serverUrl) {
       return this.postHttp<ScrapeResult>("/v1/scrape", {
         url: params.url,
-        use_browser: params.useBrowser ?? false,
-        fallback_archive: params.fallbackArchive ?? true,
+        use_browser: params.useBrowser === true,
+        fallback_archive: recover,
+        private_mode: params.privateMode ?? false,
+        use_tor: params.tor ?? false,
         use_proxy: params.useProxy ?? false,
         max_markdown_chars: params.maxChars ?? 32_000,
         include_raw_html: params.rawHtml ?? false,
@@ -414,23 +492,36 @@ export class LssClient {
     if (params.privateMode) args.push("--private");
     if (params.tor) args.push("--tor");
     args.push("scrape", params.url, "--max-chars", String(params.maxChars ?? 32_000));
-    if (params.useBrowser) args.push("--browser");
-    if (params.fallbackArchive === false) args.push("--no-archive");
+    if (params.useBrowser === true) args.push("--browser");
+    args.push(recover ? "--archive-on-failure" : "--no-archive");
     if (params.useProxy) args.push("--proxy");
     if (params.rawHtml) args.push("--raw-html");
     return this.execJson<ScrapeResult>(args);
   }
 
-  async crawl(params: {
+  private async siteCli<T>(args: string[], route: ReturnType<typeof siteRoute>): Promise<T> {
+    if (route.fields.private_mode || route.fields.use_tor) {
+      // Older binaries parse the global flags but can resolve sites locally.
+      // Probe without a URL. The versioned flag also fails on a binary swap.
+      const support = await this.execJson<{ private_sites?: number }>(["site-route"]).catch(() => null);
+      if (support?.private_sites !== 1) {
+        throw new LssClientError("site_route_unsupported", "Upgrade the CLI for private site discovery.");
+      }
+    }
+    return this.execJson<T>([...args, ...route.flags]);
+  }
+
+  async crawl(params: SiteRoute & {
     url: string;
     depth?: number;
     maxPages?: number;
     include?: string;
     exclude?: string;
-    useProxy?: boolean;
   }): Promise<CrawlResponse> {
+    const route = siteRoute("crawl", params);
     if (this.serverUrl) {
-      return this.postHttp<CrawlResponse>("/v1/crawl", {
+      return this.postHttp<CrawlResponse>(route.endpoint, {
+        ...route.fields,
         url: params.url,
         max_depth: params.depth ?? 2,
         max_pages: params.maxPages ?? 15,
@@ -448,15 +539,15 @@ export class LssClient {
     ];
     if (params.include) args.push("--include", params.include);
     if (params.exclude) args.push("--exclude", params.exclude);
-    if (params.useProxy) args.push("--proxy");
-    return this.execJson<CrawlResponse>(args);
+    return this.siteCli<CrawlResponse>(args, route);
   }
 
-  async map(url: string, limit = 100): Promise<MapResponse> {
+  async map(url: string, limit = 100, options: SiteRoute = {}): Promise<MapResponse> {
+    const route = siteRoute("map", options);
     if (this.serverUrl) {
-      return this.postHttp<MapResponse>("/v1/map", { url, limit });
+      return this.postHttp<MapResponse>(route.endpoint, { url, limit, ...route.fields });
     }
-    return this.execJson<MapResponse>(["map", url, "--limit", String(limit)]);
+    return this.siteCli<MapResponse>(["map", url, "--limit", String(limit)], route);
   }
 
   async xSearch(
@@ -733,7 +824,7 @@ export class LssClient {
     action: "add" | "list" | "remove" | "test";
     name?: string;
     url?: string;
-    kind?: "auto" | "html" | "json" | "opds" | "rss";
+    kind?: "auto" | "html" | "json" | "opds" | "rss" | "feed" | "records";
     category?: string;
     presets?: string[];
     itemSelector?: string;
@@ -760,10 +851,10 @@ export class LssClient {
     if (params.kind) args.push("--kind", params.kind);
     if (params.category) args.push("--category", params.category);
     if (params.presets?.length) args.push("--preset", params.presets.join(","));
-    if (params.itemSelector) args.push("--item-selector", params.itemSelector);
-    if (params.titleSelector) args.push("--title-selector", params.titleSelector);
-    if (params.linkSelector) args.push("--link-selector", params.linkSelector);
-    if (params.snippetSelector) args.push("--snippet-selector", params.snippetSelector);
+    if (params.itemSelector || (params.kind === "records" && params.itemSelector === "")) args.push("--item-selector", params.itemSelector);
+    if (params.titleSelector || (params.kind === "records" && params.titleSelector === "")) args.push("--title-selector", params.titleSelector);
+    if (params.linkSelector || (params.kind === "records" && params.linkSelector === "")) args.push("--link-selector", params.linkSelector);
+    if (params.snippetSelector || (params.kind === "records" && params.snippetSelector === "")) args.push("--snippet-selector", params.snippetSelector);
     if (params.useBrowser) args.push("--browser");
     return this.execJson<Record<string, unknown>>(args);
   }

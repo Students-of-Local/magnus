@@ -54,7 +54,7 @@ export interface ScrapeResult {
   description?: string;
   markdown: string;
   links: string[];
-  media: Array<{ kind: string; url: string; alt?: string }>;
+  media: Array<{ kind: string; url: string; alt?: string; protocol?: "hls" | "dash" }>;
   json_ld?: unknown[];
   product?: ProductMetadata;
   fetch_tier: string;
@@ -93,6 +93,15 @@ export interface ResearchDossier {
   reranked_with_liquid: boolean;
   hits: SearchHit[];
   crawled_pages: ScrapeResult[];
+  coverage?: {
+    pivots_attempted: number;
+    pivots_failed: number;
+    /** One-based hit ranks and one-based indices into crawled_pages. */
+    crawls: Array<{ rank: number } & (
+      | { outcome: "failed" }
+      | { outcome: "http_error" | "empty" | "extracted"; page: number }
+    )>;
+  };
   diagnostics: SourceDiagnostic[];
 }
 
@@ -205,6 +214,13 @@ export interface RedditThreadResponse {
 }
 
 export interface LocalMediaResult {
+  video_window?: {
+    start_frame: number;
+    inspected_frames: number;
+    selected_frames: number[];
+    scored_frames: number[];
+    next_frame: number | null;
+  };
   warnings: string[];
   safety_notice: string;
   untrusted_source: true;
@@ -316,6 +332,7 @@ export interface MediaItem {
   view_count?: number;
   thumbnail?: string;
   upload_date?: string;
+  estimated_upload_date?: string;
   description?: string;
   subtitle_langs?: string[];
 }

@@ -1,13 +1,15 @@
+mod command;
 pub mod local;
+pub mod youtube_text;
+
+use command::{push_proxy, run_ffmpeg, run_ytdlp};
 
 use reqwest::Client;
 use scraper::{Html, Selector};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
-use std::time::{Duration, Instant};
-use tokio::process::Command;
+use std::time::Instant;
 
 use crate::config::MediaConfig;
 use crate::crawl::urlencoding_component;
@@ -30,14 +32,30 @@ pub async fn search_media_platform(
     proxy: Option<&str>,
     cfg: &MediaConfig,
 ) -> Result<Vec<MediaItem>> {
-    let count = limit.clamp(1, 25);
+    const SAMPLE: usize = 25;
+    let count = limit.clamp(1, SAMPLE);
+    let recent = matches!(platform_prefix, "ytdate" | "ytsearchdate");
     let prefix = match platform_prefix {
         "youtube" | "yt" | "ytsearch" => "ytsearch",
         "soundcloud" | "sc" | "scsearch" => "scsearch",
-        "ytdate" | "ytsearchdate" => "ytsearchdate",
-        other => other,
+        _ if recent => "ytsearch",
+        other
+            if !other.is_empty()
+                && other.len() <= 48
+                && other.bytes().all(|b| b.is_ascii_alphanumeric()) =>
+        {
+            other
+        }
+        _ => {
+            return Err(LssError::InvalidArgument {
+                field: "platform".into(),
+                message: "expected a media search prefix".into(),
+            });
+        }
     };
-    let target = format!("{prefix}{count}:{query}");
+    // The old ytsearchdate extractor was removed. Rank one flat sample locally.
+    let candidates = if recent { SAMPLE } else { count };
+    let target = format!("{prefix}{candidates}:{query}");
 
     let mut args = vec![
         "--dump-json".to_string(),
@@ -45,58 +63,90 @@ pub async fn search_media_platform(
         "--no-warnings".to_string(),
         "--skip-download".to_string(),
     ];
-    if let Some(p) = proxy {
-        args.push("--proxy".to_string());
-        args.push(p.to_string());
+    if recent {
+        args.extend([
+            "--extractor-args".into(),
+            "youtubetab:approximate_date".into(),
+        ]);
     }
+    push_proxy(&mut args, proxy)?;
+    args.push("--".into());
     args.push(target);
 
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stdout = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs).await?;
+    let stdout = run_ytdlp(&cfg.ytdlp_bin, &args, cfg.timeout_secs).await?;
 
-    let mut items = Vec::new();
-    for line in stdout.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    search_rows(
+        &stdout,
+        candidates,
+        count,
+        recent,
+        chrono::Utc::now().timestamp(),
+    )
+}
+
+fn search_rows(
+    stdout: &str,
+    candidates: usize,
+    count: usize,
+    recent: bool,
+    now: i64,
+) -> Result<Vec<MediaItem>> {
+    let mut rows = Vec::new();
+    for line in stdout
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let value: Value = serde_json::from_str(line).map_err(|_| malformed())?;
+        let mut item = parse_ytdlp_json(&value).ok_or_else(malformed)?;
+        if rows.len() >= candidates {
             continue;
         }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed)
-            && let Some(item) = parse_ytdlp_json(&val)
-        {
-            items.push(item);
+        let mut published = None;
+        if recent {
+            // Flat results are estimates based on labels like "2 days ago".
+            // Never promote a relative label or a scheduled premiere to a verified date.
+            item.upload_date = None;
+            published = value
+                .get("timestamp")
+                .and_then(Value::as_i64)
+                .filter(|&t| (1..=now).contains(&t))
+                .and_then(|t| chrono::DateTime::from_timestamp(t, 0));
+            item.estimated_upload_date = published.map(|date| date.format("%Y%m%d").to_string());
         }
+        rows.push((published, item));
     }
-    Ok(items)
+    if recent {
+        rows.sort_by_key(|(published, _)| std::cmp::Reverse(*published));
+    }
+    Ok(rows.into_iter().take(count).map(|(_, item)| item).collect())
 }
 
 /// Inspect any supported video/audio URL (1,000+ sites via yt-dlp: YouTube, Twitch, Rumble,
 /// Odysee, X, Vimeo, TikTok, Internet Archive, podcasts) including streams, chapters, subtitles, and tags.
 pub async fn inspect_media(url: &str, proxy: Option<&str>, cfg: &MediaConfig) -> Result<MediaItem> {
+    validate_media_url(url)?;
     let mut args = vec![
         "--dump-single-json".to_string(),
         "--no-warnings".to_string(),
         "--skip-download".to_string(),
         "--no-playlist".to_string(),
     ];
-    if let Some(p) = proxy {
-        args.push("--proxy".to_string());
-        args.push(p.to_string());
-    }
+    push_proxy(&mut args, proxy)?;
     args.push("--".to_string());
     args.push(url.trim().to_string());
 
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stdout = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs).await?;
+    let stdout = run_ytdlp(&cfg.ytdlp_bin, &args, cfg.timeout_secs).await?;
 
-    let val: Value = serde_json::from_str(stdout.trim()).map_err(|e| LssError::Parse {
-        source_name: "yt-dlp".to_string(),
-        message: e.to_string(),
-    })?;
+    let val: Value = serde_json::from_str(stdout.trim()).map_err(|_| malformed())?;
+    parse_ytdlp_json(&val).ok_or_else(malformed)
+}
 
-    parse_ytdlp_json(&val).ok_or_else(|| LssError::Parse {
-        source_name: "yt-dlp".to_string(),
-        message: "yt-dlp output did not contain a valid media item".to_string(),
-    })
+fn malformed() -> LssError {
+    LssError::Parse {
+        source_name: "yt-dlp".into(),
+        message: "invalid media metadata".into(),
+    }
 }
 
 /// Extract clean, deduplicated text transcript and timestamped cues from subtitles via `yt-dlp`.
@@ -117,6 +167,17 @@ pub async fn fetch_transcript_with_query(
     proxy: Option<&str>,
     cfg: &MediaConfig,
 ) -> Result<MediaTranscript> {
+    transcript_for(url, lang, query, proxy, cfg, None).await
+}
+
+async fn transcript_for(
+    url: &str,
+    lang: &str,
+    query: Option<&str>,
+    proxy: Option<&str>,
+    cfg: &MediaConfig,
+    expected_id: Option<&str>,
+) -> Result<MediaTranscript> {
     validate_media_url(url)?;
     let started = Instant::now();
     let sub_lang = if lang.trim().is_empty() {
@@ -124,69 +185,108 @@ pub async fn fetch_transcript_with_query(
     } else {
         lang.trim()
     };
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "lss-subs-{}-{}",
-        std::process::id(),
-        started.elapsed().as_nanos()
-    ));
-    tokio::fs::create_dir_all(&tmp_dir)
-        .await
-        .map_err(|e| LssError::Io {
-            path: tmp_dir.display().to_string(),
-            message: e.to_string(),
-        })?;
+    if !command::caption_language(sub_lang) {
+        return Err(LssError::InvalidArgument {
+            field: "lang".into(),
+            message: "expected a language tag such as en or pt-BR".into(),
+        });
+    }
+    let mut args = Vec::new();
+    push_proxy(&mut args, proxy)?;
+    let temp = tempfile::Builder::new()
+        .prefix("lss-subs-")
+        .tempdir()
+        .map_err(|_| malformed())?;
+    let tmp_dir = temp.path();
 
-    let out_tmpl = tmp_dir.join("sub.%(ext)s").display().to_string();
-    let mut args = vec![
+    let template = if expected_id.is_some() {
+        args.extend([
+            "--print".into(),
+            "video:%(id)s".into(),
+            "--no-simulate".into(),
+        ]);
+        "%(id)s.%(ext)s"
+    } else {
+        "sub.%(ext)s"
+    };
+    let out_tmpl = tmp_dir.join(template).display().to_string();
+    args.extend([
         "--skip-download".to_string(),
         "--write-subs".to_string(),
         "--write-auto-subs".to_string(),
         "--sub-langs".to_string(),
-        format!("{sub_lang}.*,{sub_lang}"),
+        format!("(?i)^{sub_lang}(?:-[a-z0-9]+)*$"),
         "--sub-format".to_string(),
         "vtt/srt/best".to_string(),
         "--no-warnings".to_string(),
         "--no-playlist".to_string(),
         "-o".to_string(),
         out_tmpl,
-    ];
-    if let Some(p) = proxy {
-        args.push("--proxy".to_string());
-        args.push(p.to_string());
-    }
+    ]);
     args.push("--".to_string());
     args.push(url.trim().to_string());
 
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let run_res = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs.max(45)).await;
-
-    let mut found_vtt: Option<String> = None;
-    if let Ok(mut entries) = tokio::fs::read_dir(&tmp_dir).await {
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let p = entry.path();
-            if p.extension()
-                .and_then(|s| s.to_str())
-                .is_some_and(|e| matches!(e, "vtt" | "srt"))
-                && let Ok(raw) = tokio::fs::read_to_string(&p).await
-            {
-                found_vtt = Some(raw);
-                break;
-            }
-        }
+    let reported = run_ytdlp(&cfg.ytdlp_bin, &args, cfg.timeout_secs.max(45)).await?;
+    if expected_id.is_some_and(|id| reported.trim() != id) {
+        return Err(malformed());
     }
-    let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
-
-    if found_vtt.is_none()
-        && let Err(e) = run_res
-    {
-        return Err(e);
+    let mut found_vtt = None;
+    let mut entries = tokio::fs::read_dir(tmp_dir)
+        .await
+        .map_err(|_| malformed())?;
+    while let Some(entry) = entries.next_entry().await.map_err(|_| malformed())? {
+        if entry
+            .path()
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| matches!(e, "vtt" | "srt"))
+        {
+            use tokio::io::AsyncReadExt;
+            if let Some(id) = expected_id {
+                let path = entry.path();
+                let tag = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .and_then(|s| s.strip_prefix(id))
+                    .and_then(|s| s.strip_prefix('.'))
+                    .ok_or_else(malformed)?;
+                if !command::caption_language(tag)
+                    || !format!("{}-", tag.to_ascii_lowercase())
+                        .starts_with(&format!("{}-", sub_lang.to_ascii_lowercase()))
+                {
+                    return Err(malformed());
+                }
+            }
+            if !entry.file_type().await.map_err(|_| malformed())?.is_file() {
+                return Err(malformed());
+            }
+            let file = tokio::fs::File::open(entry.path())
+                .await
+                .map_err(|_| malformed())?;
+            let mut text = String::new();
+            let cap = 8 << 20;
+            if file
+                .take(cap + 1)
+                .read_to_string(&mut text)
+                .await
+                .map_err(|_| malformed())? as u64
+                > cap
+            {
+                return Err(malformed());
+            }
+            found_vtt = Some(text);
+            break;
+        }
     }
 
     let raw_vtt = found_vtt.ok_or_else(|| LssError::Parse {
         source_name: "yt-dlp-subtitles".to_string(),
-        message: format!("no subtitles or auto-captions found for language '{sub_lang}' at {url}"),
+        message: "no subtitles or auto-captions for this language".into(),
     })?;
 
+    if matching_captions(&raw_vtt, "", 512, true, 1).is_empty() {
+        return Err(malformed());
+    }
     let cleaned = parse_vtt_to_clean_text(&raw_vtt);
     let line_count = cleaned.lines().count();
     let cues = parse_vtt_cues_matching(&raw_vtt, query);
@@ -212,37 +312,145 @@ pub fn parse_vtt_cues(raw: &str) -> Vec<TranscriptCue> {
 
 /// Parse WebVTT / SRT subtitles, optionally filtering cues by query BEFORE applying the cue cap.
 pub fn parse_vtt_cues_matching(raw: &str, query: Option<&str>) -> Vec<TranscriptCue> {
+    matching_captions(
+        raw,
+        query.unwrap_or_default(),
+        512,
+        true,
+        MAX_TRANSCRIPT_CUES,
+    )
+}
+
+// Keep malformed, missing and truncated blocks from joining two unrelated phrases.
+fn matching_captions(
+    raw: &str,
+    query: &str,
+    max_chars: usize,
+    dedup: bool,
+    limit: usize,
+) -> Vec<TranscriptCue> {
     let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-    let mut all: Vec<TranscriptCue> = Vec::new();
+    let terms = caption_tokens(query);
+    let mut hits = Vec::new();
+    let mut unordered = Vec::new();
+    let mut recent = Vec::with_capacity(3);
+    let mut previous = String::new();
     for block in normalized.split("\n\n") {
+        if block.trim().is_empty()
+            || (block.split_whitespace().next() == Some("NOTE") && !block.contains("-->"))
+        {
+            continue;
+        }
         let Some((start_ms, end_ms, body)) = local::cue(block) else {
+            recent.clear();
             continue;
         };
-        let collapsed = body.split_whitespace().collect::<Vec<_>>().join(" ");
-        if collapsed.is_empty() {
-            continue;
-        }
-        let text = sanitize_external_text(&collapsed, 512);
+        let body = if dedup {
+            body.split_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            body
+        };
+        let text = sanitize_external_text(&body, max_chars);
         if text.is_empty() {
+            recent.clear();
             continue;
         }
-        if all.last().is_some_and(|prev| prev.text == text) {
-            continue;
+        // Suppress repeated single results, but retain their actual timing for phrases.
+        let duplicate = dedup && previous == text;
+        if dedup {
+            previous.clone_from(&text);
         }
-        all.push(TranscriptCue {
+        let complete = text == body;
+        if !complete {
+            recent.clear();
+        }
+        if recent.len() == 3 {
+            recent.remove(0);
+        }
+        recent.push(TranscriptCue {
             start_ms,
             end_ms,
             text,
         });
+        if let Some((hit, exact)) = match_ending_here(&recent, &terms, max_chars)
+            && (!duplicate || hit.start_ms != start_ms)
+        {
+            if exact {
+                hits.push(hit);
+            } else if unordered.len() < limit {
+                unordered.push(hit);
+            }
+            if hits.len() == limit {
+                break;
+            }
+        }
+        if !complete {
+            recent.clear();
+        }
     }
-    let mut matched = match query {
-        Some(q) => filter_transcript_cues(&all, q),
-        None => all,
-    };
-    matched.truncate(MAX_TRANSCRIPT_CUES);
-    matched
+    hits.extend(unordered.into_iter().take(limit - hits.len()));
+    hits
 }
 
+// Case conversion can expand a letter into multiple code points.
+fn caption_tokens(text: &str) -> Vec<String> {
+    local::words(text).map(str::to_lowercase).collect()
+}
+
+/// Preserve the all-words rule within a cue. Across cues, match only a
+/// contiguous phrase that uses words from both ends of the window.
+fn match_ending_here(
+    cues: &[TranscriptCue],
+    terms: &[String],
+    max_chars: usize,
+) -> Option<(TranscriptCue, bool)> {
+    let last = cues.last()?;
+    let words = caption_tokens(&last.text);
+    let single = terms.iter().all(|term| words.contains(term));
+    if terms.len() < 2 || (single && words.windows(terms.len()).any(|part| part == terms)) {
+        return single.then(|| (last.clone(), true));
+    }
+    for n in 2..=cues.len().min(3) {
+        let span = &cues[cues.len() - n..];
+        let first = &span[0];
+        let next = &span[1];
+        if first.end_ms > next.start_ms
+            || next.start_ms - first.end_ms > 1000
+            || last.end_ms.checked_sub(first.start_ms)? > 15000
+        {
+            break;
+        }
+        let text = span
+            .iter()
+            .map(|c| c.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        if text.chars().count() > max_chars {
+            break;
+        }
+        let tokens = caption_tokens(&text);
+        let left = local::words(&first.text).count();
+        let right = tokens.len().saturating_sub(words.len());
+        if tokens
+            .windows(terms.len())
+            .take(left)
+            .enumerate()
+            .any(|(i, part)| i + terms.len() > right && part == terms)
+        {
+            return Some((
+                TranscriptCue {
+                    start_ms: first.start_ms,
+                    end_ms: last.end_ms,
+                    text,
+                },
+                true,
+            ));
+        }
+    }
+    single.then(|| (last.clone(), false))
+}
+
+// Detached cues cannot prove adjacency. Only join while parsing the original blocks.
 /// Filter timestamped transcript cues by whole-word Unicode case-folded token match.
 pub fn filter_transcript_cues(cues: &[TranscriptCue], query: &str) -> Vec<TranscriptCue> {
     let query_tokens: Vec<String> = local::words(query).map(str::to_lowercase).collect();
@@ -258,16 +466,36 @@ pub fn filter_transcript_cues(cues: &[TranscriptCue], query: &str) -> Vec<Transc
         .collect()
 }
 
-/// Reject empty or option-like media URLs before touching disk or transport.
+/// Accept a public web URL or a bare video ID. Keep invalid input out of errors.
 pub fn validate_media_url(url: &str) -> Result<()> {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
-        return Err(LssError::InvalidUrl {
-            url: url.to_string(),
-            reason: "media URL must be non-empty and cannot start with '-'".to_string(),
-        });
+    let s = url.trim();
+    if !s.starts_with('-')
+        && s.len() == 11
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Ok(());
     }
-    Ok(())
+    if !s.contains('\\')
+        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+        && s.split_once("://").is_some_and(|(scheme, tail)| {
+            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && tail
+                    .split(['/', '?', '#'])
+                    .next()
+                    .is_some_and(|h| !h.is_empty() && !h.contains('@'))
+        })
+        && crate::security::validate_url_syntax(s, false).is_ok_and(|u| {
+            u.host_str()
+                .is_some_and(|h| !h.ends_with('.') && !h.to_ascii_lowercase().ends_with(".onion"))
+        })
+    {
+        return Ok(());
+    }
+    Err(LssError::InvalidUrl {
+        url: "[media]".into(),
+        reason: "expected a public HTTP(S) URL without credentials or a video ID".into(),
+    })
 }
 
 /// Resolve the output template for a full or clipped download so distinct clip windows never collide.
@@ -330,10 +558,7 @@ pub fn build_download_args(
         "-o".to_string(),
         output_template.to_string(),
     ];
-    if let Some(p) = proxy {
-        args.push("--proxy".to_string());
-        args.push(p.to_string());
-    }
+    push_proxy(&mut args, proxy)?;
     if audio_only {
         args.extend([
             "-x".to_string(),
@@ -424,8 +649,7 @@ pub async fn download_media_clipped(
             message: e.to_string(),
         })?;
 
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let stdout = run_ytdlp(&cfg.ytdlp_bin, &arg_refs, cfg.timeout_secs.max(120)).await?;
+    let stdout = run_ytdlp(&cfg.ytdlp_bin, &args, cfg.timeout_secs.max(120)).await?;
     let last_line = stdout
         .lines()
         .rev()
@@ -852,79 +1076,6 @@ pub async fn extract_audio_clip(
     Ok(out_wav.to_path_buf())
 }
 
-async fn run_ytdlp(bin: &str, args: &[&str], timeout_secs: u64) -> Result<String> {
-    let child = Command::new(bin)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| LssError::ToolMissing {
-            tool: bin.to_string(),
-            hint: format!(
-                "install yt-dlp (e.g. `pipx install yt-dlp` or `brew install yt-dlp`): {e}"
-            ),
-        })?;
-
-    let output = tokio::time::timeout(
-        Duration::from_secs(timeout_secs.max(10)),
-        child.wait_with_output(),
-    )
-    .await
-    .map_err(|_| LssError::Upstream {
-        provider: "yt-dlp".to_string(),
-        message: format!("yt-dlp timed out after {timeout_secs}s"),
-    })?
-    .map_err(|e| LssError::Upstream {
-        provider: "yt-dlp".to_string(),
-        message: e.to_string(),
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(LssError::Upstream {
-            provider: "yt-dlp".to_string(),
-            message: format!("exited {}: {}", output.status, stderr.trim()),
-        });
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-async fn run_ffmpeg(bin: &str, args: &[&str], timeout_secs: u64) -> Result<()> {
-    let child = Command::new(bin)
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| LssError::ToolMissing {
-            tool: bin.to_string(),
-            hint: format!("install ffmpeg (required for video frames/audio slices): {e}"),
-        })?;
-
-    let output = tokio::time::timeout(
-        Duration::from_secs(timeout_secs.max(10)),
-        child.wait_with_output(),
-    )
-    .await
-    .map_err(|_| LssError::Upstream {
-        provider: "ffmpeg".to_string(),
-        message: format!("ffmpeg timed out after {timeout_secs}s"),
-    })?
-    .map_err(|e| LssError::Upstream {
-        provider: "ffmpeg".to_string(),
-        message: e.to_string(),
-    })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(LssError::Upstream {
-            provider: "ffmpeg".to_string(),
-            message: format!("exited {}: {}", output.status, stderr.trim()),
-        });
-    }
-    Ok(())
-}
-
 pub fn parse_ytdlp_json(val: &Value) -> Option<MediaItem> {
     let id = val.get("id").and_then(|v| v.as_str())?.to_string();
     let title_clean = sanitize_external_text(
@@ -1030,6 +1181,7 @@ pub fn parse_ytdlp_json(val: &Value) -> Option<MediaItem> {
             .get("thumbnail")
             .and_then(|v| v.as_str())
             .map(String::from),
+        estimated_upload_date: None,
         upload_date: val
             .get("upload_date")
             .and_then(|v| v.as_str())
@@ -1049,6 +1201,103 @@ pub fn parse_ytdlp_json(val: &Value) -> Option<MediaItem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_search_keeps_ties_and_unknowns_in_provider_order() {
+        let data = r#"{"id":"missing","upload_date":"20260915"}
+{"id":"first","timestamp":1750000100}
+{"id":"future","timestamp":1850000000}
+{"id":"early","timestamp":1750000000}
+{"id":"second","timestamp":1750000100}
+{"id":"bad","timestamp":"unknown"}"#;
+        let read = |data: &str, limit| search_rows(data, 25, limit, true, 1750000200);
+        let items = read(data, 25).unwrap();
+        assert_eq!(
+            items.iter().map(|v| v.id.as_str()).collect::<Vec<_>>(),
+            ["first", "second", "early", "missing", "future", "bad"]
+        );
+        assert_eq!(read(data, 1).unwrap()[0].id, "first");
+        assert!(
+            items[3..]
+                .iter()
+                .all(|v| v.upload_date.is_none() && v.estimated_upload_date.is_none())
+        );
+        assert!(read(&format!("{data}\nbroken"), 1).is_err());
+        assert!(read("", 2).unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn recent_search_records_one_flat_call_even_on_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("helper");
+        std::fs::write(
+            &path,
+            r#"#!/bin/sh
+set -eu
+echo call >> "$0.calls"
+printf '%s\n' "$@" > "$0.argv"
+case "$*" in *broken*) exit 1;; esac
+echo '{"id":"old","timestamp":1600000000,"upload_date":"20200913"}'
+echo '{"id":"unknown"}'
+echo '{"id":"new","timestamp":1750000000,"upload_date":"20250615"}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = MediaConfig {
+            ytdlp_bin: path.display().to_string(),
+            ..Default::default()
+        };
+        let query = "--version & 森 #1";
+        let proxy = Some("socks5h://127.0.0.1:9050");
+        let args = || std::fs::read_to_string(path.with_extension("argv")).unwrap();
+        for alias in ["ytsearchdate", "ytdate"] {
+            let hits = search_media_platform(query, alias, 1, proxy, &cfg)
+                .await
+                .unwrap();
+            let argv = args();
+            assert!(
+                argv.ends_with(&format!(
+                    "--proxy\nsocks5h://127.0.0.1:9050\n--\nytsearch25:{query}\n"
+                )),
+                "{argv}"
+            );
+            assert!(argv.contains("--extractor-args\nyoutubetab:approximate_date\n"));
+            assert!(argv.contains("--flat-playlist\n") && argv.contains("--skip-download\n"));
+            let json = serde_json::to_value(hits).unwrap();
+            assert_eq!(json.as_array().unwrap().len(), 1);
+            assert_eq!(json[0]["id"], "new");
+            assert_eq!(json[0]["estimated_upload_date"], "20250615");
+            assert!(json[0].get("upload_date").is_none());
+            assert!(
+                search_media_platform("broken", alias, 5, proxy, &cfg)
+                    .await
+                    .is_err()
+            );
+        }
+        for platform in ["scsearch", "ytsearch"] {
+            let hits = search_media_platform(query, platform, 1, None, &cfg)
+                .await
+                .unwrap();
+            assert_eq!(hits[0].id, "old");
+            assert_eq!(hits[0].upload_date.as_deref(), Some("20200913"));
+            assert!(args().ends_with(&format!("--\n{platform}1:{query}\n")));
+            assert!(!args().contains("approximate_date"));
+        }
+        assert!(
+            search_media_platform(query, "ytdate", 1, Some("bad"), &cfg)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("calls"))
+                .unwrap()
+                .lines()
+                .count(),
+            6
+        );
+    }
 
     #[test]
     fn cleans_and_deduplicates_vtt_captions() {
@@ -1096,6 +1345,71 @@ mod tests {
     }
 
     #[test]
+    fn spoken_phrase_requires_adjacent_words_and_bounded_time() {
+        let raw = "00:01.111 --> 00:03.000\nhear Über\n\n00:04.000 --> 00:05.000\nalle\n\n00:05.001 --> 00:16.111\nDinge now";
+        let find = |v: &str| parse_vtt_cues_matching(v, Some("über alle dinge"));
+        let hits = find(raw);
+        assert_eq!(hits.len(), 1);
+        assert_eq!((hits[0].start_ms, hits[0].end_ms), (1111, 16111));
+        for bad in [
+            raw.replace("04.000", "04.001"),
+            raw.replace("16.111", "16.112"),
+            raw.replace("04.000", "00.020"),
+            raw.replace("alle", "alle extra"),
+            raw.replace("alle", "alle\n\nbroken"),
+            raw.replace("Dinge", "Dingen"),
+        ] {
+            assert!(find(&bad).is_empty());
+        }
+        let four = "00:01.000 --> 00:02.000\na\n\n00:02.000 --> 00:03.000\nb\n\n00:03.000 --> 00:04.000\nc\n\n00:04.000 --> 00:05.000\nd";
+        assert!(parse_vtt_cues_matching(four, Some("a b c d")).is_empty());
+    }
+
+    #[test]
+    fn preserve_phrase_timing_across_repeats_and_extra_blank_lines() {
+        let pair = "00:01.000 --> 00:02.000\nocean\n\n00:02.000 --> 00:03.000\nspray";
+        for input in [
+            format!("00:00.000 --> 00:01.000\nocean\n\n{pair}"),
+            format!("{pair} from the ocean"),
+            pair.replace("\n\n", "\n\n\n\n"),
+        ] {
+            let hits = parse_vtt_cues_matching(&input, Some("ocean spray"));
+            assert_eq!(hits.len(), 1);
+            assert_eq!((hits[0].start_ms, hits[0].end_ms), (1000, 3000));
+        }
+        let broken = pair.replace("\n\n", "\n\nbroken\n\n");
+        assert!(filter_transcript_cues(&parse_vtt_cues(&broken), "ocean spray").is_empty());
+        let city = pair.replace("ocean", "İstanbul");
+        assert_eq!(
+            matching_captions(&city, "İstanbul", 1024, false, 2).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn exact_spans_precede_unordered_hits_and_ignore_editor_notes() {
+        let raw = "00:00.000 --> 00:01.000\nspray ocean\n\nNOTE editor comment\n\n00:01.000 --> 00:02.000\nspray";
+        let hit = &matching_captions(raw, "ocean spray", 1024, false, 1)[0];
+        assert_eq!((hit.start_ms, hit.end_ms), (0, 2000));
+        let mut long = String::new();
+        for i in 0..MAX_TRANSCRIPT_CUES {
+            long.push_str(&format!("00:00.000 --> 00:01.000\nspray ocean {i}\n\n"));
+        }
+        long.push_str(raw);
+        let result = parse_vtt_cues_matching(&long, Some("ocean spray"));
+        assert_eq!(result.len(), MAX_TRANSCRIPT_CUES);
+        assert_eq!(result[0].end_ms, 2000);
+        let city = "00:00.000 --> 00:01.000\nİstanbul";
+        for (q, count) in [("stanbul", 0), ("İstanbul", 1)] {
+            assert_eq!(parse_vtt_cues_matching(city, Some(q)).len(), count);
+            assert_eq!(
+                filter_transcript_cues(&parse_vtt_cues(city), q).len(),
+                count
+            );
+        }
+    }
+
+    #[test]
     fn filters_long_transcripts_before_enforcing_cue_cap() {
         let mut vtt = String::from("WEBVTT\n\n");
         for i in 0..2_005u64 {
@@ -1120,6 +1434,8 @@ mod tests {
         let late_hits = parse_vtt_cues_matching(&vtt, Some("golden needle"));
         assert_eq!(late_hits.len(), 1);
         assert_eq!(late_hits[0].text, "final golden needle");
+        let split = parse_vtt_cues_matching(&vtt, Some("2003 final golden"));
+        assert_eq!((split[0].start_ms, split[0].end_ms), (4_006_000, 4_009_000));
     }
 
     #[test]

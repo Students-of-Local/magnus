@@ -12,8 +12,8 @@ use tokio::{
     time::{Instant, timeout_at},
 };
 
-const PIXELS: usize = 16 * 16 * 3;
-const FRAMES: usize = 1800;
+pub(super) const PIXELS: usize = 16 * 16 * 3;
+pub(super) const FRAMES: usize = 1800;
 
 /// Pass only an open, seekable local descriptor. No filename expansion, URL or playlist input.
 pub(super) async fn decode(
@@ -34,12 +34,29 @@ pub(super) async fn decode_window(
     deadline: Instant,
     shifted: bool,
 ) -> Option<(Vec<u8>, String)> {
+    decode_file(bin, path, None, args, bytes, deadline, shifted).await
+}
+
+pub(super) async fn decode_file(
+    bin: &str,
+    path: &Path,
+    source: Option<&File>,
+    args: &[&str],
+    bytes: usize,
+    deadline: Instant,
+    shifted: bool,
+) -> Option<(Vec<u8>, String)> {
     // Never interpret a renamed movie as an untimed photograph or vice versa.
     let formats = match super::kind(path)? {
         "image" => "png_pipe,jpeg_pipe,mjpeg,webp_pipe,gif",
         "video" => "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi",
         "audio" => "wav,mp3,flac,ogg,aac,mov,mp4,m4a,3gp,3g2,mj2",
         _ => return None,
+    };
+    // Focused video windows keep the source timeline across both passes.
+    let file = match source {
+        Some(input) => input.try_clone().ok()?,
+        None => File::open(path).ok()?,
     };
     let mut child = Command::new(bin)
         .env_remove("FFREPORT")
@@ -58,7 +75,8 @@ pub(super) async fn decode_window(
             formats,
         ])
         // A format change must not reset trim's decoded frame or sample counter.
-        .args(if shifted {
+        .args(source.map(|_| "-copyts"))
+        .args(if shifted || source.is_some() {
             &["-reinit_filter", "0"][..]
         } else {
             &[]
@@ -66,7 +84,7 @@ pub(super) async fn decode_window(
         .args(["-i", "fd:"])
         .args(args)
         .arg("pipe:1")
-        .stdin(File::open(path).ok()?)
+        .stdin(file)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
@@ -96,20 +114,47 @@ async fn frames(
     region: Option<Region>,
     until: Instant,
 ) -> Option<(Vec<u8>, Vec<i64>)> {
-    // Keep source PTS through trim. Convert before cropping to allow odd pixel
-    // boundaries on chroma-subsampled inputs. Downsample only the selected area.
+    decode_grids(bin, path, None, count, skip, region, until).await
+}
+
+pub(super) async fn grids(
+    bin: &str,
+    path: &Path,
+    source: Option<&File>,
+    count: usize,
+    skip: u32,
+    until: Instant,
+) -> Option<(Vec<u8>, Vec<i64>)> {
+    decode_grids(bin, path, source, count, skip, None, until).await
+}
+
+async fn decode_grids(
+    bin: &str,
+    path: &Path,
+    source: Option<&File>,
+    count: usize,
+    skip: u32,
+    region: Option<Region>,
+    until: Instant,
+) -> Option<(Vec<u8>, Vec<i64>)> {
+    // Trim first so variable-rate recordings keep their source timestamps.
     let mut filter = String::new();
     if skip != 0 {
         filter.push_str(&format!("trim=start_frame={skip},"));
     }
-    filter.push_str("format=rgb24,");
+    // Still matching uses packed RGB for exact odd crop boundaries. Model
+    // sampling keeps its fast path and scales before expanding HD frames.
+    if source.is_none() {
+        filter.push_str("format=rgb24,");
+    }
     if let Some(region) = region {
         filter.push_str(&region.filter());
     }
     filter.push_str("scale=16:16:flags=area,format=rgb24");
-    let (data, log) = decode_window(
+    let (data, log) = decode_file(
         bin,
         path,
+        source,
         &[
             "-map",
             "0:V:0",
