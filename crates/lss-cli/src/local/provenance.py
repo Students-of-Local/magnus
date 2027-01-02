@@ -290,6 +290,7 @@ WORKS = tuple("""Article NewsArticle BlogPosting SocialMediaPosting Book Creativ
 # Ambiguous suffixes like Terrace need a premise or a compass direction.
 STREET_SUFFIX = frozenset("st street rd road av ave avenue dr drive ln lane blvd boulevard ct court pkwy parkway hwy highway pl cir cres ter terr mews".split())
 ITALIAN_ROADS = frozenset("via viale piazza vicolo corso strada".split())
+FLOOR_ROADS = ITALIAN_ROADS.union("vico piazzale piazzetta contrada largo lungomare salita borgo passaggio".split())
 ROAD_TYPES = ITALIAN_ROADS.union("""strasse straße weg gasse platz rue calle rambla paseo alameda rua avenida travessa camino chemin quai
     улица ул бульвар бул б проспект просп пр переулок пер шоссе ш набережная наб площадь пл проезд проулок тракт аллея тупик линия""".split())
 NORDIC_ROADS = tuple("gatan gata vagen vag veien vei veg vegen vej gade gaden gate gaten".split())
@@ -426,17 +427,16 @@ def place_label(name):
     folded = DOTTED_CODE.sub(lambda m: m[0].replace(".", "").replace(" ", ""), folded.rstrip(" .,"))
     words = " ".join(re.findall(r"\w+", folded.casefold()))
     institution = r"(?:museo|palazzo|teatro|centro|archivio|ospedale|tempio|parco|acquario|cimitero|giardino|stadio|auditorium)"
-    civic = re.sub(rf"\b{institution} civico(?=[ ,’-]+(?:d|di|del|\w{{4,}})\b|$)", "istituto", folded.casefold())
+    civic = re.sub(rf"\b{institution} civico\b(?! (?:[a-z]{{1,2}}|[ivxlcdm]+) *(?:,|$))", "istituto", folded.casefold())
     if re.search(rf"\bciv(?:ic[oi])? (?!{institution}\b)\w+", " ".join(re.findall(r"\w+", civic))):
         return False
     floor = (r"(?:primo|secondo|terzo|quarto|quinto|sesto|settimo|ottavo|nono|\w*decimo|\w+esimo|(?:pen|terz)?ultimo|terra|terreno|"
-             r"rialzato|ammezzato|(?:sem)?interrato|superiore|inferiore|attico|mansardato|sottotetto|sotterraneo|mezzanino|intermedio|nobile|alto|basso|basamento|[a-z]{1,2}|[ivxlcdm]+)")
+             r"rialzato|ammezzato|(?:sem)?interrato|superiore|inferiore|attico|mansardato|sottotetto|sotterraneo|mezzanino|intermedio|nobile|alto|basso|basamento|accessorio|tecnico|commerciale|[a-z]{1,2}|[ivxlcdm]+)")
     # A geographic complement (Piano di Sorrento) can itself follow a preposition.
     complement = r"(?:di|del|della|dei|delle|degli|d) (?!(?:sopra|sotto|servizio|ingresso|accesso|mezzo)\b)\w"
     levels = re.sub(rf"\b(?:di|a|in|da|su|al) (?=piano {complement})", "", words)
-    if re.search(rf"\b(?:{floor} piano|piano (?!{complement}){floor})\b", levels):
-        return False
-    if words.partition(" ")[0] in ITALIAN_ROADS and re.search(rf",[^,]*\bpiano\b(?! {complement})", folded, re.I):
+    if (re.search(rf"\b(?:{floor} piano|piano (?!{complement}){floor})\b", levels) or
+            not FLOOR_ROADS.isdisjoint(words.split()) and re.search(rf"(?<!\bdel )\bpiano\b(?! {complement})", words)):
         return False
     # German prepositional street names often lack a road suffix. Keep the original for output.
     folded = re.sub(r"\b(\w{3,})[ -]+(?:am|im|an[ -]+der)[ -]+(main|rhein|oder|breisgau|neckar|bodensee|donau)\b",
