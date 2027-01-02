@@ -215,6 +215,55 @@ def test_message_unicode(folder):
                 assert db.read_bytes() == snapshot and call("search", "original")["hits"]
 
 
+def test_phone_neighbors(folder):
+    path = folder / "neighbors.txt"
+    path.write_text("+44 20 7946 0958/office\n+44 20 7946 0958/1234\n"
+                    "office/20 7946 0958\n+44 20 7946, 0958/office\n"
+                    "+44 20 7946 192.0.2.1:443\n+44 20 7946 [2001:db8::1]:443\n"
+                    "+44 20 7946 0958!desk\n+44 20 7946 0958?”\n"
+                    "+44 20 7946 0958x123\n+44 20 7946 0958ext.123\n", encoding="utf-8")
+    call("build", path)
+    for query, exact, possible in [("+44 20 7946", [4, 5, 6], [1, 2, 7, 8, 9, 10]),
+                                   ("+44 20 7946 0958", [1, 2, 7, 8], []),
+                                   ("7946 0958", [], [1, 2, 3, 7, 8])]:
+        result = call("search", "--literal", query, "--limit", "10")
+        assert sorted(h["line"] for h in result["hits"]) == exact, query
+        assert sorted(h["line"] for h in result["possible"]) == possible, query
+
+
+def test_scoped_addresses(folder):
+    path = folder / "scoped.txt"
+    for size in (1, 34, 36, 100, 410):
+        suffix = "db8::1%" + "z" * size
+        full = "2001:" + suffix
+        path.write_text(f"{full}\nsrc:{full}\n[{full}]:443\nsource:{suffix}\n")
+        call("build", path)
+        for query, lines in [(suffix, [4]), (full, [1, 2, 3]), ("2001:db8::1", [])]:
+            result = call("search", "--literal", query)
+            assert sorted(h["line"] for h in result["hits"]) == lines, query
+
+
+def test_skipped_unicode(folder):
+    notes, logs, chat = folder / "kept.md", folder / "rows.jsonl", folder / "conversations.json"
+    notes.write_text("original")
+    call("build", notes)
+    previous = db.read_bytes()
+    notes.write_text("replacement")
+    for bad in ("one\ud800two", "one\udffftwo"):
+        for record in (row(1, bad, visible=False), row(2, bad, role="tool"), row(3, "hidden", role=bad)):
+            logs.write_text(json.dumps(row(0, "valid")) + "\n" + json.dumps(record))
+            call("build", notes, logs, fail=True)
+            assert db.read_bytes() == previous and call("search", "original")["hits"]
+        nodes = {"a": node(None, "visible"), "b": node(None, bad, recipient="private")}
+        chat.write_text(json.dumps([{"id": "t", "current_node": "a", "mapping": nodes}]))
+        call("build", notes, chat, fail=True)
+        assert db.read_bytes() == previous
+    logs.write_text(json.dumps(row(1, "SENTINEL🙂", visible=False)) + "\n" +
+                    json.dumps(row(2, "SENTINEL🙂", role="tool")))
+    assert call("build", notes, logs) == {"indexed": 1, "skipped": 2}
+    assert b"SENTINEL" not in db.read_bytes() and call("search", "replacement")["hits"]
+
+
 def test_ambiguous_evidence(folder):
     path = folder / "ambiguous.txt"
     path.write_text("555-0100 555-0199\n+44 20 7946 0958\n555-0100, 555-0199\n"
@@ -322,6 +371,9 @@ with tempfile.TemporaryDirectory() as root:
     test_phone_context(folder)
     test_phone_edges(folder)
     test_message_unicode(folder)
+    test_phone_neighbors(folder)
+    test_scoped_addresses(folder)
+    test_skipped_unicode(folder)
     test_ambiguous_evidence(folder)
     second = folder / "sub" / notes.name
     second.parent.mkdir()

@@ -22,14 +22,28 @@ LIMIT = 64 * 1024 * 1024
 APP = 0x4C53534C
 
 
+def check_unicode(value):
+    # Validate decoded strings before filtering out any records or fields.
+    if isinstance(value, str):
+        require(not re.search(r"[\ud800-\udfff]", value))
+    elif isinstance(value, list):
+        for item in value:
+            check_unicode(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            check_unicode(key)
+            check_unicode(item)
+
+
 def unpack(raw):
-    return json.loads(raw, object_pairs_hook=evidence["unique"], parse_constant=evidence["invalid_constant"])
+    value = json.loads(raw, object_pairs_hook=evidence["unique"], parse_constant=evidence["invalid_constant"])
+    # The input is strict UTF-8. Only JSON escapes can introduce lone surrogates.
+    if "\\u" in raw:
+        check_unicode(value)
+    return value
 
 
 def redact_lines(text):
-    # Escaped lone surrogates survive JSON decoding. Reject them before
-    # printable filtering could join text on either side of invalid input.
-    require(not re.search(r"[\ud800-\udfff]", text))
     # The shared page redactor follows split labels and auth schemes and
     # preserves each form feed. Treat physical lines as pages for this pass.
     pages = re.sub(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]", "\f", text)
@@ -238,13 +252,17 @@ def adjacent_number(body, edge, step):
         size = 0
         while size < len(token) and phone_char(near_first[size]):
             size += 1
-        if not size or re.search(r"\w", near_first[size:]):
+        # Once the neighboring digits are present, annotations beyond
+        # those digits (including extension markers) cannot rule them out.
+        if not size:
             return False
         group = token[:size] if step > 0 else token[-size:]
         if address(group.rstrip(".")):
             return False
         if any(c.isdecimal() for c in group):
             return True
+        if size < len(token):
+            return False
     return False
 
 
@@ -264,9 +282,9 @@ def phone_context(body, start, end):
 
 def embedded_address(body, start, end):
     # Test complete candidate addresses, including labeled IPv6 with a dotted tail.
-    # An IPv6 literal with a dotted tail is at most 45 characters. Never
-    # manufacture a longer address from the final hex letters of a label.
-    for pos in range(max(0, end - 45), start):
+    # Bound only the address prefix. The matched suffix can include a long
+    # zone identifier that does not count toward the 45 address characters.
+    for pos in range(max(0, start - 45), start):
         if pos and (body[pos - 1].isalnum() or body[pos - 1] in "_@.+-"):
             continue
         if re.fullmatch(r"[a-fA-F0-9:.]+", body[pos:start]) and address(body[pos:end]):
