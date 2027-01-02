@@ -314,7 +314,7 @@ UNITS = frozenset("unit apartment apt suite ste flat room rm floor penthouse int
 APARTMENTS = frozenset("wohnung wohnungseinheit whg woning apartamento appartamento appartement appt piso apartman квартира кв depto dpto dto departamento apto app appart appto ap zi zimmer aptmt dept flatlet".split())
 NUMBERED_UNITS = APARTMENTS.union("дом д корпус корп строение стр владение вл подъезд офис помещение пом этаж литер литера участок уч".split())
 PREMISES = NUMBERED_UNITS.union("""building bldg bld block blk tower wing lot hangar house cabin lodge annex trailer cottage residence haus gebaude gebaeude bau
-    geb blok gebouw huis gebouwdeel batiment bat immeuble maison edificio edif palazzo palazzina fabbricato stabile scala casa bloco
+    geb blok gebouw huis gebouwdeel batiment bat immeuble maison edificio edif civ civico civici palazzo palazzina fabbricato stabile scala casa bloco
     bloque torre pavilhao predio hus byggnad bygg bygning talo dom budova bina hauser
     warehouse palace depot bloc wohnhaus bauteil blokki kat pavilion paviljon pavillon batiments immeubles hall halle atelier pabellon sala salle annexe paviljoen""".split())
 REGION = re.compile(r" (?:alabama|alaska|arizona|arkansas|california|colorado|connecticut|delaware|florida|georgia|hawaii|idaho|illinois|indiana|iowa|"
@@ -328,6 +328,7 @@ COUNTRY = re.compile(r" (?:u ?s(?: ?a)?|united states(?: of america)?|canada|eng
 LANDMARK = re.compile(r" (?:national volcanic monument|national monument|national park|state park|historic district)$")
 REGION_CODES = frozenset("""AL AK AZ AR CA CO CT DE DC FL GA HI ID IL IN IA KS KY LA ME MD MA MI MN MS MO MT NE NV NH NJ NM NY NC ND OH OK OR PA RI
     SC SD TN TX UT VT VA WA WV WI WY AB BC MB NB NL NS NT NU ON PE QC SK YT ACT NSW QLD SA TAS VIC""".split())
+DOTTED_CODE = re.compile(r"\b(?:" + "|".join(r"\. *".join(c) for c in sorted(REGION_CODES | {"US", "USA", "UK"}, key=len, reverse=True)) + r")\b", re.I)
 SAINT_PLACES = frozenset("""bay-louis bury-edmunds fort-james fort-john lake-clair lake-louis mont-michel mount-helens mt-helens port-joe port-lucie
     port-john cape-george fort-george""".split())
 SAINT_NAMES = frozenset("""albans andrews augustine catherine clair cloud david edmunds francis george helens james john joseph lawrence louis lucia
@@ -376,13 +377,12 @@ ADDRESS_WORDS = PREMISES | UNITS | NUMBERS | STREET_PREFIX | STREET_SUFFIX
 
 
 def address_prefix(landmark, words, area):
-    name = LANDMARK.sub("", landmark)
+    parts = (name := LANDMARK.sub("", landmark)).split()
     if (match := QUALIFIER.search(name)) and not any(map(HOUSE_NUMBER.fullmatch, name[:match.start()].split())):
-        if match[0] in {"federal way", "college place", "mountlake terrace"} and area[len(name.split()):] not in (["wa"], ["washington"]):
+        if match[0] in {"federal way", "college place", "mountlake terrace"} and area[len(parts):] not in (["wa"], ["washington"]):
             return len(words)
         prefix = name[:match.start()].split()
         return len(words) if prefix and prefix[-1] not in VENUES else len(prefix)
-    parts = name.split()
     for pos in range(max(0, len(parts) - 4), len(parts) - 1):
         tail = parts[pos:]
         if tail[-2] == "st" and len(tail) <= 3:
@@ -418,19 +418,19 @@ def place_label(name):
         if not (attached := c.isalpha()) and c not in " .,-'’":
             return False
     folded = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.category(c).startswith("M"))
-    folded = re.sub(r"^(?:four (?=seasons (?:hotel|resort)\b)|six (?=flags\b))", "", " ".join(folded.split()), flags=re.I)
+    folded = re.sub(r"^(?:the )?(?:four (?=seasons (?:hotel|resort)\b)|six (?=flags\b))", "", " ".join(folded.split()), flags=re.I)
     folded = re.sub(r"\b(?:vittorio emanuele ii|giovanni paolo ii|giovanni xxiii|pio xii|benedetto xvi|louis xiv|elizabeth ii)\b", "namesake", folded, flags=re.I)
     folded = re.sub(r"(?<=\w)['’]s\b", "", folded, flags=re.I)
-    folded = re.sub(r"\b([A-Z])\. *([A-Z])\b", lambda m: m[1] + m[2] if m[1] + m[2] in REGION_CODES else m[0], folded)
     if POSTAL.search(folded) or POSTAL.search(re.sub(r"[ .,'’-]+", " ", folded)):
         return False
+    folded = DOTTED_CODE.sub(lambda m: m[0].replace(".", "").replace(" ", ""), folded)
     # German prepositional street names often lack a road suffix. Keep the original for output.
     folded = re.sub(r"\b(\w{3,})[ -]+(?:am|im|an[ -]+der)[ -]+(main|rhein|oder|breisgau|neckar|bodensee|donau)\b",
                     lambda m: m[0] if m[1].casefold() in PREMISES or m[1].casefold() in DIRECTIONS or
                     folded[:m.start()].rsplit(",", 1)[-1].strip(" -").casefold() in PREMISES else m[1] + " " + m[2], folded, flags=re.I)
     folded = re.sub(r"\b(?:(?:unter|an|auf|in|vor|hinter|bei|neben)[ .,-]+de[mnr]|am|im|zum|zur)[ .,-]+(\w+)", r"\1strasse", folded, flags=re.I)
     if folded.partition(" ")[0].casefold() in ITALIAN_ROADS:
-        folded = re.sub(r", *(?:mi|fi|rm|ve|to|bo|ge|na|pa|ba|vr|tn|pd|bs|pi|si|lu|pr|mo|fe|pg|ts)(?:,? *ital(?:ia|y))?$", "", folded, flags=re.I)
+        folded = re.sub(r"(, *|, *[\w -]+ | (?:milano|milan|torino|firenze|bologna|venezia|napoli) )(?:mi|fi|rm|ve|to|bo|ge|na|pa|ba|vr|tn|pd|bs|pi|si|lu|pr|mo|fe|pg|ts)\.?(?:,? *ital(?:ia|y))?$", r"\1", folded, flags=re.I)
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
     flat = [t for part in components for t in part]
     directions, area = direction_context(flat)
@@ -459,7 +459,7 @@ def place_label(name):
             return False
         components = [flat]
         directions, area = direction_context(flat)
-    if re.fullmatch(r"apt(?: france)?|halle marktplatz|(?:royal albert hall kensington gardens|buckingham palace st james park)(?: london)?", " ".join(area)):
+    if re.fullmatch(r"apt(?: france)?|halle marktplatz|(?:the )?(?:(?:royal albert hall|kensington palace) kensington gardens|buckingham palace st james park)(?: london)?", " ".join(area)):
         return True
     candidates, borders, offset = [], set(), 0
     for tokens in components:
@@ -483,10 +483,10 @@ def place_label(name):
             borders.update(range(start - 1, offset + 1))
             directions.discard(start + count)
         candidates.append((start, start + count, tokens[:count], words[:count]))
-    nordic = any(t.lower().endswith(NORDIC_ROADS) for t in flat)
+    nordic = any(w.endswith(NORDIC_ROADS) for w in area)
     explicit_road = not STREET_PREFIX.isdisjoint(area) or any(w.endswith(ROAD_ENDINGS) for w in area)
     opera_sites = set(re.findall(r"\b(\w+) opera house\b", " ".join(area)))
-    dwelling = bool(re.search(r"(?:^|,) *[a-z]\.?(?=[ ,-]|$)|\b\w{3,}[ -]+[a-z]\b(?!['’.]\w)", folded, re.I))
+    dwelling = bool(re.search(r"(?<![\w'’])[a-z](?![\w'’])", folded, re.I))
     numbered = area[:-1] if len(area) >= 2 and area[-1].upper() in REGION_CODES and (len(components) >= 3 or area[0] not in ROAD_TYPES and not area[0].endswith(ROAD_ENDINGS)) else area
     dwelling |= explicit_road and any(re.fullmatch(r"(?=..+)(?!di$)m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})", w) for w in numbered)
     dwelling |= any(c not in REGION_CODES for c in re.findall(r"(?:^|, *)[A-Z][a-z]{2,} +([A-Z]{2,})(?= *, *\w)", folded))
