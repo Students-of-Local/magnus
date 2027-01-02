@@ -293,7 +293,7 @@ ROAD_TYPES = frozenset("""strasse straße weg gasse platz via viale piazza vicol
     улица ул бульвар бул б проспект просп пр переулок пер шоссе ш набережная наб площадь пл проезд проулок тракт аллея тупик линия""".split())
 NORDIC_ROADS = tuple("gatan gata vagen vag veien vei veg vegen vej gade gaden gate gaten".split())
 ROAD_ENDINGS = NORDIC_ROADS + tuple("strasse str weg gasse platz markt allee damm steig chaussee straat laan plein gracht steeg straatje kuja tie katu".split())
-STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """place way circle crescent terrace broadway loop close cl walk square sq row trail trl box plaza plz
+STREET_TERMS = STREET_SUFFIX.union(ROAD_TYPES, """end place way circle crescent terrace broadway loop close cl walk square sq row trail trl box plaza plz
     grove grv alley aly path pth route rte expressway expy turnpike tpke arcade arc gardens gdns point pt heights hts commons cmns park pk drv crt
     bypass byp crossing xing center centre ctr junction jct ridge rdg view vw pass bend bnd wharf quay esplanade mall manor mnr villas village vlg
     green grn garden gdn orchard orch parade pde motorway mwy fwy freeway spur cove cv trace trce landing lndg vista vis run knoll knl brook brk
@@ -354,7 +354,7 @@ HOUSE_NUMBER = re.compile(
     r"ноль|один|одна|дв[ае]|три|четыре|пять|шесть|семь|восемь|девять|десять|(?:один|две|три|четыр|пят|шест|сем|восем|девят)надцать|"
     r"двадцать|тридцать|сорок|(?:пять|шесть|семь|восемь)десят|девяносто|сто|двести|триста|четыреста|(?:пять|шесть|семь|восемь|девять)сот|"
     rf"null?|noll|nolla|(?=.)(?:{DE_LOW}?tausend)?(?:{DE_LOW}?hundert(?:und)?)?{DE_LOW}?|"
-    rf"(?=.)(?:mille|{IT}mila)?(?:{IT}?cento?)?(?:(?:venti?|trenta?|quaranta?|cinquanta?|sessanta?|settanta?|ottanta?|novanta?){IT}?|"
+    rf"(?=.)(?:mille|{IT}mila)?(?:{IT}?cento?)?(?:(?:vent(?:i|(?=uno|otto))|(?:trent|quarant|cinquant|sessant|settant|ottant|novant)(?:a|(?=uno|otto))){IT}?|"
     rf"{IT}|dieci|undici|dodici|tredici|quattordici|quindici|sedici|diciassette|diciotto|diciannove)?|"
     r"un[ae]?|septante|huitante|octante|nonante|deux|trois|quatre|cinq|six|sept|huit|neuf|dix|onze|douze|treize|seize|vingts?|trente|quarante|cinquante|soixante|"
     r"uma?|duas|dois|dos|tres|cuatro|quatro|cinco|seis|siete|sete|ocho|oito|nueve|diez|dez|once|doce|doze|trece|catorce|"
@@ -446,7 +446,7 @@ def place_label(name):
         if not count:
             return True
         if (locality[0] in GEOGRAPHY and count == len(tail) and len(components[0]) != 3 and
-                locality[-1] not in {"church", "city", "valley", "village", "town", "county", "district", "junction", "township", "park", "station"} or
+                locality[-1] not in STREET_FORMS and locality[-1] not in {"church", "city", "town", "county", "district", "junction", "township", "beach"} or
                 locality[count:count + 1] == ["st"] and locality[count - 1] not in {"downtown", "midtown", "uptown"}):
             return False
         flat = locality[:count]
@@ -479,10 +479,11 @@ def place_label(name):
             directions.discard(start + count)
         candidates.append((start, start + count, tokens[:count], words[:count]))
     nordic = any(t.lower().endswith(NORDIC_ROADS) for t in flat)
+    explicit_road = not STREET_PREFIX.isdisjoint(area) or any(w.endswith(ROAD_ENDINGS) for w in area)
     opera_sites = set(re.findall(r"\b(\w+) opera house\b", " ".join(area)))
     dwelling = bool(re.search(r"\b[a-z]{3,}[ -]+[a-z]\b(?!['’.]\w)", folded, re.I))
     dwelling |= any(c not in REGION_CODES for c in re.findall(r"(?:^|, *)[A-Z][a-z]{2,} +([A-Z]{2,})(?= *, *\w)", folded))
-    street, venue_road = not STANDALONE.isdisjoint(area), False
+    street, venue_road = not STANDALONE.isdisjoint(area), bool(borders and area and area[0] in DIRECTIONS and not STREET_FORMS.isdisjoint(area))
     for start, offset, tokens, words in candidates:
         if not UNITS.isdisjoint(words) or not NUMBERS.isdisjoint(words):
             return False
@@ -493,14 +494,17 @@ def place_label(name):
             if (word in {"fire", "et", "to", "og"} and not nordic or interior and word == "dos" and words[j - 1] in {"rua", "travessa", "avenida"}
                     or interior and word == "en" and j - 1 not in roads and j + 1 not in roads):
                 continue
-            dwelling |= word in PREMISES and not (word == "house" and j and words[j - 1] == "opera" and opera_sites)
+            if word in PREMISES and not (word == "house" and j and words[j - 1] == "opera" and opera_sites):
+                named = j >= 2 and words[0] in STREET_PREFIX and words[j - 1] in {"del", "della", "delle", "dei", "das", "da", "do", "dos", "la", "le", "de", "du", "des"}
+                dwelling |= not named or start + j + 1 < len(area) and len(area[start + j + 1]) <= 2
             if (number := HOUSE_NUMBER.fullmatch(word)) and (j == len(words) - 1 or not PREMISES.isdisjoint(area)
                     or start + j and words[j + 1] not in GEOGRAPHY and flat[start + j - 1].casefold() not in {"les", "los", "las", "le", "la", "el", "des"}):
                 return False
-            # Short number stems overlap names like Milan and Trevi. Require a code for two extra letters.
-            code = len(word) >= 6 or re.search("[a-d][a-d]$", word) or tokens[j][-2:].isupper() and tokens[j][:-2].islower()
+            # Short stems overlap ordinary names. Require road evidence or a case-independent unit code.
+            single = word[:-1] if explicit_road or len(word) > 4 else ""
+            double = word[:-2] if len(word) >= 6 or re.search(r"(?:[a-d]{2}|(.)\1|[b-df-hj-np-tv-z]{2})$", word) else ""
             dwelling |= bool(number) or word not in STREET_FORMS and word not in GEOGRAPHY and any(
-                stem in NUMBERS or HOUSE_NUMBER.fullmatch(stem) for stem in (word[:-1], word[:-2] if code else ""))
+                stem in NUMBERS or HOUSE_NUMBER.fullmatch(stem) for stem in (single, double))
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
         for i in roads:
             word, following = words[i], words[i + 1] if i + 1 < len(words) else ""
