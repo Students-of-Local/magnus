@@ -348,7 +348,6 @@ QUALIFIER = re.compile(r"\b(?:(?:north|south|east|west) (?:point|island|river|be
                        r"(?: park| gardens| bridge| reserve| preserve| waterfront)?|south lake tahoe|federal way|college place|mountlake terrace|"
                        r"lincoln center|grand island|^(?:circular quay|bennelong point|covent garden|tower bridge(?: london)?|lake district|lane county)|"
                        r"^(?:court house|road town|cottage (?:grove|lake|city)|flat (?:rock|top)|sault ste marie|ste (?:genevieve|anne)))$")
-# Match whole number words, including inflections and compound hundreds.
 DE = r"(?:ein|zwei|drei|vier|fue?nf|sechs|sieben|acht|neun)"
 DE_LOW = rf"(?:{DE}|eins|eine|elf|zwoe?lf|(?:{DE}|sech|sieb)?zehn|(?:{DE}und)?(?:zwanzig|dreissig|(?:vier|fue?nf|sech|sieb|acht|neun)zig))"
 IT = r"(?:uno|due|tre|quattro|cinque|sei|sette|otto|nove)"
@@ -421,23 +420,26 @@ def place_label(name):
     folded = re.sub(r"^(?:the )?(?:four (?=seasons (?:hotel|resort)\b)|six (?=flags\b))", "", " ".join(folded.split()), flags=re.I)
     folded = re.sub(r"\b(?:vittorio emanuele ii|giovanni paolo ii|giovanni xxiii|pio xii|benedetto xvi|louis xiv|elizabeth ii)\b", "namesake", folded, flags=re.I)
     folded = re.sub(r"(?<=\w)['’]s\b", "", folded, flags=re.I)
-    if POSTAL.search(folded) or POSTAL.search(re.sub(r"[ .,'’-]+", " ", folded)):
-        return False
+    postal = POSTAL.search(folded) or POSTAL.search(re.sub(r"[ .,'’-]+", " ", folded))
     folded = DOTTED_CODE.sub(lambda m: m[0].replace(".", "").replace(" ", ""), folded.rstrip(" .,"))
     institution = r"(?:museo|palazzo|teatro|centro|archivio|ospedale|tempio|parco|acquario|cimitero|giardino|stadio|auditorium)"
-    folded = re.sub(rf"\b{institution} civico\b(?![ .-]+(?!(?:di|da|de|la|le|lo|il|in|al) \w)(?:[a-z]{{1,2}}|[ivxlcdm]+)\b(?!['’]\w))", "istituto", folded, flags=re.I)
+    # A civic code and a named road can both follow the title with or without a comma.
+    if civic := re.match(rf"{institution} civico\b[ .,-]*", folded, re.I):
+        folded = folded[civic.end():] or "istituto"
+        if token := re.match(r"(?!(?:di|da|de|la|le|lo|il|in|al) \w)[a-z]+\b(?!['’]\w)", folded, re.I):
+            if ((code := token[0].casefold()) in "abcdefghijklmnopqrstuvwxyz" or re.fullmatch("[a-z]{1,2}|[ivxlcdm]+|[b-df-hj-np-tv-z]+", code)
+                    or token[0].isupper() and not name.isupper() and code not in ITALIAN_ROADS):
+                return False
     words = " ".join(re.findall(r"\w+", folded.casefold()))
-    if re.search(rf"\bciv(?:ic[oi])? (?!{institution}\b)\w+", words):
+    if postal or re.search(rf"\bciv(?:ic[oi])? (?!{institution}\b)\w+", words):
         return False
     floor = (r"(?:primo|secondo|terzo|quarto|quinto|sesto|settimo|ottavo|nono|\w*decimo|\w+esimo|(?:pen|terz)?ultimo|terra|terreno|"
              r"rialzato|ammezzato|(?:sem)?interrato|superiore|inferiore|attico|mansardato|sottotetto|sotterraneo|mezzanino|intermedio|nobile|alto|basso|basamento|accessorio|tecnico|commerciale|[a-z]{1,2}|[ivxlcdm]+)")
-    # A geographic complement (Piano di Sorrento) can itself follow a preposition.
     complement = r"(?:di|del|della|dei|delle|degli|d) (?!(?:sopra|sotto|servizio|ingresso|accesso|mezzo|copertura|calpestio|sbarco|uscita|parcheggio)\b)\w"
     levels = re.sub(rf"\b(?:di|a|in|da|su|al|alto|basso) (?=piano {complement})", "", words)
     if (re.search(rf"\b(?:{floor} piano|piano (?!{complement}){floor})\b", levels) or
             not ITALIAN_ROADS.isdisjoint(words.split()) and re.search(rf"(?<!\bdel )\bpiano\b(?! {complement})", words)):
         return False
-    # German prepositional street names often lack a road suffix. Keep the original for output.
     folded = re.sub(r"\b(\w{3,})[ -]+(?:am|im|an[ -]+der)[ -]+(main|rhein|oder|breisgau|neckar|bodensee|donau)\b",
                     lambda m: m[0] if m[1].casefold() in PREMISES or m[1].casefold() in DIRECTIONS or
                     folded[:m.start()].rsplit(",", 1)[-1].strip(" -").casefold() in PREMISES else m[1] + " " + m[2], folded, flags=re.I)
@@ -449,7 +451,6 @@ def place_label(name):
     directions, area = direction_context(flat)
     if not APARTMENTS.isdisjoint(area):
         return len(flat) == 1 or (list(map(len, components)) == [1, 1] and area[0] in APARTMENTS and flat[1].casefold() in {"berlin", "paris", "madrid", "roma", "lisboa", "amsterdam", "москва"})
-    # A named Дом can introduce an institution. Short codes and additional unit markers cannot.
     if not NUMBERED_UNITS.isdisjoint(area) and (not NUMBERED_UNITS.isdisjoint(area[1:]) or any(map(HOUSE_NUMBER.fullmatch, area))
             or not re.fullmatch(r"дом [а-я]{4,}(?: [а-я]{3,})*", " ".join(area))):
         return False
