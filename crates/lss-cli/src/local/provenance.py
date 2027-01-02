@@ -440,12 +440,13 @@ def place_label(name):
         region = tail and tail[-1].upper() in REGION_CODES and (tail[-1] not in DIRECTIONS or tail[-3:-1] == ["grand", "island"] or tail[-2:-1] == ["city"])
         locality = tail[:-1] if region else REGION.sub("", " ".join(tail)).split()
         count = address_prefix(" ".join(locality), locality, tail)
-        if tail[-1:] == ["ct"] and count == len(locality) and not any(" ".join(locality[-n:]) in CT_LOCALITIES for n in (1, 2)):
+        if locality and locality[-1] in DIRECTIONS or tail[-1:] == ["ct"] and count == len(locality) and not any(" ".join(locality[-n:]) in CT_LOCALITIES for n in (1, 2)):
             return False
         # Remove the landmark and recognized locality only. Check the remainder like any other label.
         if not count:
             return True
-        if (locality[0] in GEOGRAPHY and count == len(tail) and len(components[0]) != 3 or
+        if (locality[0] in GEOGRAPHY and count == len(tail) and len(components[0]) != 3 and
+                locality[-1] not in {"church", "city", "valley", "village", "town", "county", "district", "junction", "township", "park", "station"} or
                 locality[count:count + 1] == ["st"] and locality[count - 1] not in {"downtown", "midtown", "uptown"}):
             return False
         flat = locality[:count]
@@ -496,8 +497,10 @@ def place_label(name):
             if (number := HOUSE_NUMBER.fullmatch(word)) and (j == len(words) - 1 or not PREMISES.isdisjoint(area)
                     or start + j and words[j + 1] not in GEOGRAPHY and flat[start + j - 1].casefold() not in {"les", "los", "las", "le", "la", "el", "des"}):
                 return False
+            # Short number stems overlap names like Milan and Trevi. Require a code for two extra letters.
+            code = len(word) >= 6 or re.search("[a-d][a-d]$", word) or tokens[j][-2:].isupper() and tokens[j][:-2].islower()
             dwelling |= bool(number) or word not in STREET_FORMS and word not in GEOGRAPHY and any(
-                len(stem) >= 3 and (stem in NUMBERS or HOUSE_NUMBER.fullmatch(stem)) for stem in (word[:-1], word[:-2]))
+                stem in NUMBERS or HOUSE_NUMBER.fullmatch(stem) for stem in (word[:-1], word[:-2] if code else ""))
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
         for i in roads:
             word, following = words[i], words[i + 1] if i + 1 < len(words) else ""
