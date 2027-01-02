@@ -1,4 +1,4 @@
-use super::{Hit, checked_kind, invalid};
+use super::{Hit, Region, checked_kind, invalid};
 use crate::error::Result;
 use std::{
     fs::File,
@@ -111,9 +111,10 @@ async fn frames(
     path: &Path,
     count: usize,
     skip: u32,
+    region: Option<Region>,
     until: Instant,
 ) -> Option<(Vec<u8>, Vec<i64>)> {
-    grids(bin, path, None, count, skip, until).await
+    decode_grids(bin, path, None, count, skip, region, until).await
 }
 
 pub(super) async fn grids(
@@ -124,19 +125,32 @@ pub(super) async fn grids(
     skip: u32,
     until: Instant,
 ) -> Option<(Vec<u8>, Vec<i64>)> {
-    let scale = if source.is_some() {
-        // Downsample before expanding HD frames to packed RGB. The reference
-        // matcher below keeps its original color conversion for stills.
-        "scale=16:16:flags=area,format=rgb24"
-    } else {
-        "format=rgb24,scale=16:16:flags=area,format=rgb24"
-    };
-    // trim keeps the original PTS, including gaps in variable-rate recordings.
-    let filter = if skip == 0 {
-        scale.into()
-    } else {
-        format!("trim=start_frame={skip},{scale}")
-    };
+    decode_grids(bin, path, source, count, skip, None, until).await
+}
+
+async fn decode_grids(
+    bin: &str,
+    path: &Path,
+    source: Option<&File>,
+    count: usize,
+    skip: u32,
+    region: Option<Region>,
+    until: Instant,
+) -> Option<(Vec<u8>, Vec<i64>)> {
+    // Trim first so variable-rate recordings keep their source timestamps.
+    let mut filter = String::new();
+    if skip != 0 {
+        filter.push_str(&format!("trim=start_frame={skip},"));
+    }
+    // Still matching uses packed RGB for exact odd crop boundaries. Model
+    // sampling keeps its fast path and scales before expanding HD frames.
+    if source.is_none() {
+        filter.push_str("format=rgb24,");
+    }
+    if let Some(region) = region {
+        filter.push_str(&region.filter());
+    }
+    filter.push_str("scale=16:16:flags=area,format=rgb24");
     let (data, log) = decode_file(
         bin,
         path,
@@ -211,6 +225,18 @@ pub async fn similar_from(
     bin: &str,
     start: Option<Start>,
 ) -> Result<(Vec<Hit>, Vec<String>)> {
+    similar_in(query, paths, limit, bin, start, None).await
+}
+
+/// The reference already contains the desired crop. Only crop candidate images.
+pub async fn similar_in(
+    query: &Path,
+    paths: &[PathBuf],
+    limit: usize,
+    bin: &str,
+    start: Option<Start>,
+    region: Option<Region>,
+) -> Result<(Vec<Hit>, Vec<String>)> {
     if !(1..=64).contains(&paths.len())
         || !(1..=25).contains(&limit)
         || checked_kind(query)? == "video"
@@ -223,6 +249,11 @@ pub async fn similar_from(
         .iter()
         .map(|p| checked_kind(p))
         .collect::<Result<Vec<_>>>()?;
+    if region.is_some() && (super::kind(query) != Some("image") || kinds.contains(&"audio")) {
+        return Err(invalid(
+            "--region expects a still reference and image or video candidates",
+        ));
+    }
     let until = Instant::now() + Duration::from_secs(12);
     let skip = match (super::kind(query), start) {
         (_, Some(Start::Frame(n) | Start::Millisecond(n))) if n > i32::MAX as u32 => {
@@ -240,7 +271,7 @@ pub async fn similar_from(
         (_, Some(Start::Frame(n))) => n,
         (_, None) => 0,
     };
-    let (reference, _) = frames(bin, query, 1, 0, until).await.ok_or_else(|| {
+    let (reference, _) = frames(bin, query, 1, 0, None, until).await.ok_or_else(|| {
         invalid(
             "cannot decode reference. Check the file and ffmpeg with fd and stats_mux_pre support",
         )
@@ -266,8 +297,15 @@ pub async fn similar_from(
             warnings.push(format!("Input {i} is not a video"));
             continue;
         }
-        let Some((data, pts)) =
-            frames(bin, path, if video { FRAMES + 1 } else { 1 }, skip, until).await
+        let Some((data, pts)) = frames(
+            bin,
+            path,
+            if video { FRAMES + 1 } else { 1 },
+            skip,
+            region,
+            until,
+        )
+        .await
         else {
             warnings.push(format!("Input {i} could not be decoded within budget"));
             continue;
@@ -287,6 +325,7 @@ pub async fn similar_from(
         }
         if best >= 0.94 {
             hits.push(Hit {
+                region,
                 similarity: Some(best),
                 frame: video.then_some(skip as usize + index),
                 pts_us: video.then_some(pts[index]),
@@ -297,4 +336,132 @@ pub async fn similar_from(
     hits.sort_by(|a, b| b.similarity.partial_cmp(&a.similarity).unwrap());
     hits.truncate(limit);
     Ok((hits, warnings))
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn crop_matches_the_candidate_only_and_preserves_variable_timing() {
+    use std::process::Command;
+    let dir = tempfile::tempdir().unwrap();
+    let ff = || {
+        let mut cmd = Command::new("ffmpeg");
+        cmd.current_dir(dir.path())
+            .env_remove("FFREPORT")
+            .args(["-nostdin", "-v", "error"]);
+        cmd
+    };
+    // The optional media backend needs a recent ffmpeg with fd input.
+    if !ff().arg("-protocols").output().is_ok_and(|out| {
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .any(|s| s.trim() == "fd")
+    }) {
+        eprintln!("region fixture needs ffmpeg with fd input");
+        return;
+    }
+    let make = |args: &str| {
+        assert!(
+            ff().args(args.split_whitespace())
+                .status()
+                .unwrap()
+                .success()
+        )
+    };
+    make(
+        r"-f lavfi -i color=black:s=96x64:r=10:d=1 -f lavfi -i anullsrc=d=2
+           -vf drawbox=48:16:24:32:yellow:fill:enable=eq(n\,7),drawbox=72:16:24:32:cyan:fill:enable=eq(n\,7),setpts=PTS+3+5*gte(N\,7)
+           -fps_mode passthrough -output_ts_offset 4 -c:v ffv1 cut.mkv",
+    );
+    make(r"-i cut.mkv -vf select=eq(n\,7) -frames:v 1 still.png");
+    make("-i still.png -vf crop=48:32:48:16 crop.png");
+    let crop = dir.path().join("crop.png");
+    let paths = ["cut.mkv", "still.png"].map(|s| dir.path().join(s));
+    let region = Some("0.5,0.25,0.5,0.5".parse().unwrap());
+    let search = |start, area| similar_in(&crop, &paths, 2, "ffmpeg", start, area);
+    let (whole, warnings) = search(None, None).await.unwrap();
+    assert!(whole.is_empty() && warnings.is_empty());
+    assert!(search(Some(Start::Millisecond(0)), region).await.is_err());
+    let sound = dir.path().join("sound.wav");
+    std::fs::write(&sound, []).unwrap();
+    let err = similar_in(&sound, &paths, 2, "ffmpeg", None, region)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("--region expects"));
+    let (wrong, warnings) = search(None, Some("0,0,0.5,0.5".parse().unwrap()))
+        .await
+        .unwrap();
+    assert!(wrong.is_empty() && warnings.is_empty(), "{warnings:?}");
+    let (hits, warnings) = search(None, region).await.unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|hit| hit.region.is_some()));
+    let (window, _) = search(Some(Start::Frame(6)), region).await.unwrap();
+    assert_eq!(window.len(), 1);
+    // Audio starts at 4s, video at 4.3s. A gap adds 0.5s before frame 7.
+    assert_eq!(
+        (window[0].frame, window[0].pts_us),
+        (Some(7), Some(1_500_000))
+    );
+    // An implementation that silently ignores the start would still find frame 7 above.
+    let (later, warnings) = similar_in(
+        &crop,
+        &paths[..1],
+        1,
+        "ffmpeg",
+        Some(Start::Frame(8)),
+        region,
+    )
+    .await
+    .unwrap();
+    assert!(later.is_empty() && warnings.is_empty(), "{warnings:?}");
+
+    // Exact decimal boundaries must exclude both neighboring rows and columns.
+    let image = |name: &str, filter: &str| {
+        make(&format!("-f lavfi -i {filter} -frames:v 1 {name}"));
+        dir.path().join(name)
+    };
+    let reference = image("white.png", "color=white:s=16x16,format=rgb24");
+    for (name, filter, area) in [
+        (
+            "end.png",
+            "color=black:s=10x10,format=rgb24,drawbox=1:1:2:2:white:fill",
+            "0.1,0.1,0.2,0.2",
+        ),
+        (
+            "start.png",
+            "color=black:s=100x100,format=rgb24,drawbox=29:29:2:2:white:fill",
+            "0.29,0.29,0.02,0.02",
+        ),
+        (
+            "precise.png",
+            "color=black:s=100x100,format=rgb24,drawbox=13:6:1:1:white:fill",
+            "0.13333333333333333,0.06999999999999999,0.00666666666666667,0.00000000000000001",
+        ),
+        (
+            "crossing.png",
+            "color=black:s=100x100,format=rgb24,drawbox=49:49:2:2:white:fill",
+            "0.499999999999999999,0.499999999999999999,2e-18,2e-18",
+        ),
+        (
+            "partial.png",
+            "color=black:s=100x100,format=rgb24,drawbox=1:1:1:1:white:fill",
+            "0.019,0.019,0.0005,0.0005",
+        ),
+    ] {
+        let candidate = image(name, filter);
+        let (hits, warnings) = similar_in(
+            &reference,
+            &[candidate],
+            1,
+            "ffmpeg",
+            None,
+            Some(area.parse().unwrap()),
+        )
+        .await
+        .unwrap();
+        assert!(warnings.is_empty(), "{area}: {warnings:?}");
+        assert_eq!(hits.len(), 1, "{area}");
+        assert_eq!(hits[0].similarity, Some(1.0), "{area}");
+    }
 }
