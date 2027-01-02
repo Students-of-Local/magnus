@@ -1,3 +1,4 @@
+pub(super) mod identifiers;
 use reqwest::Client;
 use scraper::{Html, Selector};
 use serde_json::Value;
@@ -91,13 +92,10 @@ pub fn parse_loc_json(val: &Value, limit: usize) -> Vec<SearchHit> {
     hits
 }
 
-/// OpenAlex scholarly paper & open-access textbook search (250M+ works, zero API key required).
-pub async fn search_openalex(
-    client: &Client,
-    query: &str,
-    limit: usize,
-    books_only: bool,
-) -> Result<Vec<SearchHit>> {
+fn alex_request(query: &str, limit: usize, books_only: bool) -> (String, Option<String>) {
+    if !books_only && let Some(id) = identifiers::doi(query) {
+        return (identifiers::paper_url(&id), Some(id));
+    }
     let mut url = format!(
         "https://api.openalex.org/works?search={}&per-page={}",
         urlencoding_component(query),
@@ -106,8 +104,30 @@ pub async fn search_openalex(
     if books_only {
         url.push_str("&filter=type:book,is_oa:true");
     }
-    let resp = client
-        .get(&url)
+    (url, None)
+}
+
+/// OpenAlex scholarly paper & open-access textbook search (250M+ works, zero API key required).
+pub async fn search_openalex(
+    client: &Client,
+    query: &str,
+    limit: usize,
+    books_only: bool,
+) -> Result<Vec<SearchHit>> {
+    fetch_openalex(query, limit, books_only, |url| client.get(url)).await
+}
+
+async fn fetch_openalex(
+    query: &str,
+    limit: usize,
+    books_only: bool,
+    get: impl Fn(&str) -> reqwest::RequestBuilder,
+) -> Result<Vec<SearchHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (url, exact) = alex_request(query, limit, books_only);
+    let resp = get(&url)
         .header("Accept", "application/json")
         .header(
             "User-Agent",
@@ -129,7 +149,70 @@ pub async fn search_openalex(
         source_name: "openalex".to_string(),
         message: e.to_string(),
     })?;
+    if let Some(id) = exact {
+        return Ok(identifiers::paper(val, &id, limit));
+    }
     Ok(parse_openalex_json(&val, limit, books_only))
+}
+
+fn work_link(value: &Value) -> Option<String> {
+    let raw = value.as_str()?;
+    if raw.len() > 4096 || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let url = crate::security::validate_url_syntax(raw, false).ok()?;
+    Some(url.into())
+}
+
+fn file_key(link: &str) -> &str {
+    link.split_once('#').map_or(link, |(base, _)| base)
+}
+
+// A provider PDF field can be an extensionless repository endpoint.
+// Ordinary OA links, on the other hand, often lead to landing pages.
+fn open_copies(work: &Value) -> (Vec<String>, Option<String>) {
+    let oa = &work["open_access"];
+    if oa["is_oa"] == false || oa["oa_status"] == "closed" {
+        return (vec![], None);
+    }
+    let best = &work["best_oa_location"];
+    let others = std::iter::once(&work["primary_location"])
+        .chain(work["locations"].as_array().into_iter().flatten());
+    let denied: std::collections::HashSet<_> = std::iter::once(best)
+        .chain(others.clone())
+        .filter(|loc| loc["is_oa"] == false)
+        .flat_map(|loc| [&loc["pdf_url"], &loc["landing_page_url"]])
+        .filter_map(work_link)
+        .map(|link| file_key(&link).to_owned())
+        .collect();
+    let allowed = |link: &String| !denied.contains(file_key(link));
+    let mut pdfs = Vec::<String>::new();
+    let mut landing = None;
+    let locations = std::iter::once(best)
+        .filter(|loc| loc["is_oa"].is_null() || loc["is_oa"] == true)
+        .chain(others.filter(|loc| loc["is_oa"] == true));
+    for loc in locations {
+        if let Some(pdf) = work_link(&loc["pdf_url"]).filter(allowed)
+            && !pdfs.iter().any(|prev| file_key(prev) == file_key(&pdf))
+        {
+            pdfs.push(pdf);
+            if pdfs.len() == 4 {
+                break;
+            }
+        }
+        landing = landing.or_else(|| work_link(&loc["landing_page_url"]).filter(allowed));
+    }
+    if let Some(link) = work_link(&oa["oa_url"]).filter(allowed) {
+        if url::Url::parse(&link).is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".pdf"))
+        {
+            if pdfs.len() < 4 && !pdfs.iter().any(|prev| file_key(prev) == file_key(&link)) {
+                pdfs.push(link);
+            }
+        } else {
+            landing = Some(link);
+        }
+    }
+    (pdfs, landing)
 }
 
 pub fn parse_openalex_json(val: &Value, limit: usize, books_only: bool) -> Vec<SearchHit> {
@@ -137,28 +220,30 @@ pub fn parse_openalex_json(val: &Value, limit: usize, books_only: bool) -> Vec<S
     let Some(results) = val.get("results").and_then(|v| v.as_array()) else {
         return hits;
     };
-    for item in results.iter().take(limit) {
-        let title = item
-            .get("display_name")
-            .or_else(|| item.get("title"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if title.is_empty() {
-            continue;
+    for item in results {
+        if hits.len() >= limit {
+            break;
         }
-        let oa_pdf = item
-            .pointer("/best_oa_location/pdf_url")
-            .or_else(|| item.pointer("/open_access/oa_url"))
-            .and_then(|v| v.as_str())
-            .map(String::from);
-        let url = oa_pdf
-            .clone()
-            .or_else(|| item.get("doi").and_then(|v| v.as_str()).map(String::from))
-            .or_else(|| item.get("id").and_then(|v| v.as_str()).map(String::from))
-            .unwrap_or_default();
-        if url.is_empty() {
+        let Some(title) = [&item["display_name"], &item["title"]]
+            .into_iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .find(|s| !s.is_empty())
+        else {
             continue;
-        }
+        };
+        let (pdfs, landing) = open_copies(item);
+        let doi = work_link(&item["doi"]);
+        let id = work_link(&item["id"]);
+        let Some(url) = pdfs
+            .first()
+            .or(landing.as_ref())
+            .or(doi.as_ref())
+            .or(id.as_ref())
+            .cloned()
+        else {
+            continue;
+        };
 
         let abstract_text = item
             .get("abstract_inverted_index")
@@ -182,11 +267,22 @@ pub fn parse_openalex_json(val: &Value, limit: usize, books_only: bool) -> Vec<S
 
         let mut meta = BTreeMap::new();
         meta.insert("cited_by_count".to_string(), Value::from(citations));
-        if let Some(pdf) = oa_pdf {
-            meta.insert("oa_pdf_url".to_string(), Value::from(pdf));
+        if let Some(pdf) = pdfs.first() {
+            meta.insert("oa_pdf_url".into(), Value::from(pdf.as_str()));
+            meta.insert("pdf_url".into(), Value::from(pdf.as_str()));
+            meta.insert("file_formats".into(), serde_json::json!(["pdf"]));
+            if pdfs.len() > 1 {
+                meta.insert("alternative_pdf_urls".into(), serde_json::json!(&pdfs[1..]));
+            }
         }
-        if let Some(doi) = item.get("doi").and_then(|v| v.as_str()) {
-            meta.insert("doi".to_string(), Value::from(doi));
+        for (key, link) in [
+            ("doi", doi),
+            ("openalex_id", id),
+            ("oa_landing_url", landing),
+        ] {
+            if let Some(link) = link {
+                meta.insert(key.into(), Value::from(link));
+            }
         }
         let snippet = if abstract_text.is_empty() {
             format!("OpenAlex scholarly work (citations: {citations})")
@@ -636,19 +732,39 @@ async fn fetch_librivox_endpoint(
     Ok(hits)
 }
 
+fn library_request(query: &str, limit: usize) -> (String, Option<String>) {
+    let exact = identifiers::book(query);
+    let url = if let Some(id) = &exact {
+        format!("https://openlibrary.org/isbn/{id}.json")
+    } else {
+        format!(
+            "https://openlibrary.org/search.json?q={}&limit={}",
+            urlencoding_component(query),
+            limit.clamp(1, 25)
+        )
+    };
+    (url, exact)
+}
+
 /// Open Library catalog search (books, textbooks, ISBNs, Internet Archive readable editions).
 pub async fn search_openlibrary(
     client: &Client,
     query: &str,
     limit: usize,
 ) -> Result<Vec<SearchHit>> {
-    let url = format!(
-        "https://openlibrary.org/search.json?q={}&limit={}",
-        urlencoding_component(query),
-        limit.clamp(1, 25)
-    );
-    let resp = client
-        .get(&url)
+    fetch_openlibrary(query, limit, |url| client.get(url)).await
+}
+
+async fn fetch_openlibrary(
+    query: &str,
+    limit: usize,
+    get: impl Fn(&str) -> reqwest::RequestBuilder,
+) -> Result<Vec<SearchHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let (url, exact) = library_request(query, limit);
+    let resp = get(&url)
         .header("Accept", "application/json")
         .send()
         .await
@@ -656,6 +772,9 @@ pub async fn search_openlibrary(
             provider: "openlibrary".to_string(),
             message: e.to_string(),
         })?;
+    if exact.is_some() && resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(vec![]);
+    }
     if !resp.status().is_success() {
         return Err(LssError::Upstream {
             provider: "openlibrary".to_string(),
@@ -666,6 +785,9 @@ pub async fn search_openlibrary(
         source_name: "openlibrary".to_string(),
         message: e.to_string(),
     })?;
+    if let Some(id) = exact {
+        return Ok(identifiers::edition(&val, &id, limit));
+    }
     let mut hits = Vec::new();
     if let Some(docs) = val.get("docs").and_then(|v| v.as_array()) {
         for doc in docs.iter().take(limit) {
@@ -1104,6 +1226,266 @@ fn first_string(v: Option<&Value>) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn catalog_http_routes_redirects_and_errors() {
+        use axum::{
+            Json, Router,
+            http::{Method, StatusCode, Uri},
+            response::IntoResponse,
+        };
+        use std::sync::{Arc, Mutex};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let captured = Arc::clone(&requests);
+        let app = Router::new().fallback(move |method: Method, uri: Uri| {
+            let captured = Arc::clone(&captured);
+            async move {
+                assert_eq!(method, Method::GET);
+                captured.lock().unwrap().push(uri.path_and_query().unwrap().to_string());
+                match uri.path() {
+                    "/openlibrary.org/isbn/9780804429573.json" =>
+                        axum::response::Redirect::temporary("/openlibrary.org/books/OL7M.json").into_response(),
+                    "/openlibrary.org/books/OL7M.json" =>
+                        Json(json!({"key":"/books/OL7M","title":"Atlas","isbn_10":["080442957X"]})).into_response(),
+                    "/openlibrary.org/isbn/9790306406156.json" =>
+                        StatusCode::TOO_MANY_REQUESTS.into_response(),
+                    "/openlibrary.org/search.json" if uri.query() == Some("q=missing&limit=7") =>
+                        StatusCode::NOT_FOUND.into_response(),
+                    "/api.openalex.org/works" if uri.query().unwrap_or("").contains("outage") =>
+                        StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    "/openlibrary.org/isbn/9780306406157.json" => StatusCode::NOT_FOUND.into_response(),
+                    "/openlibrary.org/search.json" => Json(json!({"docs":[{"key":"/works/OL7W","title":"Optics"}]})).into_response(),
+                    "/api.openalex.org/works" if uri.query().unwrap_or("").contains("unrelated") =>
+                        Json(json!({"results":[{"title":"Other work","doi":"https://doi.org/10.1000/other"}]})).into_response(),
+                    "/api.openalex.org/works" if uri.query().unwrap_or("").contains("atlas") =>
+                        Json(json!({"results":[{"title":"Atlas","doi":"https://doi.org/10.1000/ATLAS","best_oa_location":{"pdf_url":""}}]})).into_response(),
+                    "/api.openalex.org/works" => Json(json!({"results":[]})).into_response(),
+                    _ => StatusCode::BAD_REQUEST.into_response(),
+                }
+            }
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        // Use the shared redirect policy with a loopback-only proxy so
+        // inherited proxy settings cannot send fixture requests elsewhere.
+        let net = crate::config::NetworkConfig {
+            allow_private_urls: true,
+            timeout_secs: 5,
+            ..Default::default()
+        };
+        let client = crate::http::build_client(&net, Some(&format!("http://{addr}"))).unwrap();
+        let get = |url: &str| {
+            client.get(format!(
+                "http://{addr}/{}",
+                url.strip_prefix("https://").unwrap()
+            ))
+        };
+        let take = || std::mem::take(&mut *requests.lock().unwrap());
+
+        let hits = fetch_openlibrary("080442957X", 7, get).await.unwrap();
+        assert_eq!(hits[0].meta["isbn"], "9780804429573");
+        assert_eq!(hits[0].url, "https://openlibrary.org/books/OL7M");
+        assert_eq!(
+            take(),
+            [
+                "/openlibrary.org/isbn/9780804429573.json",
+                "/openlibrary.org/books/OL7M.json"
+            ]
+        );
+
+        for (query, status, path) in [
+            (
+                "9790306406156",
+                "429",
+                "/openlibrary.org/isbn/9790306406156.json",
+            ),
+            (
+                "missing",
+                "404",
+                "/openlibrary.org/search.json?q=missing&limit=7",
+            ),
+        ] {
+            assert!(matches!(fetch_openlibrary(query, 7, get).await,
+                Err(LssError::Upstream { provider, message }) if provider == "openlibrary" && message.starts_with(&format!("HTTP {status}"))));
+            assert_eq!(take(), [path]);
+        }
+        assert!(
+            matches!(fetch_openalex("10.1000/outage", 7, false, get).await,
+            Err(LssError::Upstream { provider, message }) if provider == "openalex" && message.starts_with("HTTP 503"))
+        );
+        assert_eq!(
+            take(),
+            ["/api.openalex.org/works?filter=doi:10.1000%2Foutage&per-page=1"]
+        );
+
+        assert!(
+            fetch_openlibrary("ISBN: 0-306-40615-2", 7, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(take(), ["/openlibrary.org/isbn/9780306406157.json"]);
+        assert_eq!(
+            fetch_openlibrary("optics", 7, get).await.unwrap()[0].title,
+            "Optics"
+        );
+        assert_eq!(take(), ["/openlibrary.org/search.json?q=optics&limit=7"]);
+
+        assert!(
+            fetch_openalex("doi:10.1000/miss", 7, false, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            take(),
+            ["/api.openalex.org/works?filter=doi:10.1000%2Fmiss&per-page=1"]
+        );
+        let unrelated = fetch_openalex("doi:10.1000/unrelated", 7, false, get)
+            .await
+            .unwrap();
+        assert!(unrelated.is_empty());
+        assert_eq!(
+            take(),
+            ["/api.openalex.org/works?filter=doi:10.1000%2Funrelated&per-page=1"]
+        );
+        let hits = fetch_openalex("doi:10.1000/atlas", 7, false, get)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].meta["doi"], "https://doi.org/10.1000/atlas");
+        assert_eq!(hits[0].url, "https://doi.org/10.1000/atlas");
+        assert_eq!(
+            take(),
+            ["/api.openalex.org/works?filter=doi:10.1000%2Fatlas&per-page=1"]
+        );
+        assert!(
+            fetch_openalex("optics", 7, false, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(take(), ["/api.openalex.org/works?search=optics&per-page=7"]);
+        assert!(
+            fetch_openalex("10.1000/miss", 7, true, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            take(),
+            [
+                "/api.openalex.org/works?search=10.1000%2Fmiss&per-page=7&filter=type:book,is_oa:true"
+            ]
+        );
+
+        // A zero result budget must also mean zero catalog requests.
+        assert!(
+            fetch_openalex("10.1000/atlas", 0, false, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            fetch_openlibrary("080442957X", 0, get)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(take().is_empty());
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
+    }
+
+    #[test]
+    fn openalex_file_links_survive_empty_and_conflicting_locations() {
+        let works = json!({"results":[
+            {"title":"bad","doi":"http://localhost/private"},
+            {"title":"Atlas","doi":"https://doi.org/10.1000/atlas","id":"https://openalex.org/W1",
+             "best_oa_location":{"pdf_url":null},
+             "primary_location":{"is_oa":true,"pdf_url":"https://example.org/primary"},
+             "locations":[
+                {"is_oa":true,"pdf_url":"https://example.org/primary#page=1"},
+                {"is_oa":true,"pdf_url":"https://example.org/closed.pdf"},
+                {"is_oa":true,"pdf_url":"https://user@example.org/private.pdf"},
+                {"is_oa":true,"pdf_url":"http://127.0.0.1/private.pdf"},
+                {"is_oa":true,"pdf_url":"https://example.org/a.pdf"},
+                {"is_oa":true,"pdf_url":"https://example.org/b.pdf"},
+                {"is_oa":true,"pdf_url":"https://example.org/c.pdf"},
+                {"is_oa":true,"pdf_url":"https://example.org/d.pdf"},
+                {"is_oa":false,"pdf_url":"https://example.org/closed.pdf"}],
+             "open_access":{"oa_url":"https://example.org/closed.pdf"}}
+        ]});
+        for books in [false, true] {
+            let hits = parse_openalex_json(&works, 1, books);
+            assert_eq!(hits.len(), 1);
+            let h = &hits[0];
+            assert_eq!(h.url, "https://example.org/primary");
+            assert_eq!(h.meta["pdf_url"], h.url);
+            assert_eq!(h.meta["oa_pdf_url"], h.url);
+            assert_eq!(h.meta["openalex_id"], "https://openalex.org/W1");
+            assert_eq!(h.meta["doi"], "https://doi.org/10.1000/atlas");
+            assert_eq!(
+                h.meta["alternative_pdf_urls"],
+                json!([
+                    "https://example.org/a.pdf",
+                    "https://example.org/b.pdf",
+                    "https://example.org/c.pdf"
+                ])
+            );
+            assert!(
+                crate::search::operators::ParsedQuery::parse("atlas filetype:pdf", &[], &[], None)
+                    .matches_hit(h)
+            );
+            assert_eq!(h.category, if books { "open_textbook" } else { "paper" });
+        }
+    }
+
+    #[test]
+    fn openalex_file_links_separate_records_landing_pages_and_pdfs() {
+        let works = json!({"results":[
+            {"title":"Landing","best_oa_location":{"pdf_url":null},"open_access":{"oa_url":"https://example.org/read?q=a.pdf"}},
+            {"title":"Closed","best_oa_location":{"pdf_url":"https://example.org/a.pdf"},"open_access":{"is_oa":false},"id":"https://openalex.org/W2"},
+            {"title":"Fallback","open_access":{"oa_url":"https://example.org/a.PDF?lang=en"}},
+            {"title":"Preferred","best_oa_location":{"pdf_url":"https://example.org/b"},"open_access":{"oa_url":"https://example.org/c.pdf"}},
+            {"title":"Veto","best_oa_location":{"is_oa":false,"pdf_url":"https://example.org/x.pdf"},"open_access":{"oa_url":"https://example.org/x.pdf"},"id":"https://openalex.org/W3"}
+        ]});
+        assert!(parse_openalex_json(&works, 0, false).is_empty());
+        let hits = parse_openalex_json(&works, 5, false);
+        assert_eq!(hits.len(), 5);
+        assert_eq!(hits[0].url, "https://example.org/read?q=a.pdf");
+        assert_eq!(hits[1].url, "https://openalex.org/W2");
+        assert_eq!(hits[2].meta["pdf_url"], "https://example.org/a.PDF?lang=en");
+        assert_eq!(hits[3].meta["pdf_url"], "https://example.org/b");
+        assert_eq!(hits[4].url, "https://openalex.org/W3");
+        for i in [0, 1, 4] {
+            for key in [
+                "oa_pdf_url",
+                "pdf_url",
+                "file_formats",
+                "alternative_pdf_urls",
+            ] {
+                assert!(!hits[i].meta.contains_key(key));
+            }
+        }
+    }
+
+    #[test]
+    fn openalex_file_links_preserve_routes_and_respect_denials() {
+        let works = json!({"results":[
+            {"title":"Reader","open_access":{"oa_url":"https://example.org/#/works/123"}},
+            {"title":"Closed","open_access":{"oa_status":"closed","oa_url":"https://example.org/file.pdf"}},
+            {"title":"Unknown","primary_location":{"pdf_url":"https://example.org/a.pdf"},
+                "locations":[{"pdf_url":"https://example.org/b.pdf"}]},
+            {"title":"Denied","best_oa_location":{"pdf_url":"https://example.org/x#page=1"},
+                "locations":[{"is_oa":false,"pdf_url":"https://example.org/x"}]}
+        ]});
+        let hits = parse_openalex_json(&works, 4, false);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://example.org/#/works/123");
+    }
 
     #[test]
     fn decodes_openalex_inverted_index_abstract() {

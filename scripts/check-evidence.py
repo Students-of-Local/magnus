@@ -194,6 +194,82 @@ class PlaceClues(unittest.TestCase):
 
 
 class Index(unittest.TestCase):
+    def test_gedcom_event_filters_before_paging(self):
+        decoys = [
+            "1 BIRT\n2 DATE 1880\n1 BURI\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1880\n1 BIRT\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1880\n2 SOUR @S@\n3 PLAC São Miguel",
+            "1 BIRT\n2 DATE 18\n3 CONC 80\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1879\n3 CONT 1880\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1880\n2 PLAC São Mi\n3 CONC guel",
+            "1 BIRT\n2 DATE 11880\n2 PLAC São Miguel",
+            "1 BIRT\n2 DATE 1880\n2 PLAC São Miguelito",
+            "1 BIRT\n2 DATE 1880\n2 PLAC São\n3 CONT Miguel",
+        ]
+        records = [f"0 @D{i}@ INDI\n1 NAME Ada Ada Ada\n{d}\n" for i, d in enumerate(decoys)]
+        records += [f"0 @I{i}@ INDI\n1 NAME Ada\n1 BIRT\n2 DATE ABT 1880\n2 PLAC São-Miguel, Island\n"
+                    for i in range(2)]
+        tree = "0 HEAD\n" + "".join(records) + "0 @F@ FAM\n1 MARR\n2 DATE 1880\n2 PLAC São Miguel\n0 TRLR"
+        self.load("gedcom", tree.encode())
+        flags = ["--local", "--source", "gedcom", "--event", "BIRT", "--year", "1880",
+                 "--place", "sao miguel", "--limit", "1"]
+        ranked = self.cli("search", "Ada", *flags)
+        self.assertEqual(ranked["hits"][0]["locator"], "@I0@")
+        first = self.cli("search", "Ada", *flags, "--order", "index")
+        last = self.cli("search", "Ada", *flags, "--order", "index", "--after", str(first["next_after"]))
+        self.assertEqual([page["hits"][0]["locator"] for page in (first, last)], ["@I0@", "@I1@"])
+        self.assertFalse(last["more"])
+        self.assertIn("ABT 1880", self.cli("show", "tree", last["hits"][0]["locator"])["record"])
+        many = self.cli("search-many", *flags, doc=["Ada", "missing"])
+        self.assertEqual(many[0]["hits"], ranked["hits"])
+        self.assertFalse(many[1]["hits"])
+        query = dict(query="Miguel", source="gedcom", event="MARR", year="1880")
+        def stream(**changes):
+            return self.cli("search-stream", doc=json.dumps({**query, **changes}).encode() + b"\n")
+        self.assertEqual(stream()["hits"][0]["locator"], "@F@")
+        for bad in [dict(source="csv"), dict(event=None), dict(place=None), dict(year=1880),
+                    dict(event="NAME"), dict(place="!!!"), dict(year="188"), dict(year=None),
+                    dict(year="１８８０"), dict(place="x" * 121)]:
+            self.assertEqual(stream(**bad), {"error": "invalid_request"})
+        self.cli("search", "Ada", "--local", "--source", "gedcom", "--year", "1880", ok=False)
+        self.cli("search", "Ada", "--event", "BIRT", ok=False)
+
+    def test_place_virama(self):
+        self.load("gedcom", """0 HEAD
+0 @I1@ INDI
+1 NAME Ada /Vale/
+1 BIRT
+2 PLAC क्ल ক্ত
+0 @I2@ INDI
+1 NAME Ada Rose /Vale/
+1 BIRT
+2 PLAC कल কত
+0 TRLR""".encode())
+        flags = ["--local", "--source", "gedcom"]
+        for place, key in [("क्ल", "@I1@"), ("कल", "@I2@"), ("ক্ত", "@I1@"), ("কত", "@I2@")]:
+            hits = self.cli("search", "Ada", *flags, "--event", "BIRT", "--place", place)["hits"]
+            self.assertEqual([h["locator"] for h in hits], [key])
+
+    def test_event_place_words_and_legacy_phrase(self):
+        self.load("gedcom", """0 HEAD
+0 @I@ INDI
+1 NAME Ada /Vale/
+1 BIRT
+2 PLAC कोटा
+0 @F@ FAM
+1 NOTE Ada
+1 BIRT
+2 PLAC कोटा
+0 TRLR""".encode())
+        flags = ["--local", "--source", "gedcom"]
+        self.assertEqual(self.cli("search", "Ada Vale", *flags, "--p"),
+                         self.cli("search-many", *flags, "--p", doc=["Ada Vale"])[0])
+        for place, ids in [("कोटा", ["@I@"]), ("काटा", []), ("क", [])]:
+            hits = self.cli("search", "Ada", *flags, "--event", "BIRT", "--place", place)["hits"]
+            self.assertEqual([h["locator"] for h in hits], ids)
+        self.cli("search", "Ada", *flags, "--place", "Oak", ok=False)
+        self.cli("search", "Ada", "--local", "--event", "BIRT", ok=False)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -870,6 +946,86 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
             self.assertFalse(self.cli("search", "--local", "secretvalue")["hits"])
             self.assertNotIn(b"secretvalue", self.db.read_bytes())
 
+    def test_library_unicode_separators_never_start_a_new_field(self):
+        renderer = tool.with_name("lss-library")
+        for separator in ("\u2028", "\u2029", "\x85"):
+            record = f"0 @I@ INDI\n1 NOTE text{separator}1 NAME Not a name\n1 NAME Original"
+            reply = dict(batch="tree", locator="@I@", record=record, linked=[], more=False)
+            for flags in ([], ["--json"]):
+                out = subprocess.check_output([sys.executable, "-I", renderer, *flags],
+                                              input=json.dumps(reply).encode(), timeout=5)
+                self.assertIn(b"Original", out)
+                self.assertNotIn(b"Not a name", out)
+
+    def test_library_views(self):
+        renderer = tool.with_name("lss-library")
+
+        def render(data, *options, ok=True):
+            raw = data if isinstance(data, bytes) else json.dumps(data).encode()
+            proc = subprocess.run([sys.executable, "-I", renderer, *options], input=raw,
+                                  capture_output=True, timeout=5)
+            if not ok:
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(proc.stdout, b"")
+                self.assertEqual(proc.stderr, b"Check the local evidence reply and title.\n")
+            else:
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertNotIn(b"private-sentinel", proc.stdout)
+            return proc.stdout
+
+        self.load("gedcom", b"""0 HEAD
+0 @I@ INDI
+1 NAME Ada /Example/
+2 CONT private-sentinel
+1 NAME private-sentinel
+1 NOTE private-sentinel
+1 FAMC @F@
+0 @F@ FAM
+1 HUSB @M@
+1 CHIL @I@
+0 TRLR
+""")
+        tree = self.cli("show", "tree", "@I@", "--relatives")
+        tree["more"] = True
+        model = json.loads(render(tree, "--json"))
+        self.assertTrue(model["more"])
+        self.assertEqual(model["items"][0]["name"], "Ada Example")
+        self.assertTrue(model["items"][2]["missing"])
+        self.assertEqual(model["items"][2]["parent"], "@F@")
+        page = render(tree)
+        self.assertIn(b'li li:not(:last-child):after{top:36px;bottom:0}', page)
+        self.assertNotIn(b'li li:after{top:36px;bottom:0}', page)
+        self.assertIn(b'<article class="family"><small>FAMC ', page)
+        self.assertEqual(page.count(b'fit-content(32%)'), 2)
+        for token in (b"Partial view", b"Ada Example", b"Unresolved link", b"FAMC", b"@M@"):
+            self.assertIn(token, page)
+        self.load("notes", b"Field <script>test</script>\n", "notes")
+        reply = self.cli("search", "Field", "--local")
+        page = render(reply, "--palette", "blue", "--title", "<img>")
+        self.assertIn(b"&lt;script&gt;", page)
+        self.assertIn(b"&lt;img&gt;", page)
+        self.assertNotIn(b"<script", page)
+        self.assertEqual(json.loads(render(reply, "--json"))["items"][0]["batch"], "notes")
+        family = self.cli("show", "tree", "@F@", "--relatives")
+        self.assertEqual(json.loads(render(family, "--json"))["items"][-1]["tag"], "CHIL")
+        full = json.dumps(reply).encode().ljust(262144)
+        for options in [(), ("--json",)]:
+            render(full, *options)
+            note = dict(tree, record=tree["record"] + "\n1 NOTE text\u20281 FAMS @nested@")
+            self.assertNotIn(b"@nested@", render(note, *options))
+            render(reply, *options, "--title", "x" * 120 + " ", ok=False)
+            for bad in [dict(tree, record="0 @I@ INDI\n1 NAME Ada"),
+                        full + b" ", dict(reply, hits=reply["hits"] * 21),
+                        dict(tree, record="0 @I@ INDI\n0 @J@ INDI\n1 FAMC @F@"),
+                        dict(tree, record="0 @I@ INDI\n1 NAME Ada\r1 NOTE private-sentinel\n1 FAMC @F@"),
+                        dict(tree, linked=[], record="0 @I@ INDI\n0 @J@ INDI\n1 NAME private-sentinel"),
+                        b"\xff", b'{"hits":[],"hits":[],"more":false}', b" " * 262145,
+                        dict(reply, hits=reply["hits"] + [{"title": "private-sentinel"}]),
+                        dict(tree, linked=tree["linked"] * 2),
+                        dict(tree, linked=[dict(tree["linked"][0], tag="CHIL")]),
+                        dict(tree, linked=list(reversed(tree["linked"])))]:
+                render(bad, *options, ok=False)
+
     def test_gedcom_redacts_continued_values_as_one_field(self):
         for value in [b"password:\n1 CONT secretvalue", b"pass\n1 CONC word: secretvalue",
                       b"token=abc\n1 CONC secretvalue", b"bearer\n1 CONT secretvalue"]:
@@ -926,6 +1082,11 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         def people(key):
             return self.cli("show", "tree", key, "--relatives")
         result = people("@I@")
+        for options in [(), ("--json",)]:
+            page = subprocess.check_output([sys.executable, "-I", tool.with_name("lss-library"), *options],
+                                           input=json.dumps(result).encode(), timeout=5)
+            self.assertNotIn(b"@nested@", page)
+            self.assertIn(b"First", page)
         self.assertTrue(result["more"])
         links = result["linked"]
         self.assertEqual([(r["from"], r["tag"], r["locator"]) for r in links],
@@ -1374,6 +1535,80 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertEqual(len(self.cli("search", "Eva Oak")["hits"]), 1)
         self.assertFalse(self.cli("search", "Eva Oak", "--near", "50")["hits"])
 
+    def test_stream_refs(self):
+        self.load("notes", "été 🚲 Oak Oak".encode(), "memo")
+        self.load("csv", b"entry\nOak\n", "table")
+        self.load("gedcom", b"0 HEAD\n0 @I9666@ INDI\n1 NAME Oak\n0 TRLR", "tree")
+        self.load("pages", b"Oak", "book")
+        self.load("trials", self.study(), "trial")
+
+        def send(*requests):
+            raw = b"".join(json.dumps(q).encode() + b"\n" for q in requests)
+            proc = subprocess.run([sys.executable, "-I", tool, "--db", self.db, "search-stream"],
+                                  input=raw, capture_output=True, check=True, timeout=10)
+            lines = proc.stdout.splitlines(keepends=True)
+            self.assertEqual(len(lines), len(requests))
+            self.assertTrue(all(len(line) <= 16384 for line in lines))
+            return list(map(json.loads, lines))
+
+        for source in ("notes", "csv", "gedcom", "pages", "trials"):
+            quote = "Étoile" if source == "trials" else "Oak"
+            q = dict(query=quote, source=source)
+            plain, extra = send(q, dict(q, refs=True))
+            refs = [hit.pop("evidence_ref") for hit in extra["hits"]]
+            self.assertEqual(plain, extra)
+            check = dict(evidence_ref=refs[0], quote=quote)
+            match, absent = send(check, dict(check, quote=quote.lower()))
+            self.assertEqual(match["status"], "matched")
+            self.assertEqual(match["source"], source)
+            self.assertEqual(set(match), set(absent) | {"start_byte", "end_byte"})
+            self.assertEqual(match["evidence_ref"], refs[0])
+            with closing(sqlite3.connect(self.db)) as db:
+                stored = db.execute("SELECT batch,locator FROM evidence WHERE rowid=?",
+                                    (int(refs[0].split(".")[1]),)).fetchone()
+            for reply in (match, absent):
+                self.assertEqual((reply["batch"], reply["locator"]), stored)
+            self.assertEqual(match["end_byte"] - match["start_byte"], len(quote.encode()))
+            self.assertEqual(absent["status"], "absent")
+            self.assertEqual(set(absent), {"status", "source", "batch", "locator", "evidence_ref", "safety_notice"})
+            if source == "notes":
+                self.assertEqual(match["start_byte"], len("été 🚲 ".encode()))
+                memo = check
+        for bad in send(*[dict(check, quote=v) for v in (" ", 3, "\ud800", "x"*481)],
+                        dict(check, query="Oak"), dict(q, refs=1), dict(q, refs=None),
+                        dict(check, evidence_ref="v1.9223372036854775808." + "f"*64)):
+            self.assertEqual(bad, {"error": "invalid_request"})
+        stale = dict(status="stale", safety_notice=match["safety_notice"])
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE evidence SET source='csv' WHERE batch='memo'")
+            db.commit()
+            self.assertEqual(send(memo), [stale])
+            db.execute("UPDATE evidence SET source='notes' WHERE batch='memo'")
+            db.commit()
+            self.assertEqual(send(memo)[0]["status"], "matched")
+            for field in ("source", "url", "title", "body", "locator", "batch"):
+                original = db.execute(f"SELECT {field} FROM evidence WHERE batch='memo'").fetchone()[0]
+                db.execute(f"UPDATE evidence SET {field}=coalesce({field},'')||'x' WHERE batch='memo'")
+                db.commit()
+                self.assertEqual(send(memo), [stale])
+                db.execute(f"UPDATE evidence SET {field}=? WHERE batch LIKE 'memo%'", (original,))
+                db.commit()
+                self.assertEqual(send(memo)[0]["status"], "matched")
+            db.execute("DELETE FROM evidence WHERE batch='memo'")
+            db.commit()
+        self.assertEqual(send(memo), [stale])
+        self.load("notes", ("Oak " + "葉"*530 + "\n").encode()*25, "long")
+        q = dict(query="Oak", batch="long", refs=True, order="index", limit=20)
+        seen = []
+        while len(seen) < 25:
+            result, = send(q)
+            self.assertTrue(result["hits"])
+            seen.extend(h["locator"] for h in result["hits"])
+            if not result["more"]:
+                break
+            q["after"] = result["next_after"]
+        self.assertEqual(seen, [f"line {n}" for n in range(1, 26)])
+
     def test_stream_observes_refresh_and_rechecks_index(self):
         self.load("notes", b"Oak near Eva", "village")
         self.load("csv", b"entry\n\"Oak near\nEva\"\n", "register")
@@ -1411,15 +1646,20 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
                 with closing(sqlite3.connect(self.db, timeout=0)) as writer:
                     writer.execute("BEGIN EXCLUSIVE")
                     writer.rollback()
+                receipt = ask(dict(query, refs=True))["hits"][0]["evidence_ref"]
+                check = dict(evidence_ref=receipt, quote="Oak")
                 self.abort_on_fail()
                 self.load("notes", b"inserted\nfail", "village", ok=False)
                 self.assertEqual(len(ask(query)["hits"]), 1)
                 self.assertFalse(ask({"query":"inserted"})["hits"])
+                self.assertEqual(ask(check)["status"], "matched")
                 self.load("notes", b"Pine", "village")
+                self.assertEqual(ask(check)["status"], "stale")
                 self.assertEqual(ask(query)["hits"], [])
                 self.assertEqual(ask({"query":"Pine"}), self.cli("search", "--local", "Pine"))
                 if os.name == "posix":
                     self.db.chmod(0o644)
+                    self.assertEqual(ask(check), {"error":"index_unavailable"})
                     self.assertEqual(ask({"query":"Pine"}), {"error":"index_unavailable"})
                     self.assertEqual(ask({"page_ref": ref}), {"error":"index_unavailable"})
                     self.db.chmod(0o600)
@@ -1517,6 +1757,152 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
         self.assertEqual(spy.call_count, 2)
         self.assertEqual(len(lines), 4)
         self.assertEqual(lines[:2], lines[2:])
+
+    def test_ranked_local_metadata_reads(self):
+        import runpy
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        self.load("notes", b"atlas common\n" * 500)
+        module = runpy.run_path(str(tool))
+        lookup = module["lookup"]
+        args = SimpleNamespace(local=True, source=None, batch=None, limit=3, after=None, refs=True)
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executemany("INSERT INTO evidence VALUES('gedcom',?,'','atlas common',?,'tree')",
+                           [(f"hidden{9-i}", f"@I{i}@") for i in range(6)])
+            db.execute("INSERT INTO evidence VALUES('csv',NULL,'atlas','atlas','row 2','other')")
+            db.commit()
+            trace = []
+            db.set_trace_callback(trace.append)
+
+            def run():
+                trace.clear()
+                result = lookup(db, args, '"atlas"')
+                reads = sum(s.startswith("--") and "evidence_content" in s for s in trace)
+                return result, reads
+
+            fast, count = run()
+            self.assertTrue(any("JOIN main.evidence_content" in sql for sql in trace))
+            self.assertEqual([r["locator"] for r in fast["hits"]], ["row 2", "@I0@", "@I1@"])
+            self.assertTrue(fast["more"])
+            self.assertLess(count, 20)
+            with patch.dict(lookup.__globals__, standard_content=lambda _: False):
+                original, baseline = run()
+            self.assertEqual(original, fast)
+            if baseline:  # Some SQLite builds omit virtual table statements from tracing.
+                self.assertGreaterEqual(baseline, 500)
+            db.execute("DELETE FROM evidence")
+            db.executemany("INSERT INTO evidence VALUES('notes',?,'','atlas',?,?)", [
+                ("z", "first", "a"), ("a", "line", "b"), ("a", "line", "a"),
+                ("b", "first", "z"), ("a", "other", "a"),
+            ])
+            ties, _ = run()
+            self.assertEqual([(h["url"], h["locator"], h["batch"]) for h in ties["hits"]],
+                             [("a", "line", "a"), ("a", "line", "b"), ("a", "other", "a")])
+            with patch.dict(lookup.__globals__, standard_content=lambda _: False):
+                self.assertEqual(run()[0], ties)
+            db.rollback()
+            for args.source, args.batch in [("notes", None), (None, "tree"), ("csv", "other")]:
+                filtered, _ = run()
+                with patch.dict(lookup.__globals__, standard_content=lambda _: False):
+                    self.assertEqual(run()[0], filtered)
+
+    def test_ranked_local_external_content_and_failed_probe(self):
+        import runpy
+        from types import SimpleNamespace
+
+        module = runpy.run_path(str(tool))
+        args = SimpleNamespace(local=True, source=None, batch=None, limit=3, after=None)
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE VIRTUAL TABLE " + module["EVIDENCE_FTS"])
+            self.assertTrue(module["standard_content"](db))
+            db.execute("ALTER TABLE evidence_content ADD COLUMN unexpected")
+            self.assertFalse(module["standard_content"](db))
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE records(source,url,title,body,locator,batch);
+                INSERT INTO records VALUES('notes',NULL,'','atlas','line 1','town');
+                CREATE VIRTUAL TABLE evidence USING fts5(source UNINDEXED,url UNINDEXED,title,body,
+                                                         locator UNINDEXED,batch UNINDEXED,content=records);
+                INSERT INTO evidence(evidence) VALUES('rebuild');
+                CREATE TABLE 'evidence_content'(id INTEGER PRIMARY KEY, c0, c1, c2, c3, c4, c5);
+            """)
+            self.assertFalse(module["standard_content"](db))
+            result = module["lookup"](db, args, '"atlas"')
+            self.assertEqual(result["hits"][0]["locator"], "line 1")
+            db.set_authorizer(lambda op, table, *rest: sqlite3.SQLITE_DENY
+                              if op == sqlite3.SQLITE_READ and table in ("sqlite_master", "sqlite_schema")
+                              else sqlite3.SQLITE_OK)
+            with self.assertRaises(sqlite3.DatabaseError):
+                module["lookup"](db, args, '"atlas"')
+
+    def test_ranked_local_formats_only_finalists(self):
+        import runpy
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        # Every new row wins a tie on locator. Count actual snippet calls,
+        # including the extra match used to report more results.
+        self.load("notes", b"ledger volume\n")
+        module = runpy.run_path(str(tool))
+        lookup = module["lookup"]
+        args = SimpleNamespace(local=True, batch="tree", source="notes", limit=3, after=None)
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("DELETE FROM evidence")
+            db.executemany("INSERT INTO evidence(rowid,source,url,title,body,locator,batch) "
+                           "VALUES(?,'notes',NULL,'',?,?,'tree')",
+                           ((251 - n, f"ledger volume {n}", f"line {n:03}") for n in range(250, 0, -1)))
+            db.execute("INSERT INTO evidence VALUES('notes',NULL,'','ledger','line 000','other')")
+            db.execute("INSERT INTO evidence VALUES('csv',NULL,'','ledger','row 0','tree')")
+            seen = []
+            db.create_function("mark", 1, lambda key: seen.append(key) or chr(1))
+            traced = module["EXCERPT"].replace("char(1)", "mark(rowid)")
+            with patch.dict(lookup.__globals__, EXCERPT=traced):
+                result = lookup(db, args, '"ledger"')
+                self.assertTrue(result["more"])
+                self.assertEqual([h["locator"] for h in result["hits"]], ["line 001", "line 002", "line 003"])
+                self.assertEqual(result["hits"][0]["excerpt"], "[ledger] volume 1")
+                self.assertLessEqual(len(seen), args.limit + 1)
+                self.assertTrue({250, 249, 248} <= set(seen) <= {250, 249, 248, 247})
+                seen.clear()
+                single = lookup(db, args, '"volume 100"')
+                self.assertEqual(seen, [151])
+                self.assertFalse(single["more"])
+                self.assertEqual(single["hits"][0]["excerpt"], "ledger [volume 100]")
+
+    def test_ranked_excerpts_share_the_selection_snapshot(self):
+        import runpy
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        self.load("notes", b"ledger before\n" * 5)
+        module = runpy.run_path(str(tool))
+        lookup = module["lookup"]
+        args = SimpleNamespace(local=True, batch=None, source=None, limit=3, after=None)
+        with closing(sqlite3.connect(self.db)) as writer:
+            writer.execute("PRAGMA journal_mode=WAL")
+            def mark(key):
+                if key == 1:
+                    with writer:
+                        writer.execute("UPDATE evidence SET body='ledger after'")
+                return chr(1)
+
+            traced = module["EXCERPT"].replace("char(1)", "mark(rowid)")
+            with module["open_db"](self.db, False, True) as reader:
+                reader.create_function("mark", 1, mark)
+                with patch.dict(lookup.__globals__, EXCERPT=traced):
+                    hits = lookup(reader, args, '"ledger"')["hits"]
+        self.assertEqual([h["excerpt"] for h in hits], ["[ledger] before"] * 3)
+        self.assertEqual(self.cli("search", "--local", "ledger")["hits"][0]["excerpt"], "[ledger] after")
+
+    def test_ranked_ties_ignore_private_pointer_metadata(self):
+        # GEDCOM stores internal link information in the URL column. The
+        # public URL used to break ties must be NULL even during selection.
+        self.load("gedcom", b"0 HEAD\n0 @A@ INDI\n1 NOTE ledger\n0 @B@ INDI\n1 NOTE ledger\n"
+                            b"0 @C@ INDI\n1 FAMC ledger\n0 @D@ INDI\n1 FAMC ledger\n0 TRLR\n")
+        result = self.cli("search", "--local", "ledger", "--limit", "2")
+        self.assertEqual([(h["locator"], h["url"]) for h in result["hits"]], [("@A@", None), ("@B@", None)])
+        self.assertTrue(result["more"])
 
     def test_ranking(self):
         self.cli(
@@ -1647,7 +2033,7 @@ class Semantic(unittest.TestCase):
 
     def test_controls_before_loading(self):
         import io
-        for update in (dict(sentences=1), dict(text="/~9"), dict(text="/a\x00"), dict(queries=["a\x00b"])):
+        for update in (dict(rerank=1), dict(sentences=1), dict(text="/~9"), dict(text="/a\x00"), dict(queries=["a\x00b"])):
             data = json.dumps(self.request | update).encode()+b"\n{}"
             with self.assertRaises(self.module["Invalid"]):
                 self.module["search"](io.BytesIO(data), lambda: self.fail("loaded model"))
@@ -1699,6 +2085,191 @@ class Semantic(unittest.TestCase):
                 self.assertNotIn(os.fsencode(root), p.stdout+p.stderr)
                 target.unlink()
 
+
+    def test_distinct_selected_text_and_row_numbers(self):
+        req = self.request | dict(distinct=True, limit=10)
+        row = '{"a/b":{"~":["café"]}}\n'.encode()
+        later = b'{"a/b":{"~":["caf\\u00e9"]},"partial":true,"id":2}\n'
+        variants = ['cafe\u0301', 'CAFÉ', 'café ', 'café.']
+        other = b"".join(json.dumps({"a/b":{"~":[v]}}).encode()+b"\n" for v in variants)
+        blank = b'{"a/b":{"~":[" "]}}\n'
+        data = row+later+blank*2+other
+        report = self.scan(data, req)
+        self.assertEqual((report["rows"], report["duplicates"], report["skipped"],
+                          report["partial_rows"], report["windows"]), (8, 1, 2, 1, 5))
+        self.assertEqual([h["row"] for h in report["results"][0]["hits"]], [1, 5, 6, 7, 8])
+        self.assertTrue(self.scan(row+later, req)["partial"])
+        self.assertFalse(self.scan(row*2, req)["partial"])
+        self.assertEqual(self.scan(row, req)["duplicates"], 0)
+        self.assertEqual(self.scan(data), self.scan(data, self.request | dict(distinct=False)))
+        self.assertNotIn("duplicates", self.scan(data))
+        for bad in (row*2+b'{"a":1,"a":2}', row*50001):
+            with self.assertRaises(self.module["Invalid"]):
+                self.scan(bad, req)
+
+    def test_distinct_before_embedding_and_shortlist(self):
+        import io
+        calls = []
+        class Encoder(self.Fake):
+            def passage(self, text):
+                calls.append(text)
+                return [text], [(0, len(text))]
+        class Rank:
+            def score(self, q, passage):
+                return float(passage == "answer")
+        req = dict(queries=["trap"], text="/t", limit=1, sentences=True, rerank=True)
+        rows = b'{"t":"trap"}\n'*140+b'{"t":"answer"}'
+        def run(flag, factory):
+            stream = io.BytesIO(json.dumps(dict(req, distinct=flag)).encode()+b"\n"+rows)
+            return self.module["search"](stream, factory, Rank)
+        for bad in (1, None, "true", [], {}):
+            with self.assertRaises(self.module["Invalid"]):
+                run(bad, lambda: self.fail("loaded model for bad control"))
+        self.assertEqual(run(False, Encoder)["results"][0]["hits"][0]["row"], 1)
+        calls.clear()
+        result = run(True, Encoder)
+        self.assertEqual(calls, ["trap", "answer"])
+        self.assertEqual(result["duplicates"], 139)
+        self.assertEqual(result["results"][0]["hits"][0]["row"], 141)
+        self.assertNotIn("trap", json.dumps(result))
+
+    def test_shortlist_precedes_limit_and_output_stays_private(self):
+        import io
+        calls = []
+
+        class Encoder(self.Fake):
+            def tokens(self, text):
+                return [text]
+
+            def passage(self, text):
+                return self.tokens(text), [(0, len(text))]
+
+        class Rank:
+            def score(self, q, passage):
+                calls.append((q, passage))
+                return float(passage in {"ÉCOLE", "excluded"})
+
+        docs = ["direct"]*8+["wrong", "ÉCOLE", "excluded"]
+        data = b"".join(json.dumps({"t": t}).encode()+b"\n" for t in docs)+b'{"partial":true}'
+        req = dict(queries=["direct"]*16, text="/t", limit=1)
+        def run(**kwargs):
+            stream = io.BytesIO(json.dumps(req | kwargs).encode()+b"\n"+data)
+            return self.module["search"](stream, Encoder, Rank)
+
+        baseline = run()
+        self.assertEqual(baseline, run(rerank=False))
+        self.assertEqual(calls, [])
+        self.assertEqual(baseline["results"][0]["hits"][0]["row"], 1)
+        report = run(rerank=True)
+        self.assertEqual(calls, [("direct", t) for t in docs[:10]]*16)
+        self.assertTrue(report["partial"])
+        self.assertEqual((report["skipped"], report["partial_rows"]), (1, 1))
+        for result in report["results"]:
+            self.assertEqual(result["hits"], [dict(row=10, score=0, rerank_score=1, start=0, end=1)])
+        self.assertNotIn("direct", json.dumps(report))
+        self.assertNotIn("ÉCOLE", json.dumps(report, ensure_ascii=False))
+        hits = run(rerank=True, limit=4)["results"][0]["hits"]
+        self.assertEqual([h["row"] for h in hits], [10, 1, 2, 3])
+
+    def test_rerank_window_and_pair_limits(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        excerpt = self.module["excerpt"]
+        self.assertEqual(excerpt("🌊 Zürich café.", [(0, 1), (2, 8), (9, 13), (13, 14)], 1, 3),
+                         "Zürich café")
+        for offsets in [[(-1, 1)], [(2, 1)], [(0, 10)], []]:
+            with self.assertRaises(self.module["Invalid"]):
+                excerpt("secret", offsets, 0, 1)
+
+        cls = self.module["Reranker"]
+        rank = object.__new__(cls)
+        rank.tokenizer = SimpleNamespace(encode=lambda q, p: SimpleNamespace(ids=[0]*p))
+        fake = SimpleNamespace(array=lambda ids, dtype: ids, ones_like=lambda ids: ids, int64=int)
+        calls = []
+        class Output:
+            shape = (1, 1)
+            value = 0.2345671
+            def __getitem__(self, key):
+                return self.value
+        def infer(_, inputs):
+            calls.append([len(row) for row in inputs["input_ids"]])
+            return [Output()]
+        rank.model = SimpleNamespace(run=infer)
+        with patch.dict(sys.modules, numpy=fake):
+            self.assertEqual(rank.score("q", 500), 0.234567)
+            with self.assertRaises(self.module["Invalid"]):
+                rank.score("q", 501)
+            self.assertEqual(calls, [[500]])
+            for Output.value, Output.shape in [(float("nan"), (1, 1)), (0.5, (1, 2))]:
+                with self.assertRaises(self.module["Invalid"]):
+                    rank.score("q", 20)
+
+    def test_rerank_pins(self):
+        out = subprocess.check_output([sys.executable, "-IB", self.script, "models", "rerank"])
+        self.assertEqual(set(json.loads(out)), {"bread.onnx", "bread-tokenizer.json"})
+
+    if os.getenv("LSS_TEST_RERANK_BIN"):
+        def test_real_answer_rank(self):
+            cases = [
+                ('Which airport suspended arrivals due to fog?',
+                 'Poor visibility halted incoming flights at Northport airfield.',
+                 'Fog caused vehicles to slow on the airport road.'),
+                ('What prevents students from switching to Linux?',
+                 'College users stay on Windows because their required exam software cannot run on Linux.',
+                 'Students described switching to Linux as an easy choice.'),
+                ('Where can I borrow a bicycle at no cost?',
+                 'The waterfront kiosk lends bikes without charging a rental fee.',
+                 'A new bicycle shop opened opposite the free parking lot.'),
+                ('What caused the reservoir to overflow?',
+                 'Record rainfall pushed the lake above the top of the dam.',
+                 'The reservoir overflow drain is cleaned each year.'),
+                ('Who is exempt from paying the application fee?',
+                 'Low-income applicants can submit requests at no charge.',
+                 'All other applicants pay the fee before submitting their application.'),
+                ('When are meeting minutes made public?',
+                 'The council publishes its written proceedings a week after each session.',
+                 'The meeting starts at noon and is open to the public.'),
+                ('Did the publication correct its original statistics?',
+                 'The journal issued an erratum replacing its initial numerical results.',
+                 'The statistics department launched a publication last month.'),
+                ('Where are historical ship passenger lists kept?',
+                 'City archives hold the original manifests for all vessels arriving before 1910.',
+                 'The ship has a waiting list for passengers on the next cruise.'),
+                ('Where do I get the raw observations for this experiment?',
+                 'The authors deposited the unprocessed measurements in the university data repository.',
+                 'The experiment involved 320 observations and a summary of their mean.'),
+                ('What closes the trail each spring?',
+                 'The park bans hiking on this path during nesting season to protect breeding birds.',
+                 'The trail is open for the spring festival.'),
+                ('Which parcels were sold below assessed value?',
+                 'Lot 44 changed hands for less than its official tax valuation.',
+                 'The parcels sold at prices above their assessed values.'),
+                ('Can the images be used in commercial products?',
+                 'The photographer permits reuse of all photographs in goods offered for sale.',
+                 'A sample of commercial products was used to test image quality.'),
+            ]
+            def recall(enabled, copies=1, distinct=False):
+                rows = [dict(s=d) for _, good, other in cases for d in [good]+[other]*copies]
+                header = dict(queries=[q for q, _, _ in cases], text="/s", limit=3, rerank=enabled)
+                if distinct:
+                    header["distinct"] = True
+                out = subprocess.check_output([os.environ["LSS_TEST_RERANK_BIN"], "local", "semantic"],
+                                              input="\n".join(map(json.dumps, [header]+rows)).encode(), timeout=60)
+                report = json.loads(out)
+                results = report["results"]
+                self.assertEqual(len(results), len(cases))
+                if distinct:
+                    self.assertEqual(report["duplicates"], (copies-1)*len(cases))
+                return [sum((copies+1)*i+1 in [h["row"] for h in r["hits"][:k]] for i, r in enumerate(results))
+                        for k in (1, 3)]
+            before, after = recall(False), recall(True)
+            self.assertGreater(after[0], before[0])
+            self.assertGreaterEqual(after[0], 9)
+            self.assertEqual(after[1], len(cases))
+            crowded = recall(True, copies=12)
+            restored = recall(True, copies=12, distinct=True)
+            self.assertGreater(restored[1], crowded[1])
+            self.assertEqual(restored, after)
 
     if os.getenv("LSS_TEST_SEMANTIC_BIN"):
         def test_real_paraphrases_and_late_evidence(self):

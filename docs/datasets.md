@@ -227,6 +227,24 @@ Expect row 2 for question 1 and row 3 for question 2. Keep the original JSONL in
 
 For harder questions, use the default five hits. Include both the question and a second phrasing that a record keeper might use. For example, pair "Where are old ship passenger lists kept?" with "archives of historical vessel manifests". Compare the two ranked lists and check the evidence in the original rows. A near match may say the opposite.
 
+**When repeated passages fill the results**, add `"distinct":true`. The search keeps the first searchable row for each identical selected text before it creates windows or ranks answers. This works with `sentences` and `rerank`. If two records have the same description but different URLs, only the first can appear. Keep the original rows for attribution. Omit the option to see every source. Repeated wording alone cannot establish independent corroboration.
+
+The `duplicates` count covers suppressed copies. `rows`, `partial_rows` and hit positions still count original input rows. Empty or missing fields count as skipped. A duplicate alone does not set `partial`. The comparison uses an in-memory SHA-256 digest of the decoded field. Case, spacing and Unicode normalization differences stay distinct.
+
+**When keyword matches outrank answers**, add `"rerank":true`. Run `ms local semantic models rerank` for the two additional [Mixedbread cross-encoder](https://huggingface.co/mixedbread-ai/mxbai-rerank-xsmall-v1) files. Save them in the same model directory using the listed names. To try a question with a close distractor, run
+
+```sh
+ms local semantic <<'ROWS'
+{"queries":["Which airport suspended arrivals due to fog?"],"text":"/note","limit":1,"rerank":true}
+{"note":"Fog caused vehicles to slow on the airport road."}
+{"note":"Poor visibility halted incoming flights at Northport airfield."}
+ROWS
+```
+
+The expected match is row 2. The first pass selects the best window in each of the ten highest-scoring rows per question, even with `"limit":1`. The second pass reads each question and matching excerpt together on CPU. It orders by `rerank_score` (raw logit rounded to six decimals, higher first, ties preserve cosine order) before limiting results. The original `score` remains cosine similarity. Neither score measures certainty. Review the sources, especially for numbers, comparisons and negation. An answer outside the shortlist or in a different window can still be missed.
+
+Allow up to ten extra inferences per question. The reranker uses a different tokenizer. If a pair exceeds 500 tokens including separators, shorten the question or split the records. A failed second pass returns an error without results. Omit `rerank` for the fastest scan or to use MiniLM alone.
+
 - Pipe a request and JSONL objects through blocking stdin. Select a string with a JSON Pointer. Send 1 to 16 questions of 1 to 126 content tokens each. Avoid control characters in queries and pointers. Request 1 to 10 rows per question (default 5). Ties favor earlier rows, then earlier starts, then longer windows. Output omits text and vectors. No index is saved.
 - A scan covers the whole passage in windows of 126 tokens with 32 tokens of overlap. Add `"sentences":true` for facts buried in longer records. This also scores shorter spans of 5 to 126 tokens split at periods, question marks and exclamation marks. Each distinct sentence per row counts against the same window budget even if it matches a sliding window. Omit this option for larger collections. A row can appear only once per question.
 - Check `partial` even on exit 0. `skipped` counts missing, non-string and tokenless selections. `partial_rows` counts input records flagged `partial: true`. Exit 2 reports an error without results on malformed input, duplicate keys, no usable text, model failure or exceeded limits.

@@ -18,6 +18,13 @@ MODELS = {
     "minilm.onnx": dict(url=BASE+"onnx/model.onnx", bytes=90405214,
         sha256="6fd5d72fe4589f189f8ebc006442dbb529bb7ce38f8082112682524616046452"),
 }
+RANK_BASE = "https://huggingface.co/mixedbread-ai/mxbai-rerank-xsmall-v1/resolve/b5c6e9da73abc3711f593f705371cdbe9e0fe422/"
+RANK_MODELS = {
+    "bread-tokenizer.json": dict(url=RANK_BASE+"tokenizer.json", bytes=8649139,
+        sha256="305674b4d785287feecfb5f73f24aa75e9b57c87c579cfe24fbd207987d4b4c4"),
+    "bread.onnx": dict(url=RANK_BASE+"onnx/model_quantized.onnx", bytes=87245802,
+        sha256="15ef19a6de90be7d52b627f2c784107bd806e64826450f41fb75fa4f0179ab30"),
+}
 BAD = "Check queries, text pointer, JSONL objects and input limits in docs/datasets.md."
 SETUP = "Check Unix, LSS_MEDIA_PYTHON packages and LSS_MODEL_DIR against local semantic models."
 
@@ -32,7 +39,7 @@ def require(valid, message=BAD):
 
 
 def asset(folder, name):
-    pin = MODELS[name]
+    pin = RANK_MODELS[name] if name in RANK_MODELS else MODELS[name]
     with os.fdopen(os.open(folder/name, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW), "rb") as f:
         info = os.fstat(f.fileno())
         require(stat.S_ISREG(info.st_mode) and info.st_size == pin["bytes"], SETUP)
@@ -46,12 +53,12 @@ def load_tokenizer(module, data):
     return module.Tokenizer.from_buffer(data)
 
 
-class Encoder:
-    def __init__(self):
+class Runtime:
+    def __init__(self, name):
         folder = Path(os.environ.get("LSS_MODEL_DIR", ""))
         require(folder.is_absolute(), SETUP)
-        tokenizer = asset(folder, "minilm-tokenizer.json")
-        model = asset(folder, "minilm.onnx")
+        tokenizer = asset(folder, name+"-tokenizer.json")
+        model = asset(folder, name+".onnx")
         os.environ.update(OPENBLAS_NUM_THREADS="1", TOKENIZERS_PARALLELISM="false")
         import tokenizers
         import onnxruntime as ort
@@ -62,6 +69,32 @@ class Encoder:
         options.intra_op_num_threads = 4
         options.inter_op_num_threads = 1
         self.model = ort.InferenceSession(model, options, providers=["CPUExecutionProvider"])
+
+
+class Reranker(Runtime):
+    def __init__(self):
+        super().__init__("bread")
+
+    def score(self, question, passage):
+        # Dynamic quantization can depend on other inputs in the same batch.
+        import numpy as np
+        pair = self.tokenizer.encode(question, passage).ids
+        require(0 < len(pair) <= 500, "Shorten the question or passage to 500 reranker tokens combined.")
+        ids = np.array([pair], dtype=np.int64)
+        outputs = self.model.run(None, dict(input_ids=ids, attention_mask=np.ones_like(ids)))
+        require(len(outputs) == 1 and outputs[0].shape == (1, 1), SETUP)
+        value = float(outputs[0][0, 0])
+        require(math.isfinite(value), SETUP)
+        return round(value, 6)
+
+
+class Encoder(Runtime):
+    def __init__(self):
+        super().__init__("minilm")
+
+    def passage(self, text):
+        encoded = self.tokenizer.encode(text, add_special_tokens=False)
+        return encoded.ids, encoded.offsets
 
     def tokens(self, text):
         return self.tokenizer.encode(text, add_special_tokens=False).ids
@@ -138,7 +171,17 @@ def spans(ids, sentences):
             start = end
 
 
-def windows(stream, path, encode, report, sentences):
+def excerpt(text, offsets, start, end):
+    require(0 <= start < end <= len(offsets), SETUP)
+    left, right = offsets[start][0], offsets[end-1][1]
+    require(0 <= left < right <= len(text), SETUP)
+    return text[left:right]
+
+
+def windows(stream, path, encoder, report, sentences, rerank, distinct):
+    seen = set()
+    if distinct:
+        report["duplicates"] = 0
     size = 0
     while line := stream.readline((1 << 20)+1):
         size += len(line)
@@ -148,35 +191,66 @@ def windows(stream, path, encode, report, sentences):
         report["partial_rows"] += obj.get("partial") is True
         text = select(obj, path)
         if isinstance(text, str):
-            require(len(text.encode("utf8")) <= 16384)
-            ids = encode(text)
+            raw = text.encode("utf8")
+            require(len(raw) <= 16384)
+            if distinct:
+                digest = hashlib.sha256(raw).digest()
+                if digest in seen:
+                    report["duplicates"] += 1
+                    continue
+            if rerank:
+                ids, offsets = encoder.passage(text)
+                require(len(ids) == len(offsets), SETUP)
+            else:
+                ids = encoder.tokens(text)
         else:
             ids = []
         if not ids:
             report["skipped"] += 1
             continue
+        # Only searchable rows can represent later copies of the same text.
+        if distinct:
+            seen.add(digest)
         for start, chunk in spans(ids, sentences):
             report["windows"] += 1
             require(report["windows"] <= 50000)
-            yield report["rows"], start, chunk
+            passage = excerpt(text, offsets, start, start+len(chunk)) if rerank else None
+            yield report["rows"], start, chunk, passage
 
 
 def scored(items, score):
     # Batch similar lengths to reduce padding, then restore stream order so
     # each source row still contributes at most one hit per question.
     while block := list(itertools.islice(items, 128)):
-        values = dict.fromkeys(tuple(ids) for _, _, ids in block)
+        values = dict.fromkeys(tuple(ids) for _, _, ids, _ in block)
         order = sorted(values, key=len)
         for pos in range(0, len(order), 16):
             batch = order[pos:pos+16]
             values.update(zip(batch, score(batch), strict=True))
-        for row, start, ids in block:
-            yield row, start, start+len(ids), values[tuple(ids)]
+        for row, start, ids, passage in block:
+            yield row, start, start+len(ids), values[tuple(ids)], passage
 
 
-def search(stream, factory=Encoder):
+def ranked(heap, question, limit, reranker):
+    hits = []
+    for value, row, start, end, passage in sorted(heap, reverse=True):
+        hit = dict(row=-row, score=value, start=-start, end=end)
+        if reranker:
+            hit["rerank_score"] = reranker.score(question, passage)
+        hits.append(hit)
+    if reranker:
+        # Stable ties preserve the original cosine order.
+        hits.sort(key=lambda hit: hit["rerank_score"], reverse=True)
+    return hits[:limit]
+
+
+def search(stream, factory=Encoder, rank_factory=Reranker):
     req = record(stream.readline(32769), 32768)
-    require(req.keys() <= {"queries", "limit", "text", "sentences"})
+    require(req.keys() <= {"queries", "limit", "text", "sentences", "rerank", "distinct"})
+    distinct = req.get("distinct", False)
+    require(type(distinct) is bool)
+    rerank = req.get("rerank", False)
+    require(type(rerank) is bool)
     sentences = req.get("sentences", False)
     require(type(sentences) is bool)
     queries, ptr, limit = req.get("queries"), req.get("text"), req.get("limit", 5)
@@ -189,29 +263,32 @@ def search(stream, factory=Encoder):
     encoder = factory()
     tokens = [encoder.tokens(q) for q in queries]
     require(all(1 <= len(q) <= 126 for q in tokens))
+    reranker = rank_factory() if rerank else None
+    capacity = 10 if rerank else limit
     report = dict(rows=0, skipped=0, partial_rows=0, windows=0)
     heaps = [[] for _ in queries]
-    items = windows(stream, path, encoder.tokens, report, sentences)
+    items = windows(stream, path, encoder, report, sentences, rerank, distinct)
     for row, group in itertools.groupby(scored(items, encoder.scorer(tokens)), key=lambda item:item[0]):
         best = [(-2, 0, 0, 0)] * len(queries)
-        for _, start, end, scores in group:
+        for _, start, end, scores, passage in group:
             for i, value in enumerate(scores):
                 require(math.isfinite(value), SETUP)
-                best[i] = max(best[i], (round(value, 6), -row, -start, end))
+                best[i] = max(best[i], (round(value, 6), -row, -start, end, passage))
         for heap, hit in zip(heaps, best):
             heapq.heappush(heap, hit)
-            if len(heap) > limit:
+            if len(heap) > capacity:
                 heapq.heappop(heap)
     require(report["windows"], "Supply at least one nonempty passage at the selected pointer.")
     report["partial"] = bool(report["skipped"] or report["partial_rows"])
     report["results"] = [
-        dict(query=i, hits=[dict(row=-row, score=value, start=-start, end=end)
-                            for value, row, start, end in sorted(heap, reverse=True)])
+        dict(query=i, hits=ranked(heap, queries[i-1], limit, reranker))
         for i, heap in enumerate(heaps, 1)]
     return report
 
 
 def main(args):
+    if args == ["models", "rerank"]:
+        return RANK_MODELS
     if args == ["models"]:
         return MODELS
     require(not args and os.name == "posix" and sys.version_info >= (3, 11), SETUP)
