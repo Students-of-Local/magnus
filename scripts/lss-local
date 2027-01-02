@@ -1,0 +1,432 @@
+#!/usr/bin/env python3
+"""Build or search a private snapshot of selected files and exported messages."""
+
+import argparse
+from contextlib import closing
+import io
+import ipaddress
+import json
+import unicodedata
+import os
+from pathlib import Path
+import re
+import runpy
+import sqlite3
+import stat
+import sys
+import tempfile
+
+evidence = runpy.run_path(str(Path(__file__).resolve().with_name("lss-evidence")))
+clean, require, encode = (evidence[k] for k in ("clean", "require", "encode"))
+LIMIT = 64 * 1024 * 1024
+APP = 0x4C53534C
+
+
+def check_unicode(value):
+    # Validate decoded strings before filtering out any records or fields.
+    if isinstance(value, str):
+        require(not re.search(r"[\ud800-\udfff]", value))
+    elif isinstance(value, list):
+        for item in value:
+            check_unicode(item)
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            check_unicode(key)
+            check_unicode(item)
+
+
+def unpack(raw):
+    value = json.loads(raw, object_pairs_hook=evidence["unique"], parse_constant=evidence["invalid_constant"])
+    # The input is strict UTF-8. Only JSON escapes can introduce lone surrogates.
+    if "\\u" in raw:
+        check_unicode(value)
+    return value
+
+
+def redact_lines(text):
+    # The shared page redactor follows split labels and auth schemes and
+    # preserves each form feed. Treat physical lines as pages for this pass.
+    pages = re.sub(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]", "\f", text)
+    return evidence["redact_pages"](evidence["printable"](pages)).replace("\f", "\n")
+
+
+def identifier(value):
+    require(isinstance(value, str) and value.strip() and len(value.encode()) <= 1024)
+    return value
+
+
+def messages(path, text):
+    if path.suffix == ".jsonl":
+        for line in io.StringIO(text, newline='\n'):
+            row = unpack(line)
+            require(type(row) is dict and row.keys() == {"thread", "id", "role", "text", "visible"})
+            require(type(row["visible"]) is bool and all(isinstance(row[k], str) for k in ("thread", "id", "role", "text")))
+            identifier(row["thread"])
+            identifier(row["id"])
+            if row["visible"] and row["role"] in ("user", "assistant"):
+                yield row["thread"], row["id"], row["text"]
+            else:
+                yield None
+    elif path.name == "conversations.json":
+        conversations = unpack(text)
+        require(type(conversations) is list)
+        for thread in conversations:
+            nodes, key, seen = thread["mapping"], thread["current_node"], set()
+            require(type(nodes) is dict and isinstance(key, str))
+            thread_id = identifier(thread["id"])
+            # Check supplied IDs even on branches whose text is never read.
+            for item in nodes.values():
+                message = item["message"]
+                if message is not None:
+                    require(isinstance(message, dict))
+                    if "id" in message:
+                        identifier(message["id"])
+            while key is not None:
+                require(isinstance(key, str) and key not in seen)
+                seen.add(key)
+                node = nodes[key]
+                msg = node["message"]
+                key = node["parent"]
+                if msg is None:
+                    yield None
+                    continue
+                role = msg["author"]["role"]
+                require(isinstance(role, str))
+                if role not in ("user", "assistant"):
+                    yield None
+                    continue
+                meta, body, recipient = msg["metadata"], msg["content"], msg["recipient"]
+                require(isinstance(meta, dict) and isinstance(body, dict) and isinstance(recipient, str))
+                require(msg.get("channel") is None or isinstance(msg["channel"], str))
+                require(isinstance(body["content_type"], str))
+                if (recipient == "all" and msg.get("channel") in (None, "final")
+                        and not any(container.get(k) for container in (msg, meta, body)
+                                    for k in ("tool_calls", "tool_call_id", "function_call", "tool_call"))
+                        and not any("hidden" in k and v is not False for k, v in meta.items())
+                        and body["content_type"] == "text"):
+                    parts = body["parts"]
+                    require(isinstance(parts, list))
+                    if all(isinstance(part, str) for part in parts):
+                        yield thread_id, msg["id"], " ".join(parts)
+                        continue
+                yield None
+            for _ in range(len(nodes) - len(seen)):
+                yield None
+    else:
+        for line, value in enumerate(io.StringIO(redact_lines(text), newline="\n"), 1):
+            yield "", str(line), value
+
+
+def read_export(path, remaining):
+    require(path.suffix in (".md", ".txt", ".jsonl") or path.name == "conversations.json")
+    parts = path.absolute().parts
+    require(not any(p.startswith(".") for p in parts[1:]))
+    require(not re.search(r"(?i)(api[ ._-]*keys?|credentials?|passwords?|secrets?|cookies?|(?:^|[._-])auth(?:$|[._-])|tokens?|id_rsa|id_ed25519)", path.stem))
+    # Walk the supplied path without following even intermediate links.
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_DIRECTORY
+    directory = os.open(parts[0], flags)
+    try:
+        for part in parts[1:-1]:
+            child = os.open(part, flags, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size <= min(LIMIT, remaining))
+        with os.fdopen(os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory), "rb") as f:
+            require(os.path.samestat(info, os.fstat(f.fileno())))
+            raw = f.read(info.st_size + 1)
+            require(len(raw) == info.st_size)
+            return raw.decode("utf-8"), len(raw)
+    finally:
+        os.close(directory)
+
+
+def connect(path, write=False):
+    db = sqlite3.connect(path.as_uri() + ("?mode=rw" if write else "?mode=ro&immutable=1"), uri=True)
+    db.execute("PRAGMA trusted_schema=OFF")
+    db.execute("PRAGMA temp_store=MEMORY")
+    if not write:
+        require(db.execute("PRAGMA application_id").fetchone() == (APP,))
+    return closing(db)
+
+
+def build(path, files):
+    require(1 <= len(files) <= 128)
+    if path.exists():
+        with connect(path):
+            pass
+    count = skipped = 0
+    remaining = LIMIT * 2
+    fd, name = tempfile.mkstemp(dir=path.parent)
+    os.close(fd)
+    tmp = Path(name)
+    try:
+        with connect(tmp, True) as db:
+            db.execute(f"PRAGMA application_id={APP}")
+            db.execute("CREATE VIRTUAL TABLE docs USING fts5(body,file UNINDEXED,source_no UNINDEXED,thread UNINDEXED,locator UNINDEXED,record_no UNINDEXED)")
+            for number, source in enumerate(files, 1):
+                text, size = read_export(source, remaining)
+                remaining -= size
+                for position, row in enumerate(messages(source, text), 1):
+                    if row is None:
+                        skipped += 1
+                        continue
+                    if source.suffix in (".json", ".jsonl"):
+                        row = (redact_lines(value) for value in row)
+                    thread, key, body = map(clean, row)
+                    require(key and (thread or source.suffix in (".txt", ".md")))
+                    if body:
+                        require(len(thread.encode()) <= 1024 and len(key.encode()) <= 1024)
+                        db.execute("INSERT INTO docs VALUES(?,?,?,?,?,?)", (body, clean(source.name), number, thread, key, position))
+                        count += 1
+                    elif thread:
+                        skipped += 1
+            require(count)
+            db.commit()
+        os.replace(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+    return {"indexed": count, "skipped": skipped}
+
+
+PHONE_PAIRS = {"(": ")", "（": "）"}
+PHONE_MARKS = "+＋.−" + "".join(PHONE_PAIRS) + "".join(PHONE_PAIRS.values())
+
+
+def phone_char(char):
+    return char.isdecimal() or char in PHONE_MARKS or unicodedata.category(char) == "Pd"
+
+
+def boundary(text):
+    left, right = r"(?<![\w@.+-])", r"(?![\w@+-]|\.\w)"
+    try:
+        address = ipaddress.ip_address(text)
+    except ValueError:
+        if "@" in text:
+            # A labeled email field can follow '=' even though '=' is valid in a local part.
+            return re.compile(re.escape(text) + right), "mail"
+        elif all(c == " " or phone_char(c) for c in text):
+            # A bracketed area code can touch a digit without a space.
+            # Keep the literal match so phone_context can flag the fragment.
+            if text[:1] in PHONE_PAIRS:
+                left = rf"(?:(?<=\d)|{left})"
+            if text[-1:] in PHONE_PAIRS.values():
+                right = rf"(?:(?=\d)|{right})"
+            return re.compile(left + re.escape(text) + right), "phone"
+    else:
+        if address.version == 6:
+            right += r"(?![:%])"
+        return re.compile(left + re.escape(text) + right), "ip"
+    return re.compile(left + re.escape(text) + right), "plain"
+
+
+def address(token):
+    try:
+        return ipaddress.ip_address(token)
+    except ValueError:
+        return None
+
+
+def network_field(token):
+    # Remove sentence wrappers only for IP parsing, never for literal matching.
+    token = token.strip('().!?…。（）！？“”‘’«»"\'')
+    if address(token.strip("[]")):
+        return True
+    host, sep, port = token.rpartition(":")
+    if not sep or not re.fullmatch(r"[0-9]{1,5}", port) or int(port) > 65535:
+        return False
+    bracketed = host.startswith("[") and host.endswith("]")
+    ip = address(host[1:-1] if bracketed else host)
+    return ip is not None and ip.version == (6 if bracketed else 4)
+
+
+def adjacent_number(body, edge, step):
+    # A separator such as a lone dash can join groups, but a field boundary
+    # ends a span. Check the whole address before treating colons as labels.
+    while 0 <= edge < len(body) and body[edge] == " ":
+        if step < 0:
+            start = body.rfind(" ", 0, edge) + 1
+            token, edge = re.split(r"[,;=]", body[start:edge])[-1], start - 1
+        else:
+            end = body.find(" ", edge + 1)
+            token, edge = re.split(r"[,;=]", body[edge + 1:end if end >= 0 else None], maxsplit=1)[0], end
+        # Only unwrap the far edge. An intervening quote ends a field.
+        if not token or network_field(token):
+            return False
+        if step < 0:
+            if ":" in token and network_field(token.partition(":")[2]):
+                return False
+            token = token.rsplit(":", 1)[-1]
+        # Scan outwards from the match. A trailing quote and period can
+        # occur in either order, but a quote between groups ends the span.
+        near_first = token if step > 0 else token[::-1]
+        size = 0
+        while size < len(token) and phone_char(near_first[size]):
+            size += 1
+        if not size:
+            return False
+        # Room2 and 2nd are words. A punctuation-separated annotation
+        # or a phone extension (0958x123) still leaves a numeric group.
+        if size < len(token) and near_first[size - 1].isdecimal():
+            other = near_first[size]
+            word = other.isalnum() or other == "_" or unicodedata.category(other).startswith("M")
+            if word and not (step > 0 and re.match(r"(?i)(?:x|ext(?:ension)?[.]?)\d", near_first[size:size + 12])):
+                return False
+        group = token[:size] if step > 0 else token[-size:]
+        if address(group.rstrip(".")):
+            return False
+        if any(c.isdecimal() for c in group):
+            return True
+        if size < len(token):
+            return False
+    return False
+
+
+def phone_context(body, start, end):
+    # Look past enclosing punctuation before deciding whether this is
+    # a whole number, an area code or one of several adjacent groups.
+    while start and end < len(body) and PHONE_PAIRS.get(body[start - 1]) == body[end]:
+        start -= 1
+        end += 1
+    for edge, step in ((start - 1, -1), (end, 1)):
+        if 0 <= edge < len(body):
+            char = body[edge]
+            if (char != "." and phone_char(char)) or adjacent_number(body, edge, step):
+                return True
+    return False
+
+
+def embedded_address(body, start, end):
+    # Test complete candidate addresses, including labeled IPv6 with a dotted tail.
+    # Bound only the address prefix. The matched suffix can include a long
+    # zone identifier that does not count toward the 45 address characters.
+    for pos in range(max(0, start - 45), start):
+        if pos and (body[pos - 1].isalnum() or body[pos - 1] in "_@.+-"):
+            continue
+        if re.fullmatch(r"[a-fA-F0-9:.]+", body[pos:start]) and address(body[pos:end]):
+            return True
+    return False
+
+
+def locate(pattern, body):
+    possible = None
+    regex, kind = pattern
+    for match in regex.finditer(body):
+        start, end = match.span()
+        if kind == "mail":
+            # '=' is legal in an address. Recognize only complete field labels.
+            prefix = body[max(0, start - 7):start]
+            if prefix and re.search(r"[\w@.!#$%&'*+/=?^~`{|}-]$", prefix):
+                if not re.search(r"(?i)(?:^|[\s,;])e?mail=$", prefix):
+                    continue
+        if kind == "phone" and phone_context(body, start, end):
+            possible = possible or match
+            continue
+        if kind == "ip" and start and body[start - 1] == ":" and embedded_address(body, start, end):
+            continue
+        return match, False
+    return possible, True
+
+
+def search(db, args, text):
+    require(len(text) <= 480 and 1 <= args.limit <= 10)
+    text = unicodedata.normalize("NFC", " ".join(text.split()))
+    # Let the index tokenizer split and normalize terms, including combining marks.
+    # The connection forces all temporary tables into memory.
+    db.execute("DELETE FROM temp.query_terms")
+    db.execute("INSERT INTO temp.query_terms VALUES(?)", (text,))
+    words = [r[0] for r in db.execute("SELECT term FROM temp.tokens ORDER BY offset LIMIT 33")]
+    require(1 <= len(words) <= 32)
+    quoted = ['"' + word + '"' for word in words]
+    query = " AND ".join(quoted) if not (args.phrase or args.literal) else '"' + " ".join(words) + '"'
+    literal = boundary(text) if args.literal else None
+    result = {"safety_notice": evidence["NOTICE"], "hits": [], "more": False}
+    candidates = []
+    if literal:
+        result["possible"] = []
+    sql = """SELECT file,source_no,thread,locator,record_no,CASE WHEN ? THEN body ELSE snippet(docs,0,char(1),'','…',28) END
+             FROM docs WHERE docs MATCH ? ORDER BY rank"""
+    for file, number, thread, key, position, body in db.execute(sql, (args.literal, query)):
+        uncertain = False
+        if literal:
+            match, uncertain = locate(literal, body)
+            if not match:
+                continue
+            start = max(0, match.start() - 80)
+        else:
+            start = max(0, body.find(chr(1)) - 100)
+        hit = {"file": file, "source_no": number, "excerpt": body[start:start + 560].replace(chr(1), "")}
+        hit.update({"thread": thread, "message": key, "record_no": position} if thread else {"line": int(key)})
+        if uncertain:
+            if len(candidates) < args.limit:
+                candidates.append(dict(hit, reason="adjacent_numeric_group"))
+            else:
+                result["more"] = True
+            continue
+        result["hits"].append(hit)
+        if len(result["hits"]) > args.limit or len(encode(result)) > 8192:
+            result["hits"].pop()
+            result["more"] = True
+            break
+    # Only spend the remaining result and byte budgets on unconfirmed leads.
+    for hit in candidates:
+        result["possible"].append(hit)
+        if len(result["hits"]) + len(result["possible"]) > args.limit or len(encode(result)) > 8192:
+            result["possible"].pop()
+            result["more"] = True
+            break
+    return result
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ValueError
+
+
+def main():
+    parser = Parser(description=__doc__)
+    parser.add_argument("--db", required=True, type=Path)
+    commands = parser.add_subparsers(required=True)
+    build_args = commands.add_parser("build")
+    build_args.add_argument("files", type=Path, nargs="+")
+    find = commands.add_parser("search")
+    source = find.add_mutually_exclusive_group(required=True)
+    source.add_argument("query", nargs="?", help="use - to read from standard input")
+    source.add_argument("--stream", action="store_true", help="one UTF-8 query per line, one JSON reply per line")
+    mode = find.add_mutually_exclusive_group()
+    mode.add_argument("--phrase", action="store_true")
+    mode.add_argument("--literal", action="store_true")
+    find.add_argument("--limit", type=int, default=5)
+    args = parser.parse_args()
+    require(os.name == "posix")
+    os.umask(0o077)
+    path = args.db.absolute()
+    require(path.suffix == ".db" and path.resolve() == path and not path.is_symlink())
+    if hasattr(args, "files"):
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+    info = path.parent.stat()
+    require(info.st_uid == os.getuid() and not info.st_mode & 0o077)
+    if path.exists():
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.getuid() and not info.st_mode & 0o077)
+    if hasattr(args, "files"):
+        sys.stdout.buffer.write(encode(build(path, args.files)))
+        return
+    with connect(path) as db:
+        db.execute("CREATE VIRTUAL TABLE temp.query_terms USING fts5(text)")
+        db.execute("CREATE VIRTUAL TABLE temp.tokens USING fts5vocab(query_terms,instance)")
+        if args.stream:
+            while line := sys.stdin.buffer.readline(1922):
+                require(line.endswith(b"\n"))
+                sys.stdout.buffer.write(encode(search(db, args, line[:-1].decode("utf-8"))))
+                sys.stdout.buffer.flush()
+        else:
+            text = args.query if args.query != "-" else sys.stdin.read(481)
+            sys.stdout.buffer.write(encode(search(db, args, text)))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (ValueError, AttributeError, TypeError, KeyError, IndexError, OSError, sqlite3.Error, RuntimeError, OverflowError):
+        raise SystemExit("Check export format, input limits, private file permissions and SQLite FTS5 support.") from None
