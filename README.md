@@ -71,7 +71,7 @@ Check the exit status and the printed receipt before using the file. A failed pr
 
 | Goal | Guides |
 | --- | --- |
-| Find the original | [Institutions](#find-a-publisher-or-institution) · [Papers](#find-a-particular-arxiv-paper-or-pdf) · [Scans](#find-the-page-that-mentions-a-name) · [Archives](#find-an-internet-archive-record-or-an-earlier-page) · [Citations](#check-what-research-actually-read) |
+| Find the original | [Institutions](#find-a-publisher-or-institution) · [Papers and textbooks](#find-papers-textbooks-and-archive-files) · [Scans](#find-the-page-that-mentions-a-name) · [Archives](#find-an-internet-archive-record-or-an-earlier-page) · [Citations](#check-what-research-actually-read) |
 | Find components | [CAD files](#find-a-cad-part-by-number) · [Standards](#check-standards-and-review-agent-resources) |
 | Investigate software | [API definitions](#find-the-definition-of-an-api-symbol) · [Pull requests and tests](#find-pull-requests-and-tests-in-a-public-github-repository) · [Models and datasets](#trace-a-hugging-face-repository-to-a-paper-and-back) |
 | Find practical help | [Public services](#find-public-services-in-english-or-spanish) · [Funding and jobs](#find-funding-jobs-and-free-courses) · [Public records](#look-up-a-public-record) · [Prices](#look-up-us-monthly-prices-and-indicators) |
@@ -471,6 +471,46 @@ python3 -I scripts/lss-records --lss target/release/lss bitcoin 4a5e1e4baab89f3a
 - Index reads SP500 or NASDAQCOM from [FRED](https://fred.stlouisfed.org/). Omit the date for a recent window. No interpolation, price targets or live quotes.
 - Bitcoin accepts one public mainnet address or transaction ID. [Blockstream](https://blockstream.info/) receives the lookup. A transaction's total output includes possible change. An address can represent part of a wallet. Neither proves identity.
 
+## Poll public market observations
+
+Use the latest regular market observation for a US ticker or the last trade for BTC-USD or ETH-USD. The public providers see the requested symbol.
+
+```sh
+python3 -I scripts/lss-records --lss target/release/ms quote AAPL
+python3 -I scripts/lss-records --lss target/release/ms ticker BTC-USD
+```
+
+Each call prints one JSON record. Yahoo Finance and Coinbase Exchange can delay or decline requests. Treat `observed_utc` as the provider timestamp. `fetched_utc` records retrieval. A record older than five minutes at fetch time has `stale: true`, including after market close. Recompute age from `observed_utc` on every read because a missed poll leaves the previous file in place. Reject future or stale times and check the symbol, currency and source.
+
+For a Linux cron feed, create a private directory with `mkdir -m 700 "$HOME/market-feed"`. Save this as `$HOME/market-feed/update.sh` and set the absolute checkout path. Use your own directory without other writers.
+
+```sh
+set -eu
+umask 077
+repo=/absolute/path/to/checkout
+cd "$HOME/market-feed"
+exec 9>poll.lock
+flock -n 9 || exit 1
+tmp=$(mktemp ./quote.XXXXXXXX)
+trap 'rm -f "$tmp"' EXIT
+/usr/bin/python3 -I "$repo/scripts/lss-records" --lss "$repo/target/release/ms" quote AAPL >"$tmp"
+test -s "$tmp"
+mv -f "$tmp" quote.json
+```
+
+Run `/bin/sh "$HOME/market-feed/update.sh"` once and check `quote.json`. To opt in, add `*/5 * * * * /bin/sh "$HOME/market-feed/update.sh"` to your crontab. Remove that line to stop. Point a read-only agent at the JSON file. The example keeps one snapshot and takes no trading actions.
+
+## Look up a DOI or ISBN
+
+Use one public identifier at a time. Frontier sends a recognized DOI to OpenAlex or an ISBN to Open Library. It checks the returned identifier before showing a record.
+
+```sh
+ms search --sources builtin:frontier --no-cache --json -- "https://doi.org/10.1038/sdata.2016.18"
+ms search --sources builtin:frontier --no-cache --json -- "ISBN: 978-0-262-03384-8"
+```
+
+A DOI starts with `10.` and 4 to 9 digits, then a slash and 1 to 200 ASCII letters, digits or `-._()/` characters. Complete `.` and `..` path segments are excluded. A bare DOI or `doi:` prefix also works. Use a contiguous ISBN-10 or ISBN-13, or prefix a spaced number with `ISBN:`. ISBN-10 lookups use the equivalent 978 number. After a valid ISBN, a hyphen with spaces on both sides introduces a title. For example, `ISBN: 9780306404 - 101 Dalmatians` runs an ordinary search. Use attached hyphens or spaces alone to group digits. Check the title and publisher too. A catalog can group multiple bindings, and a record does not guarantee a download. For a title search, use words without an identifier prefix.
+
 ## Find a card in an unindexed census reel
 
 For the 1920 US census, look up a [Soundex surname code](https://www.archives.gov/research/census/soundex). The first command sends only the state series and fixed catalog options to Internet Archive. The second works offline for any sorted Archive scan.
@@ -563,6 +603,29 @@ Run `lss search --sources builtin:goodreads --timeout-ms 10000 --json -- "Middle
 LSS sends the public title, author or ISBN to [Open Library](https://openlibrary.org/dev/docs/api/search). It checks up to 15 works in catalog order. The first usable edition with its own Goodreads ID gets `scope: edition`. Otherwise `scope: work` means the ID belongs to a related edition and the language or printing can differ. Check the Open Library record in `url` before using `goodreads_url`. Missing IDs can mean no hits. This search never opens Goodreads or collects reviews or ratings.
 
 Use this for occasional lookups. Each process spaces these requests at least one second apart. Coordinate separate processes and follow [Open Library's usage limits](https://openlibrary.org/developers/api). For a private shelf, import your own Goodreads CSV offline with `python3 -I scripts/lss-evidence --db shelf.db import shelf --format csv < books.csv`. Search it with `python3 -I scripts/lss-evidence --db shelf.db search --local --batch shelf "Middlemarch"`. The local database is unencrypted.
+
+## Find papers, textbooks and archive files
+
+```sh
+ms search --no-cache --sources openalex --json -- "solar cell efficiency filetype:pdf"
+ms search --no-cache --sources open_textbooks --json -- "linear algebra filetype:pdf"
+ms search --no-cache --sources archive --json -- "Pride Prejudice filetype:torrent"
+```
+
+Use `papers` for broader discovery, `open_textbooks` for OpenAlex open-access books, and `doab` for the Directory of Open Access Books. Open-access books include research monographs. Check the title, edition and table of contents before treating one as a textbook.
+
+For OpenAlex hits, check `meta.doi` or `meta.openalex_id` to identify the work. Look for `meta.pdf_url` and up to three other copies in `meta.alternative_pdf_urls`. A repository link can expire or contain a preface, abstract or earlier draft. Compare the downloaded pages with the publication record and check reuse terms. Drop `filetype:pdf` to include records without a known PDF.
+
+For a torrent hit, open `meta.metadata_url` and check the item's current `files` list for the exact name and **Archive BitTorrent** format. The conventional `meta.torrent_url_candidate` can be missing or outdated. Check the item and its rights before downloading. Saving the descriptor does not download the collection or contact peers. A separate torrent client can expose your IP to peers.
+
+To keep an authorized file, inspect the URL first, then [save it](#save-a-web-page-or-download-a-file) to a directory you control. For example, after setting `url` to the selected public link:
+
+```sh
+mkdir -p downloads
+printf '%s\n' "$url" | ms save --direct - -o downloads --name reference --json
+```
+
+Direct mode reveals your IP to the server. Inspect the receipt and actual file type before opening it. An HTML page can be saved as Markdown and an unrecognized descriptor can have a `.bin` suffix.
 
 ## Find a particular arXiv paper or PDF
 
@@ -814,6 +877,25 @@ A precise public query can replace Hacker News with one direct lookup. Try `Pyth
 - Wikidata receives title candidates for an English or Japanese website request. Its listing is a lead and may be stale.
 
 Both `search` and `research` wait for all six provider outcomes within their individual timeouts. The route skips the search response cache, custom presets and automatic follow-up searches. Research can still read pages and use configured reranking. Results without a matching word drop out, except when both query and result contain non-ASCII text. These possible segmentation mismatches rank last. More distinct matching words rank first, followed by different hosts within a tie. Provider counts precede filtering. No index verifies truth or completeness.
+
+#### Find a work and check its credit
+
+```bash
+ms search --sources builtin:frontier --limit 6 --json -- "Hokusai woodblock art"
+ms search --sources builtin:frontier --limit 6 --json -- "Apollo 11 footage"
+ms search --sources builtin:frontier --limit 6 --json -- "Lincoln quotations"
+ms search --sources builtin:frontier --limit 6 --json -- "robin bird recordings"
+```
+
+Frontier uses two of its six slots for likely sources. Paintings and photographs go to Wikimedia Commons and Openverse. Film searches use Internet Archive and Commons. Audio searches use Internet Archive and Openverse. For a query like `Hokusai woodblock art`, image catalogs can search just `Hokusai woodblock`. For an unambiguous, unquoted format request, Frontier favors media whose title or credit matches the full subject. At equal coverage, labels such as commentary, trailer, remix or hoax in a title or description lower the rank unless requested. Check each record for authenticity and rights. For quotations or lyrics, try the title and creator to find catalog leads from Project Gutenberg and the Library of Congress. For public posts, use compact search with `kind: social`. Check the cited page before attributing a work. A matching credit can belong to a different person with the same name.
+
+To build a timeline, keep each record’s URL, credited name, work or post title, date and supporting passage together. Label dates and places by what the record documents, such as an exhibition, collection or publication. A museum location does not establish where the artist lived. Keep conflicting records separate.
+
+For text you already have permission to compare, pipe your query and one source per line to [offline quotation search](docs/local.md). It returns matching byte ranges without sending the words to public indexes.
+
+```bash
+printf '%s\n' '{"query":"the lantern stood beside the garden gate"}' '{"text":"At dusk the lantern stood beside the garden gate."}' | ms local quotes
+```
 
 #### Check new papers, public reporting and place names
 
@@ -1216,14 +1298,23 @@ with subprocess.Popen(
     [sys.executable, "-I", "scripts/lss-evidence", "--db", "records.db", "search-stream"],
     stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, encoding="utf-8",
 ) as search:
-    for request in [{"query": "Oak Street", "phrase": True},
-                    {"query": "Vega Oak", "near": 3, "source": "csv", "limit": 2}]:
-        print(json.dumps(request), file=search.stdin, flush=True)
+    def ask(request):
+        print(json.dumps(request, ensure_ascii=False), file=search.stdin, flush=True)
         reply = json.loads(search.stdout.readline())
         if "error" in reply:
             raise RuntimeError(reply["error"])
-        print([(hit["batch"], hit["locator"]) for hit in reply["hits"]])
+        return reply
+
+    hits = ask({"query": "Oak Street", "phrase": True, "refs": True})["hits"]
+    for hit in hits:
+        check = ask({"evidence_ref": hit["evidence_ref"], "quote": "Oak Street"})
+        if check["status"] == "matched":
+            print(check["batch"], check["locator"], check["start_byte"], check["end_byte"])
 ```
+
+Set `refs` to `true` to check quotations in any local record type. Send the returned reference and a literal, case-sensitive `quote` of 1 to 480 characters with some non-whitespace text. A match gives the first UTF-8 byte range in the cleaned body, starting at zero and excluding the end. The locator comes from the stored row, including the full locator for trials. Search can match a title or ignore accents, so a quote can be `absent` even on a search hit.
+
+A `stale` result means the row disappeared or its contents no longer match the reference. Search again after refreshing the collection. References bind a row number to a digest of the stored fields. Identical rows at the same position can still match after a rebuild. This checks wording in the local copy. Check the original for OCR and cleanup errors, and corroborate claims independently. A reference provides no access control or proof of authenticity.
 
 Send one UTF-8 JSON object per line, up to 4096 bytes including the newline. For a search, only the string `query` is required. To reopen a page, send just its `page_ref` field. The same query and output limits apply as in `search-many`. Set `source` to `notes`, `csv`, `gedcom`, `pages` or `trials`, `batch` to an import name and `limit` to 1 through 20 (default 4). A malformed request returns `invalid_request`. An unreadable or wrong index returns `index_unavailable`. Both allow a new request. An oversized or unterminated line ends the process with an error. Close stdin to finish.
 

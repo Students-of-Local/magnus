@@ -553,6 +553,26 @@ def page_ref(key, row):
     return f"{key}." + hashlib.sha256(encode(row)).hexdigest()
 
 
+def evidence_row(db, key):
+    return db.execute(
+        "SELECT source,url,title,body,locator,batch FROM evidence WHERE rowid=?", (key,)
+    ).fetchone()
+
+
+def check_quote(db, key, ref, quote):
+    row = evidence_row(db, key)
+    if not row or row[0] not in LOCAL or "v1." + page_ref(key, row) != ref:
+        return dict(safety_notice=NOTICE, status="stale")
+    source, _, _, body, locator, batch = row
+    result = dict(safety_notice=NOTICE, status="absent", evidence_ref=ref,
+                  source=source, locator=locator, batch=batch)
+    pos = body.find(quote)
+    if pos >= 0:
+        start = len(body[:pos].encode())
+        result.update(status="matched", start_byte=start, end_byte=start + len(quote.encode()))
+    return result
+
+
 def page_row(db, key):
     return db.execute(
         "SELECT batch,locator,body FROM evidence WHERE rowid=? AND source='pages'", (key,)
@@ -572,6 +592,9 @@ def read_page(db, key, ref):
         return dict(safety_notice=NOTICE, record=None)
     batch, locator, body = row
     return dict(safety_notice=NOTICE, batch=batch, locator=locator, record=body)
+
+
+EVIDENCE_FTS = "evidence USING fts5(source UNINDEXED,url UNINDEXED,title,body,locator UNINDEXED,batch UNINDEXED)"
 
 
 def replace(path, label, fmt=None):
@@ -600,9 +623,7 @@ def replace(path, label, fmt=None):
             require(len(records) < 20000 and (row[2] or row[3]))
             records.append((*row, label))
     with open_db(path, True, bool(fmt)) as db:
-        db.execute(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS evidence USING fts5(source UNINDEXED,url UNINDEXED,title,body,locator UNINDEXED,batch UNINDEXED)"
-        )
+        db.execute("CREATE VIRTUAL TABLE IF NOT EXISTS " + EVIDENCE_FTS)
         db.execute("DELETE FROM evidence WHERE batch=?", (label,))
         db.executemany("INSERT INTO evidence VALUES(?,?,?,?,?,?)", records)
     return {"indexed": len(records), **result}
@@ -641,14 +662,15 @@ EVENTS = ("BIRT", "DEAT", "MARR", "BURI", "BAPM")
 
 def place_words(value):
     folded = unicodedata.normalize("NFD", value.casefold())
-    # Keep attached vowel signs and other class-zero marks within a word.
+    # Keep attached class-zero marks and viramas (combining class 9).
+    # Dropping the virama would make क्ल match कल.
     words = []
     current = []
     for char in folded:
         if char.isalnum():
             current.append(char)
         elif unicodedata.category(char).startswith("M"):
-            if current and not unicodedata.combining(char):
+            if current and unicodedata.combining(char) in (0, 9):
                 current.append(char)
         elif current:
             words.append("".join(current))
@@ -700,6 +722,17 @@ def event_filter(args):
     return accepts
 
 
+def standard_content(db):
+    # Only use the shadow column positions for our exact default FTS5 layout.
+    # Unknown SQLite layouts and external content use the virtual columns.
+    rows = db.execute("SELECT name,sql FROM main.sqlite_schema WHERE type='table' "
+                      "AND name IN ('evidence','evidence_content')")
+    return dict(rows) == {
+        "evidence": "CREATE VIRTUAL TABLE " + EVIDENCE_FTS,
+        "evidence_content": "CREATE TABLE 'evidence_content'(id INTEGER PRIMARY KEY, c0, c1, c2, c3, c4, c5)",
+    }
+
+
 def matches(db, args, query):
     where = "FROM evidence WHERE evidence MATCH ? AND (? IS NULL OR source=?) AND (? IS NULL OR batch=?)"
     params = (query, args.source, args.source, args.batch, args.batch)
@@ -723,7 +756,19 @@ def matches(db, args, query):
 
         # Late winners can evict every earlier candidate. Finish ranking
         # before generating snippets in the same open_db read transaction.
-        ranked = f"SELECT rowid {where} ORDER BY {score},{PUBLIC_URL},locator,batch,rowid LIMIT ?"
+        if args.source is None and args.batch is None and standard_content(db):
+            # Let SQLite seek the metadata directly instead of executing an FTS
+            # content query for every candidate. On a missing row, consult FTS
+            # so an inconsistent index still reports its normal read error.
+            ranked = (
+                "SELECT evidence.rowid FROM evidence LEFT JOIN main.evidence_content AS c "
+                "ON c.id=evidence.rowid WHERE evidence MATCH ? "
+                f"ORDER BY {score},CASE WHEN c.id IS NULL THEN {PUBLIC_URL} "
+                "WHEN c.c0='gedcom' THEN NULL ELSE c.c1 END,c.c4,c.c5,evidence.rowid LIMIT ?"
+            )
+            params = (query,)
+        else:
+            ranked = f"SELECT rowid {where} ORDER BY {score},{PUBLIC_URL},locator,batch,rowid LIMIT ?"
         keys = db.execute(ranked, (*params, args.limit + 1)).fetchall()
         excerpt = f"SELECT rowid,{EXCERPT} FROM evidence WHERE rowid=? AND evidence MATCH ?"
         for key, in keys:
@@ -783,8 +828,14 @@ def lookup(db, args, query):
             pointer, posted, stamp, digest = locator.split()
             hits[-1].update(title=url.rsplit("/", 1)[-1], locator=pointer, last_update_posted=posted,
                             imported_at=stamp, input_sha256=digest)
+        row = None
+        if args.local and getattr(args, "refs", False):
+            row = evidence_row(db, key)
+            require(row and row[0] in LOCAL)
+            hits[-1]["evidence_ref"] = "v1." + page_ref(key, row)
         if args.local and source == "pages":
-            hits[-1]["page_ref"] = page_ref(key, page_row(db, key))
+            page = (row[5], row[4], row[3]) if row else page_row(db, key)
+            hits[-1]["page_ref"] = page_ref(key, page)
         # Reserve room for continuation before committing the row. The
         # cursor must point to the last delivered match, never the lookahead.
         budget = dict(result, next_after=key) if paging else result
@@ -849,7 +900,7 @@ def replies(args, queries):
 
 def stream_query(path, data):
     require(isinstance(data, dict) and "query" in data)
-    require(data.keys() <= {"query", "source", "batch", "phrase", "near", "limit", "order", "after", "lead_sponsor", "event", "year", "place"})
+    require(data.keys() <= {"query", "refs", "source", "batch", "phrase", "near", "limit", "order", "after", "lead_sponsor", "event", "year", "place"})
     require("after" not in data or data["after"] is not None)
     after = page_start(True, data.get("order", "ranked"), data.get("after"))
     if "source" in data:
@@ -863,6 +914,8 @@ def stream_query(path, data):
         require(type(data["near"]) is int)
     query = match_query(data["query"], phrase, data.get("near"))
     args = argparse.Namespace(db=path, local=True, source=data.get("source"), batch=data.get("batch"), limit=limit, after=after)
+    args.refs = data.get("refs", False)
+    require(type(args.refs) is bool)
     args.lead_sponsor = data.get("lead_sponsor", False)
     require(type(args.lead_sponsor) is bool and (not args.lead_sponsor or args.source == "trials"))
     for key in ("event", "year", "place"):
@@ -878,6 +931,12 @@ def stream_reply(path, raw):
         data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=invalid_constant)
         if isinstance(data, dict) and data.keys() == {"page_ref"}:
             key = page_key(data["page_ref"])
+        elif isinstance(data, dict) and data.keys() == {"evidence_ref", "quote"}:
+            ref, quote = data["evidence_ref"], data["quote"]
+            require(isinstance(ref, str) and ref.startswith("v1."))
+            key = page_key(ref[3:])
+            require(isinstance(quote, str) and quote.strip() and len(quote) <= 480)
+            quote.encode("utf-8")
         else:
             key = None
             args, query = stream_query(path, data)
@@ -887,7 +946,10 @@ def stream_reply(path, raw):
     try:
         if key is not None:
             with open_db(path, False, True) as db:
-                line = encode(read_page(db, key, data["page_ref"]))
+                if "page_ref" in data:
+                    line = encode(read_page(db, key, data["page_ref"]))
+                else:
+                    line = encode(check_quote(db, key, ref, quote))
                 require(len(line) <= MAX_OUTPUT)
                 return line
         return replies(args, [query])[0]

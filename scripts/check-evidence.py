@@ -234,6 +234,22 @@ class Index(unittest.TestCase):
         self.cli("search", "Ada", "--local", "--source", "gedcom", "--year", "1880", ok=False)
         self.cli("search", "Ada", "--event", "BIRT", ok=False)
 
+    def test_place_virama(self):
+        self.load("gedcom", """0 HEAD
+0 @I1@ INDI
+1 NAME Ada /Vale/
+1 BIRT
+2 PLAC क्ल ক্ত
+0 @I2@ INDI
+1 NAME Ada Rose /Vale/
+1 BIRT
+2 PLAC कल কত
+0 TRLR""".encode())
+        flags = ["--local", "--source", "gedcom"]
+        for place, key in [("क्ल", "@I1@"), ("कल", "@I2@"), ("ক্ত", "@I1@"), ("কত", "@I2@")]:
+            hits = self.cli("search", "Ada", *flags, "--event", "BIRT", "--place", place)["hits"]
+            self.assertEqual([h["locator"] for h in hits], [key])
+
     def test_event_place_words_and_legacy_phrase(self):
         self.load("gedcom", """0 HEAD
 0 @I@ INDI
@@ -977,6 +993,10 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertTrue(model["items"][2]["missing"])
         self.assertEqual(model["items"][2]["parent"], "@F@")
         page = render(tree)
+        self.assertIn(b'li li:not(:last-child):after{top:36px;bottom:0}', page)
+        self.assertNotIn(b'li li:after{top:36px;bottom:0}', page)
+        self.assertIn(b'<article class="family"><small>FAMC ', page)
+        self.assertEqual(page.count(b'fit-content(32%)'), 2)
         for token in (b"Partial view", b"Ada Example", b"Unresolved link", b"FAMC", b"@M@"):
             self.assertIn(token, page)
         self.load("notes", b"Field <script>test</script>\n", "notes")
@@ -1515,6 +1535,80 @@ runpy.run_path(sys.argv[0],run_name='__main__')"""
         self.assertEqual(len(self.cli("search", "Eva Oak")["hits"]), 1)
         self.assertFalse(self.cli("search", "Eva Oak", "--near", "50")["hits"])
 
+    def test_stream_refs(self):
+        self.load("notes", "été 🚲 Oak Oak".encode(), "memo")
+        self.load("csv", b"entry\nOak\n", "table")
+        self.load("gedcom", b"0 HEAD\n0 @I9666@ INDI\n1 NAME Oak\n0 TRLR", "tree")
+        self.load("pages", b"Oak", "book")
+        self.load("trials", self.study(), "trial")
+
+        def send(*requests):
+            raw = b"".join(json.dumps(q).encode() + b"\n" for q in requests)
+            proc = subprocess.run([sys.executable, "-I", tool, "--db", self.db, "search-stream"],
+                                  input=raw, capture_output=True, check=True, timeout=10)
+            lines = proc.stdout.splitlines(keepends=True)
+            self.assertEqual(len(lines), len(requests))
+            self.assertTrue(all(len(line) <= 16384 for line in lines))
+            return list(map(json.loads, lines))
+
+        for source in ("notes", "csv", "gedcom", "pages", "trials"):
+            quote = "Étoile" if source == "trials" else "Oak"
+            q = dict(query=quote, source=source)
+            plain, extra = send(q, dict(q, refs=True))
+            refs = [hit.pop("evidence_ref") for hit in extra["hits"]]
+            self.assertEqual(plain, extra)
+            check = dict(evidence_ref=refs[0], quote=quote)
+            match, absent = send(check, dict(check, quote=quote.lower()))
+            self.assertEqual(match["status"], "matched")
+            self.assertEqual(match["source"], source)
+            self.assertEqual(set(match), set(absent) | {"start_byte", "end_byte"})
+            self.assertEqual(match["evidence_ref"], refs[0])
+            with closing(sqlite3.connect(self.db)) as db:
+                stored = db.execute("SELECT batch,locator FROM evidence WHERE rowid=?",
+                                    (int(refs[0].split(".")[1]),)).fetchone()
+            for reply in (match, absent):
+                self.assertEqual((reply["batch"], reply["locator"]), stored)
+            self.assertEqual(match["end_byte"] - match["start_byte"], len(quote.encode()))
+            self.assertEqual(absent["status"], "absent")
+            self.assertEqual(set(absent), {"status", "source", "batch", "locator", "evidence_ref", "safety_notice"})
+            if source == "notes":
+                self.assertEqual(match["start_byte"], len("été 🚲 ".encode()))
+                memo = check
+        for bad in send(*[dict(check, quote=v) for v in (" ", 3, "\ud800", "x"*481)],
+                        dict(check, query="Oak"), dict(q, refs=1), dict(q, refs=None),
+                        dict(check, evidence_ref="v1.9223372036854775808." + "f"*64)):
+            self.assertEqual(bad, {"error": "invalid_request"})
+        stale = dict(status="stale", safety_notice=match["safety_notice"])
+        with closing(sqlite3.connect(self.db)) as db:
+            db.execute("UPDATE evidence SET source='csv' WHERE batch='memo'")
+            db.commit()
+            self.assertEqual(send(memo), [stale])
+            db.execute("UPDATE evidence SET source='notes' WHERE batch='memo'")
+            db.commit()
+            self.assertEqual(send(memo)[0]["status"], "matched")
+            for field in ("source", "url", "title", "body", "locator", "batch"):
+                original = db.execute(f"SELECT {field} FROM evidence WHERE batch='memo'").fetchone()[0]
+                db.execute(f"UPDATE evidence SET {field}=coalesce({field},'')||'x' WHERE batch='memo'")
+                db.commit()
+                self.assertEqual(send(memo), [stale])
+                db.execute(f"UPDATE evidence SET {field}=? WHERE batch LIKE 'memo%'", (original,))
+                db.commit()
+                self.assertEqual(send(memo)[0]["status"], "matched")
+            db.execute("DELETE FROM evidence WHERE batch='memo'")
+            db.commit()
+        self.assertEqual(send(memo), [stale])
+        self.load("notes", ("Oak " + "葉"*530 + "\n").encode()*25, "long")
+        q = dict(query="Oak", batch="long", refs=True, order="index", limit=20)
+        seen = []
+        while len(seen) < 25:
+            result, = send(q)
+            self.assertTrue(result["hits"])
+            seen.extend(h["locator"] for h in result["hits"])
+            if not result["more"]:
+                break
+            q["after"] = result["next_after"]
+        self.assertEqual(seen, [f"line {n}" for n in range(1, 26)])
+
     def test_stream_observes_refresh_and_rechecks_index(self):
         self.load("notes", b"Oak near Eva", "village")
         self.load("csv", b"entry\n\"Oak near\nEva\"\n", "register")
@@ -1552,15 +1646,20 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
                 with closing(sqlite3.connect(self.db, timeout=0)) as writer:
                     writer.execute("BEGIN EXCLUSIVE")
                     writer.rollback()
+                receipt = ask(dict(query, refs=True))["hits"][0]["evidence_ref"]
+                check = dict(evidence_ref=receipt, quote="Oak")
                 self.abort_on_fail()
                 self.load("notes", b"inserted\nfail", "village", ok=False)
                 self.assertEqual(len(ask(query)["hits"]), 1)
                 self.assertFalse(ask({"query":"inserted"})["hits"])
+                self.assertEqual(ask(check)["status"], "matched")
                 self.load("notes", b"Pine", "village")
+                self.assertEqual(ask(check)["status"], "stale")
                 self.assertEqual(ask(query)["hits"], [])
                 self.assertEqual(ask({"query":"Pine"}), self.cli("search", "--local", "Pine"))
                 if os.name == "posix":
                     self.db.chmod(0o644)
+                    self.assertEqual(ask(check), {"error":"index_unavailable"})
                     self.assertEqual(ask({"query":"Pine"}), {"error":"index_unavailable"})
                     self.assertEqual(ask({"page_ref": ref}), {"error":"index_unavailable"})
                     self.db.chmod(0o600)
@@ -1658,6 +1757,84 @@ runpy.run_path(sys.argv[0], run_name='__main__')"""
         self.assertEqual(spy.call_count, 2)
         self.assertEqual(len(lines), 4)
         self.assertEqual(lines[:2], lines[2:])
+
+    def test_ranked_local_metadata_reads(self):
+        import runpy
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        self.load("notes", b"atlas common\n" * 500)
+        module = runpy.run_path(str(tool))
+        lookup = module["lookup"]
+        args = SimpleNamespace(local=True, source=None, batch=None, limit=3, after=None, refs=True)
+        with closing(sqlite3.connect(self.db)) as db:
+            db.executemany("INSERT INTO evidence VALUES('gedcom',?,'','atlas common',?,'tree')",
+                           [(f"hidden{9-i}", f"@I{i}@") for i in range(6)])
+            db.execute("INSERT INTO evidence VALUES('csv',NULL,'atlas','atlas','row 2','other')")
+            db.commit()
+            trace = []
+            db.set_trace_callback(trace.append)
+
+            def run():
+                trace.clear()
+                result = lookup(db, args, '"atlas"')
+                reads = sum(s.startswith("--") and "evidence_content" in s for s in trace)
+                return result, reads
+
+            fast, count = run()
+            self.assertTrue(any("JOIN main.evidence_content" in sql for sql in trace))
+            self.assertEqual([r["locator"] for r in fast["hits"]], ["row 2", "@I0@", "@I1@"])
+            self.assertTrue(fast["more"])
+            self.assertLess(count, 20)
+            with patch.dict(lookup.__globals__, standard_content=lambda _: False):
+                original, baseline = run()
+            self.assertEqual(original, fast)
+            if baseline:  # Some SQLite builds omit virtual table statements from tracing.
+                self.assertGreaterEqual(baseline, 500)
+            db.execute("DELETE FROM evidence")
+            db.executemany("INSERT INTO evidence VALUES('notes',?,'','atlas',?,?)", [
+                ("z", "first", "a"), ("a", "line", "b"), ("a", "line", "a"),
+                ("b", "first", "z"), ("a", "other", "a"),
+            ])
+            ties, _ = run()
+            self.assertEqual([(h["url"], h["locator"], h["batch"]) for h in ties["hits"]],
+                             [("a", "line", "a"), ("a", "line", "b"), ("a", "other", "a")])
+            with patch.dict(lookup.__globals__, standard_content=lambda _: False):
+                self.assertEqual(run()[0], ties)
+            db.rollback()
+            for args.source, args.batch in [("notes", None), (None, "tree"), ("csv", "other")]:
+                filtered, _ = run()
+                with patch.dict(lookup.__globals__, standard_content=lambda _: False):
+                    self.assertEqual(run()[0], filtered)
+
+    def test_ranked_local_external_content_and_failed_probe(self):
+        import runpy
+        from types import SimpleNamespace
+
+        module = runpy.run_path(str(tool))
+        args = SimpleNamespace(local=True, source=None, batch=None, limit=3, after=None)
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.execute("CREATE VIRTUAL TABLE " + module["EVIDENCE_FTS"])
+            self.assertTrue(module["standard_content"](db))
+            db.execute("ALTER TABLE evidence_content ADD COLUMN unexpected")
+            self.assertFalse(module["standard_content"](db))
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE records(source,url,title,body,locator,batch);
+                INSERT INTO records VALUES('notes',NULL,'','atlas','line 1','town');
+                CREATE VIRTUAL TABLE evidence USING fts5(source UNINDEXED,url UNINDEXED,title,body,
+                                                         locator UNINDEXED,batch UNINDEXED,content=records);
+                INSERT INTO evidence(evidence) VALUES('rebuild');
+                CREATE TABLE 'evidence_content'(id INTEGER PRIMARY KEY, c0, c1, c2, c3, c4, c5);
+            """)
+            self.assertFalse(module["standard_content"](db))
+            result = module["lookup"](db, args, '"atlas"')
+            self.assertEqual(result["hits"][0]["locator"], "line 1")
+            db.set_authorizer(lambda op, table, *rest: sqlite3.SQLITE_DENY
+                              if op == sqlite3.SQLITE_READ and table in ("sqlite_master", "sqlite_schema")
+                              else sqlite3.SQLITE_OK)
+            with self.assertRaises(sqlite3.DatabaseError):
+                module["lookup"](db, args, '"atlas"')
 
     def test_ranked_local_formats_only_finalists(self):
         import runpy
