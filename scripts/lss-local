@@ -189,8 +189,12 @@ def build(path, files):
     return {"indexed": count, "skipped": skipped}
 
 
+PHONE_PAIRS = {"(": ")", "（": "）"}
+PHONE_MARKS = "+＋.−" + "".join(PHONE_PAIRS) + "".join(PHONE_PAIRS.values())
+
+
 def phone_char(char):
-    return char.isdecimal() or char in "+().−" or unicodedata.category(char) == "Pd"
+    return char.isdecimal() or char in PHONE_MARKS or unicodedata.category(char) == "Pd"
 
 
 def boundary(text):
@@ -202,7 +206,12 @@ def boundary(text):
             # A labeled email field can follow '=' even though '=' is valid in a local part.
             return re.compile(re.escape(text) + right), "mail"
         elif all(c == " " or phone_char(c) for c in text):
-            # Adjacent numeric groups belong to the phone number. A dotted IP is a separate field.
+            # A bracketed area code can touch a digit without a space.
+            # Keep the literal match so phone_context can flag the fragment.
+            if text[:1] in PHONE_PAIRS:
+                left = rf"(?:(?<=\d)|{left})"
+            if text[-1:] in PHONE_PAIRS.values():
+                right = rf"(?:(?=\d)|{right})"
             return re.compile(left + re.escape(text) + right), "phone"
     else:
         if address.version == 6:
@@ -219,6 +228,8 @@ def address(token):
 
 
 def network_field(token):
+    # Remove sentence wrappers only for IP parsing, never for literal matching.
+    token = token.strip('().!?…。（）！？“”‘’«»"\'')
     if address(token.strip("[]")):
         return True
     host, sep, port = token.rpartition(":")
@@ -252,10 +263,15 @@ def adjacent_number(body, edge, step):
         size = 0
         while size < len(token) and phone_char(near_first[size]):
             size += 1
-        # Once the neighboring digits are present, annotations beyond
-        # those digits (including extension markers) cannot rule them out.
         if not size:
             return False
+        # Room2 and 2nd are words. A punctuation-separated annotation
+        # or a phone extension (0958x123) still leaves a numeric group.
+        if size < len(token) and near_first[size - 1].isdecimal():
+            other = near_first[size]
+            word = other.isalnum() or other == "_" or unicodedata.category(other).startswith("M")
+            if word and not (step > 0 and re.match(r"(?i)(?:x|ext(?:ension)?[.]?)\d", near_first[size:size + 12])):
+                return False
         group = token[:size] if step > 0 else token[-size:]
         if address(group.rstrip(".")):
             return False
@@ -269,7 +285,7 @@ def adjacent_number(body, edge, step):
 def phone_context(body, start, end):
     # Look past enclosing punctuation before deciding whether this is
     # a whole number, an area code or one of several adjacent groups.
-    while start and end < len(body) and body[start - 1] == "(" and body[end] == ")":
+    while start and end < len(body) and PHONE_PAIRS.get(body[start - 1]) == body[end]:
         start -= 1
         end += 1
     for edge, step in ((start - 1, -1), (end, 1)):

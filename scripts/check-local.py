@@ -231,6 +231,29 @@ def test_phone_neighbors(folder):
         assert sorted(h["line"] for h in result["possible"]) == possible, query
 
 
+def test_phone_fields(folder):
+    path = folder / "fields.txt"
+
+    def check(rows, queries):
+        path.write_text("\n".join(rows), encoding="utf-8")
+        call("build", path)
+        for query, exact, possible in queries:
+            result = call("search", "--literal", query, "--limit", "10")
+            assert sorted(h["line"] for h in result["hits"]) == exact, query
+            assert sorted(h["line"] for h in result["possible"]) == possible, query
+
+    check(["Room2 555-0100", "555-0100 2nd floor", "Hall２ 555-0100", "555-0100 4ème",
+           "555-0100 0958", "555-0100 0958/office", "555-0100 0958x123", "555-0100 0958ext.123"],
+          [("555-0100", [1, 2, 3, 4], [5, 6, 7, 8])])
+    check(["（03） 1234 5678", "（03）1234 5678", "（1234 5678）", "12 （1234 5678）",
+           "（03）, 1234 5678", "（03） 1234 5678 90", "(03) 1234 5678", "(03)1234 5678", "1（03）"],
+          [("1234 5678", [3, 5], [1, 2, 4, 6, 7, 8]), ("（03） 1234 5678", [1], [6]),
+           ("（03）", [5], [1, 2, 6, 9]), ("(03)", [], [7, 8]), ("(03) 1234 5678", [7], [])])
+    neighbors = ["2001:db8::1.", "src:2001:db8::1!", "[2001:db8::1]:443。", "192.0.2.1:443.”", "443."]
+    check([text for field in neighbors for text in (field + " 555-0100", "555-0100 " + field)],
+          [("555-0100", list(range(1, 9)), [9, 10])])
+
+
 def test_scoped_addresses(folder):
     path = folder / "scoped.txt"
     for size in (1, 34, 36, 100, 410):
@@ -372,6 +395,7 @@ with tempfile.TemporaryDirectory() as root:
     test_phone_edges(folder)
     test_message_unicode(folder)
     test_phone_neighbors(folder)
+    test_phone_fields(folder)
     test_scoped_addresses(folder)
     test_skipped_unicode(folder)
     test_ambiguous_evidence(folder)
