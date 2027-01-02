@@ -424,10 +424,19 @@ def place_label(name):
     if POSTAL.search(folded) or POSTAL.search(re.sub(r"[ .,'’-]+", " ", folded)):
         return False
     folded = DOTTED_CODE.sub(lambda m: m[0].replace(".", "").replace(" ", ""), folded.rstrip(" .,"))
-    civic = re.sub(r"\b(?:museo|palazzo|teatro|centro|archivio|ospedale|tempio|parco) civico(?= *,| di | del | della |$)", "istituto", folded.casefold())
-    words = " ".join(re.findall(r"\w+", civic))
-    floor = r"(?:primo|secondo|terzo|quarto|quinto|sesto|settimo|ottavo|nono|\w*decimo|\w+esimo|terra|rialzato|ammezzato|seminterrato|interrato|[a-z]{1,2}|[ivxlcdm]+)"
-    if re.search(rf"\b(?:civ(?:ic[oi])? (?!museo |teatro |ospedale )\w+|{floor} piano|piano (?!di |di$){floor})\b", words):
+    words = " ".join(re.findall(r"\w+", folded.casefold()))
+    institution = r"(?:museo|palazzo|teatro|centro|archivio|ospedale|tempio|parco|acquario|cimitero|giardino|stadio|auditorium)"
+    civic = re.sub(rf"\b{institution} civico(?=[ ,’-]+(?:d|di|del|\w{{4,}})\b|$)", "istituto", folded.casefold())
+    if re.search(rf"\bciv(?:ic[oi])? (?!{institution}\b)\w+", " ".join(re.findall(r"\w+", civic))):
+        return False
+    floor = (r"(?:primo|secondo|terzo|quarto|quinto|sesto|settimo|ottavo|nono|\w*decimo|\w+esimo|(?:pen|terz)?ultimo|terra|terreno|"
+             r"rialzato|ammezzato|(?:sem)?interrato|superiore|inferiore|attico|mansardato|sottotetto|sotterraneo|mezzanino|intermedio|nobile|alto|basso|basamento|[a-z]{1,2}|[ivxlcdm]+)")
+    # A geographic complement (Piano di Sorrento) can itself follow a preposition.
+    complement = r"(?:di|del|della|dei|delle|degli|d) (?!(?:sopra|sotto|servizio|ingresso|accesso|mezzo)\b)\w"
+    levels = re.sub(rf"\b(?:di|a|in|da|su|al) (?=piano {complement})", "", words)
+    if re.search(rf"\b(?:{floor} piano|piano (?!{complement}){floor})\b", levels):
+        return False
+    if words.partition(" ")[0] in ITALIAN_ROADS and re.search(rf",[^,]*\bpiano\b(?! {complement})", folded, re.I):
         return False
     # German prepositional street names often lack a road suffix. Keep the original for output.
     folded = re.sub(r"\b(\w{3,})[ -]+(?:am|im|an[ -]+der)[ -]+(main|rhein|oder|breisgau|neckar|bodensee|donau)\b",
