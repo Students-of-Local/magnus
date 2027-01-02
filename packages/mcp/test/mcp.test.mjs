@@ -2288,6 +2288,182 @@ test("offline dataset coverage reports gaps without returning any data", {skip:p
   assert.deepEqual(readdirSync(root),["ms"]);
 });
 
+test("offline inventories never follow snapshot links or trust partial torrent listings", async t => {
+  const { spawnSync } = await import("node:child_process");
+  const { copyFileSync } = await import("node:fs");
+  const dir = mkdtempSync(path.join(tmpdir(), "local-inventory-"));
+  t.after(() => rmSync(dir, { recursive:true, force:true }));
+  const windows = process.platform === "win32";
+  const exe = path.join(dir,windows ? "ms.exe" : "ms");
+  copyFileSync(resolveLssBinary(),exe);
+  if (!windows) chmodSync(exe,0o700);
+  const env = {PATH:process.env.PATH,HOME:dir};
+  if (windows) {
+    env.SystemRoot = process.env.SystemRoot;
+    env.LSS_LOCAL_PYTHON = "python.exe";
+  }
+  const search = (req, raw="", bad=false) => {
+    const line = Buffer.isBuffer(req) ? req : Buffer.from(JSON.stringify(req)+"\n");
+    const input = Buffer.concat([line,Buffer.from(raw)]);
+    const r = spawnSync(exe, ["local","inventory"], {
+      cwd:dir, input, env, encoding:"utf8", timeout:10000,
+    });
+    assert.equal(r.status,bad ? 2 : 0, r.error?.message ?? r.stdout);
+    assert.equal(r.stderr,"");
+    assert.doesNotMatch(r.stdout,/SENTINEL|tracker|outside|secret/i);
+    assert.ok(Buffer.byteLength(r.stdout) <= 32768);
+    const row = JSON.parse(r.stdout);
+    if (bad) assert.deepEqual(Object.keys(row),["error"]);
+    else assert.match(row.safety_notice,/untrusted/i);
+    return row;
+  };
+  const enc = x => Array.isArray(x) ? "l"+x.map(enc).join("")+"e" :
+    typeof x === "object" ? "d"+Object.keys(x).sort().map(k=>enc(k)+enc(x[k])).join("")+"e" :
+    typeof x === "number" ? "i"+x+"e" : Buffer.byteLength(x)+":"+x;
+  const meta = info => enc({announce:"https://tracker.invalid/SENTINEL",info:{
+    name:"data","piece length":1024,pieces:"x".repeat(20), ...info }});
+  const query = {kind:"torrent",query:"train_0001 parquet",limit:1};
+  const file = (...path) => ({length:5,path});
+  const match = file("train-0001.parquet");
+  const files = [file("train-00010.parquet"),file("sub","train_0001.parquet"),match];
+  const hit = search(query,meta({files}));
+  assert.equal(hit.count,1);
+  assert.equal(hit.omitted,1);
+  assert.deepEqual(hit.hits,[{path:"data/train-0001.parquet",entry:"declared",declared_bytes:5}]);
+  assert.equal(search(query,meta({length:3,name:"train_0001.parquet"})).count,1);
+  const request = JSON.stringify(query);
+  const header = n => Buffer.from(request.padEnd(n-1)+"\n");
+  const valid = meta({files});
+  assert.deepEqual(search(header(4096),valid),hit);
+  for (const line of [header(4097),Buffer.from(request),
+      Buffer.from('{"query":"SENTINEL",'+request.slice(1)+"\n"),
+      Buffer.concat([Buffer.from('{"query":"SENTINEL'),Buffer.from([255]),Buffer.from('","kind":"torrent"}\n')])]) {
+    search(line,valid,true);
+  }
+  // Root, info key and dictionary, four key/value pairs, padding key and list.
+  const items = n => enc({info:{length:1,name:"train_0001.parquet","piece length":1,pieces:"x".repeat(20)},
+    padding:Array(n-13).fill("")});
+  assert.equal(search(query,items(150000)).count,1);
+  search(query,items(150001),true);
+  const greek = "α\u0345\u0301.parquet", reordered = "α\u0301\u0345.parquet";
+  const named = (...names) => meta({files:names.map(name => file(name))});
+  assert.equal(search({...query,query:greek},named(reordered)).hits[0]?.path,"data/"+reordered);
+  search(query,named(greek,reordered),true);
+  for (const device of ["NUL.parquet","con.txt","COM1","lpt².log","Aux .csv","PRN.old.txt","conin$","CONOUT$"]) {
+    search(query,named("train_0001.parquet",device),true);
+    search(query,meta({name:device,files}),true);
+    search(query,meta({files:[match,file(device,"part")]}),true);
+  }
+  assert.equal(search(query,meta({files:[file("COM10","train_0001.parquet"),file("console")]})).count,1);
+  const hindi = {...query,query:"दिन",limit:5};
+  assert.deepEqual(search(hindi,named("दिन.parquet","दान.parquet")).hits.map(h=>h.path),["data/दिन.parquet"]);
+  assert.equal(search({...query,query:"train ".repeat(12)},meta({files})).count,1);
+  search({...query,query:"train ".repeat(13)},meta({files}),true);
+  const exact = {...query,query:"Train-0001.parquet"};
+  const ranked = [file("a","train-0001.parquet"),file("longer","Train-0001.parquet"),file("train_0001.parquet")];
+  assert.equal(search(exact,meta({files:ranked})).hits[0].path,"data/longer/Train-0001.parquet");
+  assert.equal(search({...query,query:"TRAIN-0001.parquet"},meta({files:ranked})).hits[0].path,"data/a/train-0001.parquet");
+  const nfd = "cafe\u0301.parquet";
+  assert.equal(search({...query,query:"CAFÉ.parquet"},meta({length:1,name:nfd})).hits[0].path,nfd);
+  assert.equal(search({...query,query:nfd},meta({length:1,name:"café.parquet"})).hits[0].path,"café.parquet");
+  for (const bad of [match,file("..","private"),file("Train-0001.parquet","part"),
+      file("a/b"),file("a\\b"),{...file("x"),attr:"l"}, {...file("x"),length:-1}]) {
+    search(query,meta({files:[...files,bad]}),true);
+  }
+  // Start each malformed case with a searchable inventory and vary only one boundary.
+  const plus = suffix => meta({files}).slice(0,-1)+suffix+"e";
+  const nested = n => plus("1:zl"+"l".repeat(n)+"e".repeat(n)+"e");
+  assert.equal(search(query,nested(23)).count,1);
+  const padded = size => plus("1:z"+enc("x".repeat(size-plus("1:z4194304:").length)));
+  assert.equal(search(query,padded(4194304)).count,1);
+  for (const raw of [meta({files})+"e",meta({files,pieces:"x"}),meta({files,"meta version":2}),
+      plus("1:zi1e1:yi2e"),plus("1:zi1e1:zi2e"),nested(24),padded(4194305)]) search(query,raw,true);
+  // A torrent's piece digest is binary. NUL, CRLF, non-UTF-8 and DOS EOF
+  // must survive the pipe and cannot become a second request or a filename.
+  const bytes = Buffer.from(meta({files}));
+  const pos = bytes.indexOf("x".repeat(20));
+  assert.ok(pos > 0);
+  Buffer.from([0,13,10,255,26,128]).copy(bytes,pos);
+  assert.deepEqual(search(query,bytes),hit);
+  const corrupt = Buffer.from(bytes);
+  corrupt[corrupt.indexOf("train-0001.parquet")] = 255;
+  search(query,corrupt,true);
+  const bulk = Array.from({length:50},(_,i) => file("表".repeat(80),"年".repeat(80),"train-"+i));
+  const limited = search({kind:"torrent",query:"train",limit:50},meta({files:bulk}));
+  assert.ok(limited.count > 0 && limited.count < 50);
+  assert.equal(limited.hits.length,limited.count);
+  assert.equal(limited.count+limited.omitted,50);
+  // A page of hits is not evidence that the rest of a listing is valid.
+  // Use one component per row so the item budget is independent of the file cap.
+  const shards = Array.from({length:20000},(_,i) => file("part-"+String(i).padStart(5,"0")+".parquet"));
+  const listing = rows => meta({files:rows,"piece length":131072});
+  const last = search({...query,query:"part 19999"},listing(shards));
+  assert.equal(last.hits[0].path,"data/part-19999.parquet");
+  const first = {...query,query:"part"};
+  const page = search(first,listing(shards));
+  if (process.platform === "linux") {
+    // Linux reports the largest child's high-water mark in KiB, including descendants.
+    // Allow several times the normal interpreter + listing footprint for CI variation.
+    const measure = `import resource, subprocess, sys
+subprocess.run([sys.argv[1], "local", "inventory"], check=True)
+print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss, file=sys.stderr)`;
+    const run = spawnSync("python3",["-I","-c",measure,exe],{
+      cwd:dir, input:JSON.stringify(first)+"\n"+listing(shards), env, encoding:"utf8", timeout:10000,
+    });
+    assert.equal(run.status,0,run.error?.message ?? run.stderr);
+    assert.deepEqual(JSON.parse(run.stdout),page);
+    const peak = Number(run.stderr);
+    t.diagnostic(`20,000 torrent entries, peak RSS ${peak} KiB`);
+    assert.ok(peak > 0 && peak < 128*1024);
+  }
+  assert.equal(page.count,1);
+  assert.equal(page.omitted,19999);
+  search(first,listing([...shards,file("part-20000.parquet")]),true);
+  const invalidLast = shards.slice();
+  invalidLast[19999] = file("..");
+  search(first,listing(invalidLast),true);
+  // Include byte-for-byte different names that collide on normalization.
+  search(query,meta({files:[match,file(nfd),file("café.parquet")]}),true);
+  for (const attr of [{"symlink path":["elsewhere"]},{"path.utf-8":["other"]}]) {
+    search(query,meta({files:[match,{...file("other"),...attr}]}),true);
+  }
+  // Check the piece boundary at a nonmultiple and reject rounded sizes that
+  // cannot be represented exactly by a JSON consumer using doubles.
+  const single = {length:1025,name:"train_0001.parquet"};
+  assert.equal(search(query,meta({...single,pieces:"x".repeat(40)})).hits[0].declared_bytes,1025);
+  search(query,meta(single),true);
+  search(query,meta({...single,length:2**53,"piece length":2**53-1,pieces:"x".repeat(40)}),true);
+  if (windows) {
+    const unsupported = search({...query,kind:"snapshot",root:dir},"",true);
+    assert.equal(unsupported.error,"Snapshot names require Unix");
+    return;
+  }
+  const root = path.join(dir,"snap");
+  mkdirSync(root);
+  symlinkSync("../outside-SENTINEL",path.join(root,"train-0001.parquet"));
+  symlinkSync(root,path.join(root,"loop"));
+  symlinkSync(root,path.join(dir,"alias"));
+  const snap = {...query, kind:"snapshot",root};
+  assert.deepEqual(search(snap).hits,[{path:"train-0001.parquet",entry:"unverified_link"}]);
+  for (const suffix of ["","/","/."]) search({...snap,root:path.join(dir,"alias")+suffix},"",true);
+  search({...snap,limit:true},"",true);
+  assert.deepEqual(readdirSync(root).sort(),["loop","train-0001.parquet"]);
+  const nestedDir = path.join(root,"nested");
+  mkdirSync(nestedDir);
+  for (const stem of ["दिन","दान"]) writeFileSync(path.join(nestedDir,stem+".parquet"),"SENTINEL",{mode:0});
+  assert.deepEqual(search({...snap,...hindi,kind:"snapshot"}).hits,[{path:"nested/दिन.parquet",entry:"file"}]);
+  const deepest = path.join(root,...Array(24).fill("d"));
+  mkdirSync(deepest,{recursive:true});
+  writeFileSync(path.join(deepest,"leaf.parquet"),"SENTINEL");
+  assert.equal(search({...snap,query:"leaf"}).hits[0]?.path,"d/".repeat(24)+"leaf.parquet");
+  mkdirSync(path.join(deepest,"overflow"));
+  search(snap,"",true);
+  rmSync(path.join(deepest,"overflow"),{recursive:true});
+  symlinkSync("../outside-SENTINEL",path.join(root,nfd));
+  const actual = readdirSync(root).find(name => name.normalize("NFC") === "café.parquet");
+  assert.deepEqual(search({...snap,query:"CAFÉ.parquet"}).hits,[{path:actual,entry:"unverified_link"}]);
+});
+
 test("private command refuses malformed requests without echoing arguments", async () => {
   const { spawnSync } = await import("node:child_process");
   for (const args of [["SENTINEL"], ["--source","SENTINEL"], ["--limit","SENTINEL"], []]) {

@@ -10,6 +10,8 @@ pub enum Tool {
     Archive,
     /// Inspect directed public evidence and attention snapshots from JSONL stdin.
     Attention,
+    /// Search offline torrent or cached snapshot names from a piped JSON request.
+    Inventory,
     /// Check stdin for possible disclosure. Use --jsonl for JSON Lines. Reports counts, line numbers and warning categories.
     Audit,
     /// Read research cards with show or gaps. Collect report text with report.
@@ -191,6 +193,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
             )
         }
         Tool::Places => PLACES,
+        Tool::Inventory => include_str!("local/inventory.py"),
         Tool::Archive => concat!(
             include_str!("local/zip_input.py"),
             include_str!("local/archive.py")
@@ -211,7 +214,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
     let program = windows_program(&mut cmd, tool, program);
     if matches!(
         tool,
-        Tool::Coverage | Tool::Feedback | Tool::Evidence | Tool::Semantic
+        Tool::Coverage | Tool::Feedback | Tool::Evidence | Tool::Semantic | Tool::Inventory
     ) {
         cmd.arg("-B");
     }
@@ -230,6 +233,7 @@ pub fn run(tool: &Tool, args: &[OsString]) -> i32 {
             Tool::Places
                 | Tool::Photo
                 | Tool::Archive
+                | Tool::Inventory
                 | Tool::Audit
                 | Tool::Generation
                 | Tool::Genealogy
