@@ -72,3 +72,34 @@ Supply at most 8 MiB, 20,000 pages and 250,000 line breaks. Use at most 48 chara
 Use the overview to jump to a question or assignment. Follow **Supported by** and **Challenged by** to compare records. Each card links back to the overview. The same link works in both directions when both cards appear on the page. A working definition is provisional. A sourced definition has a citation but still needs review. Search hints point to passages to check.
 
 A target on another page needs a different offset. A target outside the filter needs a broader selection. Use `show --backlinks ID` on the original graph for the complete list of incoming links. HTML escapes untrusted text and makes only same-page links active.
+
+## Build a file on a company or topic
+
+Save public results in a private directory. Replace the example topic and IDs with the ones you want to check. Each search or post lookup contacts the selected provider. Keep private research questions local.
+
+~~~bash
+set -euo pipefail
+umask 077
+mkdir research && cd research
+ms search '"Example Works" annual report' --sources ddg --json > reports.json
+ms reddit search 'Example Works' --json > discussion.json
+ms x post "$SUMMARY_ID" --json > summary.json
+cat reports.json discussion.json summary.json | ms local board brief --topic "Example Works" > leads.jsonl
+ms local board show --kind task --status open < leads.jsonl
+ms local board show --html < leads.jsonl > brief.html
+~~~
+
+Check the original posts behind a summary. A missing X status becomes an open task. Read the ID and choose which public posts to retrieve. Rebuild with the originals included. Do not append an old board to the input.
+
+~~~bash
+ms x post "$SOURCE_ID" --json > original.json
+cat reports.json discussion.json summary.json original.json | ms local board brief --topic "Example Works" > updated.jsonl
+ms local board show --query "annual report" < updated.jsonl
+ms local board show --html < updated.jsonl > updated.html
+~~~
+
+The compiler works offline. It accepts consecutive JSON responses from search, X post, thread or article, and Reddit search, subreddit or thread. Supply only results relevant to your question. The topic labels the file and does not filter it. A citation connects a visible HTTPS X or Twitter status link to the supplied post ID. It does not verify a claim, account, date or employer. Quoted posts inside metadata, shortened links and search snippets alone do not resolve a missing source. Keep any competing versions. Use the original publication or filing to check a claim before promoting it to evidence.
+
+For X articles, the compiler prefers full text from either location over a preview. It follows explicit status references in the saved text, including citations in parentheses. Link destinations in excerpts become placeholders. Characters that became printable after Unicode 14 appear as code points such as `[U+1FAE8]` so the same post gets the same card ID on Python 3.11 through 3.14.
+
+Identical cards coalesce. Changed excerpts remain separate. The compiler keeps up to 800 characters per lead and 15 citation edges. Look for the excerpt and more references labels. Source locators omit queries and fragments, so retain the originals privately. Free text can still contain sensitive data. Check source diagnostics and earlier command exits separately. Empty results alone cannot form a brief. Limits are 8 MiB in and out, 2,000 responses and 10,000 input rows. The regular board limits and pagination apply. Check more and next_offset in JSON and use --offset for later HTML pages.
