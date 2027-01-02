@@ -393,7 +393,7 @@ def address_prefix(landmark, words, area):
                 return pos
         if tail[0] in NUMBERS and ((tail[-1] in GEOGRAPHY and NUMBERS.issuperset(tail[:-1])) or
                 re.fullmatch(r"\w+ miles? (?:bridge|falls|island|lake|beach|creek|canyon)|one tree hill|two medicine lake|"
-                             r"one world trade cent(?:er|re)|one canada square|four seasons (?:hotel|resort)|six flags(?: great adventure| magic mountain| over(?: texas| georgia)?)?", " ".join(tail))):
+                             r"one world trade cent(?:er|re)|one canada square", " ".join(tail))):
             return pos
     return len(words)
 
@@ -418,7 +418,8 @@ def place_label(name):
         if not (attached := c.isalpha()) and c not in " .,-'’":
             return False
     folded = "".join(c for c in unicodedata.normalize("NFKD", name) if not unicodedata.category(c).startswith("M"))
-    folded = " ".join(folded.split())
+    folded = re.sub(r"^(?:four (?=seasons (?:hotel|resort)\b)|six (?=flags\b))", "", " ".join(folded.split()), flags=re.I)
+    folded = re.sub(r"\b(?:vittorio emanuele ii|giovanni paolo ii|giovanni xxiii|pio xii|benedetto xvi|louis xiv|elizabeth ii)\b", "namesake", folded, flags=re.I)
     folded = re.sub(r"(?<=\w)['’]s\b", "", folded, flags=re.I)
     folded = re.sub(r"\b([A-Z])\. *([A-Z])\b", lambda m: m[1] + m[2] if m[1] + m[2] in REGION_CODES else m[0], folded)
     if POSTAL.search(folded) or POSTAL.search(re.sub(r"[ .,'’-]+", " ", folded)):
@@ -485,8 +486,9 @@ def place_label(name):
     nordic = any(t.lower().endswith(NORDIC_ROADS) for t in flat)
     explicit_road = not STREET_PREFIX.isdisjoint(area) or any(w.endswith(ROAD_ENDINGS) for w in area)
     opera_sites = set(re.findall(r"\b(\w+) opera house\b", " ".join(area)))
-    dwelling = bool(re.search(r"\b[a-z]{3,}[ -]+[a-z]\b(?!['’.]\w)", folded, re.I))
-    dwelling |= explicit_road and any(re.fullmatch(r"(?=..+)(?!di$)m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})", w) for w in area)
+    dwelling = bool(re.search(r"(?:^|,) *[a-z]\.?(?=[ ,-]|$)|\b\w{3,}[ -]+[a-z]\b(?!['’.]\w)", folded, re.I))
+    numbered = area[:-1] if len(area) >= 2 and area[-1].upper() in REGION_CODES and (len(components) >= 3 or area[0] not in ROAD_TYPES and not area[0].endswith(ROAD_ENDINGS)) else area
+    dwelling |= explicit_road and any(re.fullmatch(r"(?=..+)(?!di$)m{0,3}(?:cm|cd|d?c{0,3})(?:xc|xl|l?x{0,3})(?:ix|iv|v?i{0,3})", w) for w in numbered)
     dwelling |= any(c not in REGION_CODES for c in re.findall(r"(?:^|, *)[A-Z][a-z]{2,} +([A-Z]{2,})(?= *, *\w)", folded))
     street, venue_road = not STANDALONE.isdisjoint(area), bool(borders and area and area[0] in DIRECTIONS and not STREET_FORMS.isdisjoint(area))
     for start, offset, tokens, words in candidates:
@@ -537,9 +539,7 @@ def place_label(name):
 def work_places(node, claim, pointer):
     for field in ("locationCreated", "contentLocation", "spatialCoverage"):
         for item, path in items(node.get(field), pointer + "/" + field):
-            if isinstance(item, dict):
-                if "Place" not in (types := kinds(item)) or "Person" in types or "PostalAddress" in types:
-                    continue
+            if isinstance(item, dict) and "Place" in (types := kinds(item)) and "Person" not in types and "PostalAddress" not in types:
                 item, path = item.get("name"), path + "/name"
             for name, source in items(item, path):
                 if place_label(name):
