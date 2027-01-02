@@ -1,10 +1,12 @@
 mod lectures;
 mod omni;
 mod podcast;
+mod region;
 pub use omni::{VideoWindow, rank, video_window};
+pub use region::Region;
 mod sound;
 mod visual;
-pub use visual::{Start, similar, similar_from};
+pub use visual::{Start, similar, similar_from, similar_in};
 
 use crate::error::{LssError, Result};
 use crate::search::web::strip_simple_html_tags;
@@ -32,6 +34,8 @@ pub struct Hit {
     pub frame: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pts_us: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<Region>,
 }
 
 impl Hit {
@@ -47,6 +51,7 @@ impl Hit {
             d1_probability: None,
             frame: None,
             pts_us: None,
+            region: None,
         }
     }
 }
@@ -313,6 +318,7 @@ fn text_matches(query: &str, paths: &[PathBuf], limit: usize) -> Result<(Vec<Hit
                 d1_probability: None,
                 frame: None,
                 pts_us: None,
+                region: None,
             })
         };
         let unique = |p: &Path| identity(p).is_some_and(|id| owners.get(&id) == Some(&1));
