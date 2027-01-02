@@ -196,7 +196,7 @@ def adjacent_number(body, edge, step):
             token, edge = re.split(r"[,;=]", body[start:edge])[-1], start - 1
         else:
             end = body.find(" ", edge + 1)
-            token, edge = re.split(r"[,;=]", body[edge + 1:end if end >= 0 else None], 1)[0], end
+            token, edge = re.split(r"[,;=]", body[edge + 1:end if end >= 0 else None], maxsplit=1)[0], end
         if not token or address(token) or (":" in token and address(token.partition(":")[2])):
             return False
         if step < 0:
