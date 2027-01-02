@@ -163,6 +163,23 @@ def test_phone_spans(folder):
         assert sorted(h["line"] for h in call("search", "--literal", value)["hits"]) == expected, value
 
 
+def test_phone_context(folder):
+    path = folder / "context.txt"
+    path.write_text("Call (555-0100) today\n(+44 20 7946 0958)\n(020) 7946 0958\n"
+                    "+٤٤ 20 7946 0958\n20 7946 0958 ١٢٣\n20 7946 0958, ١٢٣\n"
+                    "192.0.2.1:443 555-0100\n[2001:db8::1]:443 555-0100\n"
+                    "555-0100 [2001:db8::1]:443\n555-0100 192.0.2.1:443\n"
+                    "555-0100 443\n(020)7946 0958\nsrc:[2001:db8::1]:443 555-0100\n", encoding="utf-8")
+    call("build", path)
+    for query, exact, possible in [("555-0100", [1, 7, 8, 9, 10, 13], [11]),
+                                    ("+44 20 7946 0958", [2], []), ("020", [], [3, 12]),
+                                    ("+٤٤ 20 7946 0958", [4], []), ("١٢٣", [6], [5]),
+                                    ("20 7946 0958", [6], [2, 4, 5])]:
+        result = call("search", "--literal", query, "--limit", "10")
+        assert sorted(h["line"] for h in result["hits"]) == exact, query
+        assert sorted(h["line"] for h in result["possible"]) == possible, query
+
+
 def test_ambiguous_evidence(folder):
     path = folder / "ambiguous.txt"
     path.write_text("555-0100 555-0199\n+44 20 7946 0958\n555-0100, 555-0199\n"
@@ -267,6 +284,7 @@ with tempfile.TemporaryDirectory() as root:
     test_numeric_context(folder)
     test_identifier_fields(folder)
     test_phone_spans(folder)
+    test_phone_context(folder)
     test_ambiguous_evidence(folder)
     second = folder / "sub" / notes.name
     second.parent.mkdir()

@@ -180,9 +180,9 @@ def boundary(text):
         if "@" in text:
             # A labeled email field can follow '=' even though '=' is valid in a local part.
             return re.compile(re.escape(text) + right), "mail"
-        elif re.fullmatch(r"[+()0-9. -]+", text):
+        elif re.fullmatch(r"[+()\d. -]+", text):
             # Adjacent numeric groups belong to the phone number. A dotted IP is a separate field.
-            return re.compile(left + r"(?<![()])" + re.escape(text) + right + r"(?![()])"), "phone"
+            return re.compile(left + re.escape(text) + right), "phone"
     else:
         if address.version == 6:
             right += r"(?![:%])"
@@ -197,6 +197,17 @@ def address(token):
         return None
 
 
+def network_field(token):
+    if address(token.strip("[]")):
+        return True
+    host, sep, port = token.rpartition(":")
+    if not sep or not re.fullmatch(r"[0-9]{1,5}", port) or int(port) > 65535:
+        return False
+    bracketed = host.startswith("[") and host.endswith("]")
+    ip = address(host[1:-1] if bracketed else host)
+    return ip is not None and ip.version == (6 if bracketed else 4)
+
+
 def adjacent_number(body, edge, step):
     # A separator such as a lone dash can join groups, but a field boundary
     # ends a span. Check the whole address before treating colons as labels.
@@ -208,20 +219,34 @@ def adjacent_number(body, edge, step):
             end = body.find(" ", edge + 1)
             token, edge = re.split(r"[,;=]", body[edge + 1:end if end >= 0 else None], maxsplit=1)[0], end
         # Only unwrap the far edge. An intervening quote ends a field.
-        if not token or address(token.strip("[]")):
+        if not token or network_field(token):
             return False
         if step < 0:
-            if ":" in token and address(token.partition(":")[2].strip("[]")):
+            if ":" in token and network_field(token.partition(":")[2]):
                 return False
             token = token.rsplit(":", 1)[-1]
-        group = r"[+()0-9.-]+"
+        group = r"[+()\d.-]+"
         outer = r"[^\w+().-]*"
         shape = outer + f"({group})" if step < 0 else f"({group})" + outer
         numeric = re.fullmatch(shape, token)
         if not numeric or address(numeric[1].rstrip(".")):
             return False
-        if any(c.isdigit() for c in numeric[1]):
+        if any(c.isdecimal() for c in numeric[1]):
             return True
+    return False
+
+
+def phone_context(body, start, end):
+    # Look past enclosing punctuation before deciding whether this is
+    # a whole number, an area code or one of several adjacent groups.
+    while start and end < len(body) and body[start - 1] == "(" and body[end] == ")":
+        start -= 1
+        end += 1
+    for edge, step in ((start - 1, -1), (end, 1)):
+        if 0 <= edge < len(body):
+            char = body[edge]
+            if char in "+-()" or char.isdecimal() or adjacent_number(body, edge, step):
+                return True
     return False
 
 
@@ -248,7 +273,7 @@ def locate(pattern, body):
             if prefix and re.search(r"[\w@.!#$%&'*+/=?^~`{|}-]$", prefix):
                 if not re.search(r"(?i)(?:^|[\s,;])e?mail=$", prefix):
                     continue
-        if kind == "phone" and (adjacent_number(body, start - 1, -1) or adjacent_number(body, end, 1)):
+        if kind == "phone" and phone_context(body, start, end):
             possible = possible or match
             continue
         if kind == "ip" and start and body[start - 1] == ":" and embedded_address(body, start, end):
