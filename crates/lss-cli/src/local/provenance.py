@@ -420,6 +420,8 @@ def place_label(name):
     folded = re.sub(r"\b([A-Z])\. *([A-Z])\b", lambda m: m[1] + m[2] if m[1] + m[2] in REGION_CODES else m[0], folded)
     if POSTAL.search(folded) or POSTAL.search(re.sub(r"[ .,'’-]+", " ", folded)):
         return False
+    # Treat German street names like Unter den Linden as a road for classification only.
+    folded = re.sub(r"\bunter[ .,-]+den[ .,-]+(?=\w)", "Strasse ", folded, flags=re.I)
     components = [re.findall(r"\w+", part) for part in folded.split(",")]
     flat = [t for part in components for t in part]
     directions, area = direction_context(flat)
@@ -431,9 +433,9 @@ def place_label(name):
         return False
     if len(area) >= 3 and area[:2] == ["city", "hall"] and area[2] in {"park", "plaza", "square", "gardens", "green"}:
         tail = re.sub(r"\b([a-z]) ([a-z])$", lambda m: "".join(m.groups()) if "".join(m.groups()).upper() in REGION_CODES else m[0], " ".join(area[3:])).split()
-        if tail and tail[-1].upper() in REGION_CODES and (tail[-1] != "ct" or " ".join(tail[:-1]) in CT_LOCALITIES):
-            tail.pop()
-        tail = tail[:address_prefix(REGION.sub("", " ".join(tail)), tail, tail)]
+        region = tail and tail[-1].upper() in REGION_CODES and (tail[-1] != "ct" or any(" ".join(tail[-n:-1]) in CT_LOCALITIES for n in (2, 3)))
+        locality = tail[:-1] if region else tail
+        tail = locality[:address_prefix(REGION.sub("", " ".join(locality)), locality, tail)]
         return ADDRESS_WORDS.isdisjoint(tail) and all(len(w) > 1 and not w.endswith(ROAD_ENDINGS) and not HOUSE_NUMBER.fullmatch(w) for w in tail)
     if re.fullmatch(r"apt(?: france)?|halle marktplatz|(?:royal albert hall kensington gardens|buckingham palace st james park)(?: london)?", " ".join(area)):
         return True
@@ -473,8 +475,7 @@ def place_label(name):
                     or interior and word == "en" and j - 1 not in roads and j + 1 not in roads):
                 continue
             dwelling |= word in PREMISES and not (word == "house" and j and words[j - 1] == "opera" and opera_sites)
-            if HOUSE_NUMBER.fullmatch(word):
-                return False
+            dwelling |= bool(HOUSE_NUMBER.fullmatch(word))
         directional = not directions.isdisjoint(range(start - 1, offset + 1))
         for i in roads:
             word, following = words[i], words[i + 1] if i + 1 < len(words) else ""
