@@ -38,19 +38,32 @@ impl FromStr for Region {
     }
 }
 
+// Scale decimal inputs together before adding, and divide only after multiplying
+// by the frame dimension. Otherwise ceil(10 * (0.1 + 0.2)) is 4, and
+// floor(100 * 0.29) is 28. Never snap a genuine fractional edge to a grid.
+fn pixel_edge(dimension: &str, start: f64, span: f64) -> String {
+    let mut scale = 1.0;
+    // Up to 15 decimal places, the scaled coordinates are exact f64 integers.
+    for _ in 0..=15 {
+        let a = (start * scale).round();
+        let b = (span * scale).round();
+        if a / scale == start && b / scale == span {
+            return format!("{dimension}*{}/{scale}", a + b);
+        }
+        scale *= 10.0;
+    }
+    // Keep the original precision for coordinates finer than this grid.
+    format!("{dimension}*{}", start + span)
+}
+
 impl Region {
     pub(super) fn filter(self) -> String {
-        // Interpolate validated numbers only. Clamp subpixel spans to one pixel.
-        let Self {
-            x,
-            y,
-            width,
-            height,
-        } = self;
-        let right = x + width;
-        let bottom = y + height;
+        let x = pixel_edge("iw", self.x, 0.0);
+        let y = pixel_edge("ih", self.y, 0.0);
+        let right = pixel_edge("iw", self.x, self.width);
+        let bottom = pixel_edge("ih", self.y, self.height);
         format!(
-            "crop='max(1,ceil(iw*{right})-floor(iw*{x}))':'max(1,ceil(ih*{bottom})-floor(ih*{y}))':floor(iw*{x}):floor(ih*{y}):exact=1,"
+            "crop='max(1,ceil({right})-floor({x}))':'max(1,ceil({bottom})-floor({y}))':floor({x}):floor({y}):exact=1,"
         )
     }
 }

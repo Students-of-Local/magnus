@@ -403,4 +403,55 @@ async fn crop_matches_the_candidate_only_and_preserves_variable_timing() {
         (window[0].frame, window[0].pts_us),
         (Some(7), Some(1_500_000))
     );
+    // An implementation that silently ignores the start would still find frame 7 above.
+    let (later, warnings) = similar_in(
+        &crop,
+        &paths[..1],
+        1,
+        "ffmpeg",
+        Some(Start::Frame(8)),
+        region,
+    )
+    .await
+    .unwrap();
+    assert!(later.is_empty() && warnings.is_empty(), "{warnings:?}");
+
+    // Exact decimal boundaries must exclude both neighboring rows and columns.
+    let image = |name: &str, filter: &str| {
+        make(&format!("-f lavfi -i {filter} -frames:v 1 {name}"));
+        dir.path().join(name)
+    };
+    let reference = image("white.png", "color=white:s=16x16,format=rgb24");
+    for (name, filter, area) in [
+        (
+            "end.png",
+            "color=black:s=10x10,format=rgb24,drawbox=1:1:2:2:white:fill",
+            "0.1,0.1,0.2,0.2",
+        ),
+        (
+            "start.png",
+            "color=black:s=100x100,format=rgb24,drawbox=29:29:2:2:white:fill",
+            "0.29,0.29,0.02,0.02",
+        ),
+        (
+            "partial.png",
+            "color=black:s=100x100,format=rgb24,drawbox=1:1:1:1:white:fill",
+            "0.019,0.019,0.0005,0.0005",
+        ),
+    ] {
+        let candidate = image(name, filter);
+        let (hits, warnings) = similar_in(
+            &reference,
+            &[candidate],
+            1,
+            "ffmpeg",
+            None,
+            Some(area.parse().unwrap()),
+        )
+        .await
+        .unwrap();
+        assert!(warnings.is_empty(), "{area}: {warnings:?}");
+        assert_eq!(hits.len(), 1, "{area}");
+        assert_eq!(hits[0].similarity, Some(1.0), "{area}");
+    }
 }
