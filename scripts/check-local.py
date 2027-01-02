@@ -180,6 +180,41 @@ def test_phone_context(folder):
         assert sorted(h["line"] for h in result["possible"]) == possible, query
 
 
+def test_phone_edges(folder):
+    path = folder / "punctuation.txt"
+    path.write_text('tel="+44 20 7946 0958".\n“+44 20 7946 0958”.\n'
+                    '+44 20 – 7946 0958\n7946 0958 – 1234\n+44 20 ‑ 7946 0958\n'
+                    '20 7946–0958 1234\n7946 0958, 1234\n7946 0958; 1234\n'
+                    '“7946 0958” 1234\n', encoding="utf-8")
+    call("build", path)
+    for query, exact, possible in [("+44 20 7946", [], [1, 2]), ("20 7946 0958", [], [1, 2]),
+                                    ("+44 20 7946 0958", [1, 2], []), ("7946–0958", [], [6]),
+                                    ("7946 0958", [7, 8, 9], [1, 2, 3, 4, 5]),
+                                    ("+44 20 – 7946 0958", [3], []), ("7946-0958", [], [])]:
+        result = call("search", "--literal", query, "--limit", "10")
+        assert sorted(h["line"] for h in result["hits"]) == exact, query
+        assert sorted(h["line"] for h in result["possible"]) == possible, query
+
+
+def test_message_unicode(folder):
+    notes, logs, chat = folder / "kept.md", folder / "text.jsonl", folder / "conversations.json"
+    notes.write_text("original")
+    call("build", notes)
+    snapshot = db.read_bytes()
+    notes.write_text("replacement")
+    for text in ("one\ud800two", "one\udffftwo", "one🙂two"):
+        logs.write_text(json.dumps(row(1, text)))
+        active = node(None, content={"content_type": "text", "parts": ["prefix", text]})
+        chat.write_text(json.dumps([{"id": "t", "current_node": "n", "mapping": {"n": active}}]))
+        for path in (logs, chat):
+            if text == "one🙂two":
+                call("build", notes, path)
+                assert call("search", "--literal", text)["hits"][0]["message"] == ("1" if path == logs else "m")
+            else:
+                call("build", notes, path, fail=True)
+                assert db.read_bytes() == snapshot and call("search", "original")["hits"]
+
+
 def test_ambiguous_evidence(folder):
     path = folder / "ambiguous.txt"
     path.write_text("555-0100 555-0199\n+44 20 7946 0958\n555-0100, 555-0199\n"
@@ -285,6 +320,8 @@ with tempfile.TemporaryDirectory() as root:
     test_identifier_fields(folder)
     test_phone_spans(folder)
     test_phone_context(folder)
+    test_phone_edges(folder)
+    test_message_unicode(folder)
     test_ambiguous_evidence(folder)
     second = folder / "sub" / notes.name
     second.parent.mkdir()

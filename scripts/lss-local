@@ -27,6 +27,9 @@ def unpack(raw):
 
 
 def redact_lines(text):
+    # Escaped lone surrogates survive JSON decoding. Reject them before
+    # printable filtering could join text on either side of invalid input.
+    require(not re.search(r"[\ud800-\udfff]", text))
     # The shared page redactor follows split labels and auth schemes and
     # preserves each form feed. Treat physical lines as pages for this pass.
     pages = re.sub(r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]", "\f", text)
@@ -172,6 +175,10 @@ def build(path, files):
     return {"indexed": count, "skipped": skipped}
 
 
+def phone_char(char):
+    return char.isdecimal() or char in "+().−" or unicodedata.category(char) == "Pd"
+
+
 def boundary(text):
     left, right = r"(?<![\w@.+-])", r"(?![\w@+-]|\.\w)"
     try:
@@ -180,7 +187,7 @@ def boundary(text):
         if "@" in text:
             # A labeled email field can follow '=' even though '=' is valid in a local part.
             return re.compile(re.escape(text) + right), "mail"
-        elif re.fullmatch(r"[+()\d. -]+", text):
+        elif all(c == " " or phone_char(c) for c in text):
             # Adjacent numeric groups belong to the phone number. A dotted IP is a separate field.
             return re.compile(left + re.escape(text) + right), "phone"
     else:
@@ -225,13 +232,18 @@ def adjacent_number(body, edge, step):
             if ":" in token and network_field(token.partition(":")[2]):
                 return False
             token = token.rsplit(":", 1)[-1]
-        group = r"[+()\d.-]+"
-        outer = r"[^\w+().-]*"
-        shape = outer + f"({group})" if step < 0 else f"({group})" + outer
-        numeric = re.fullmatch(shape, token)
-        if not numeric or address(numeric[1].rstrip(".")):
+        # Scan outwards from the match. A trailing quote and period can
+        # occur in either order, but a quote between groups ends the span.
+        near_first = token if step > 0 else token[::-1]
+        size = 0
+        while size < len(token) and phone_char(near_first[size]):
+            size += 1
+        if not size or re.search(r"\w", near_first[size:]):
             return False
-        if any(c.isdecimal() for c in numeric[1]):
+        group = token[:size] if step > 0 else token[-size:]
+        if address(group.rstrip(".")):
+            return False
+        if any(c.isdecimal() for c in group):
             return True
     return False
 
@@ -245,7 +257,7 @@ def phone_context(body, start, end):
     for edge, step in ((start - 1, -1), (end, 1)):
         if 0 <= edge < len(body):
             char = body[edge]
-            if char in "+-()" or char.isdecimal() or adjacent_number(body, edge, step):
+            if (char != "." and phone_char(char)) or adjacent_number(body, edge, step):
                 return True
     return False
 
