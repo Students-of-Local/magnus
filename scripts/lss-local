@@ -56,6 +56,14 @@ def messages(path, text):
         for thread in conversations:
             nodes, key, seen = thread["mapping"], thread["current_node"], set()
             require(type(nodes) is dict and isinstance(key, str))
+            thread_id = identifier(thread["id"])
+            # Check supplied IDs even on branches whose text is never read.
+            for item in nodes.values():
+                message = item["message"]
+                if message is not None:
+                    require(isinstance(message, dict))
+                    if "id" in message:
+                        identifier(message["id"])
             while key is not None:
                 require(isinstance(key, str) and key not in seen)
                 seen.add(key)
@@ -82,7 +90,7 @@ def messages(path, text):
                     parts = body["parts"]
                     require(isinstance(parts, list))
                     if all(isinstance(part, str) for part in parts):
-                        yield identifier(thread["id"]), identifier(msg["id"]), " ".join(parts)
+                        yield thread_id, msg["id"], " ".join(parts)
                         continue
                 yield None
             for _ in range(len(nodes) - len(seen)):
@@ -154,6 +162,8 @@ def build(path, files):
                         require(len(thread.encode()) <= 1024 and len(key.encode()) <= 1024)
                         db.execute("INSERT INTO docs VALUES(?,?,?,?,?,?)", (body, clean(source.name), number, thread, key, position))
                         count += 1
+                    elif thread:
+                        skipped += 1
             require(count)
             db.commit()
         os.replace(tmp, path)
@@ -197,25 +207,34 @@ def adjacent_number(body, edge, step):
         else:
             end = body.find(" ", edge + 1)
             token, edge = re.split(r"[,;=]", body[edge + 1:end if end >= 0 else None], maxsplit=1)[0], end
-        if not token or address(token) or (":" in token and address(token.partition(":")[2])):
+        # Only unwrap the far edge. An intervening quote ends a field.
+        if not token or address(token.strip("[]")):
             return False
         if step < 0:
+            if ":" in token and address(token.partition(":")[2].strip("[]")):
+                return False
             token = token.rsplit(":", 1)[-1]
-        if not re.fullmatch(r"[+()0-9.-]+", token):
+        group = r"[+()0-9.-]+"
+        outer = r"[^\w+().-]*"
+        shape = outer + f"({group})" if step < 0 else f"({group})" + outer
+        numeric = re.fullmatch(shape, token)
+        if not numeric or address(numeric[1].rstrip(".")):
             return False
-        if any(c.isdigit() for c in token):
+        if any(c.isdigit() for c in numeric[1]):
             return True
     return False
 
 
 def embedded_address(body, start, end):
     # Test complete candidate addresses, including labeled IPv6 with a dotted tail.
-    prefix = body[max(0, start - 46):start]
-    match = re.search(r"[a-fA-F0-9:.]+$", prefix)
-    if not match:
-        return False
-    token = match[0] + body[start:end]
-    return any(address(token[i:]) for i in range(len(match[0])) if i == 0 or token[i - 1] == ":")
+    # An IPv6 literal with a dotted tail is at most 45 characters. Never
+    # manufacture a longer address from the final hex letters of a label.
+    for pos in range(max(0, end - 45), start):
+        if pos and (body[pos - 1].isalnum() or body[pos - 1] in "_@.+-"):
+            continue
+        if re.fullmatch(r"[a-fA-F0-9:.]+", body[pos:start]) and address(body[pos:end]):
+            return True
+    return False
 
 
 def locate(pattern, body):

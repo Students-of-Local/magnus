@@ -71,6 +71,59 @@ def test_repaired_exports(folder):
             assert db.read_bytes() == previous
 
 
+def test_labeled_addresses(folder):
+    path = folder / "network.txt"
+    path.write_text("src:2001:db8::1\ndevice:2001:db8::1\nc:2001:db8::1\n"
+                    "src:c:2001:db8::1\n[src:2001:db8::1]\n::ffff:192.0.2.1\n"
+                    "src:::ffff:192.0.2.1\nsrc:192.0.2.1\nfe80::1%eth0 src:2001:db8::1\n", encoding="utf-8")
+    call("build", path)
+    for value, expected in [("2001:db8::1", [1, 2, 5, 9]), ("c:2001:db8::1", [3, 4]),
+                            ("192.0.2.1", [8]), ("::ffff:192.0.2.1", [6, 7])]:
+        assert sorted(h["line"] for h in call("search", "--literal", value)["hits"]) == expected, value
+
+
+def test_phone_punctuation(folder):
+    path = folder / "numbers.txt"
+    path.write_text('tel="+44 20 7946 0958"\n+44 20 7946 0958!\n'
+                    'tel:‘+44 20 7946 0958’\n+44 20 7946 0958, 1234\n'
+                    '1234; 20 7946 0958\n', encoding="utf-8")
+    call("build", path)
+    for value, exact, uncertain in [("20 7946 0958", [5], [1, 2, 3, 4]),
+                                     ("+44 20 7946", [], [1, 2, 3, 4]),
+                                     ("+44 20 7946 0958", [1, 2, 3, 4], [])]:
+        result = call("search", "--literal", value)
+        assert sorted(h["line"] for h in result["hits"]) == exact, value
+        assert sorted(h["line"] for h in result["possible"]) == uncertain, value
+
+
+def test_skipped_ids(folder):
+    path, notes = folder / "conversations.json", folder / "kept.md"
+    notes.write_text("original")
+    call("build", notes)
+    previous = db.read_bytes()
+    notes.write_text("replacement")
+    large = "🙂" * 256 + "x"
+    for thread, active, side in [
+            ("t", node(None, id=large, recipient="private"), node(None)),
+            ("t", node(None, id=large, metadata={"hidden": True}), node(None)),
+            ("t", node(None, id=large, author={"role": "system"}), node(None)),
+            ("t", node(None, "visible"), node(None, id=large)),
+            (large, node(None, recipient="private"), node(None))]:
+        path.write_text(json.dumps([{"id": thread, "current_node": "a", "mapping": {"a": active, "b": side}}]))
+        call("build", notes, path, fail=True)
+        assert db.read_bytes() == previous
+
+
+def test_empty_messages(folder):
+    notes, logs, path = folder / "notes.txt", folder / "events.jsonl", folder / "conversations.json"
+    notes.write_text("\nkept\n \n")
+    logs.write_text("\n".join(json.dumps(row(i, text)) for i, text in enumerate(["", "  ", "visible"])))
+    empty = node(None, content={"content_type": "text", "parts": []})
+    path.write_text(json.dumps([{"id": "t", "current_node": "a", "mapping": {"a": empty}}]))
+    assert call("build", notes, logs, path) == {"indexed": 2, "skipped": 3}
+    assert call("search", "visible")["hits"][0]["record_no"] == 3
+
+
 def test_numeric_context(folder):
     path = folder / "numeric.txt"
     path.write_text("+44 20 - 7946 0958\n7946 0958 - 1234\n7946 0958, 1234\n"
@@ -207,6 +260,10 @@ with tempfile.TemporaryDirectory() as root:
     assert call("search", "lunar")["hits"]
 
     test_repaired_exports(folder)
+    test_labeled_addresses(folder)
+    test_phone_punctuation(folder)
+    test_skipped_ids(folder)
+    test_empty_messages(folder)
     test_numeric_context(folder)
     test_identifier_fields(folder)
     test_phone_spans(folder)
